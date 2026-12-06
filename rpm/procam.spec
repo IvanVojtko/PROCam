@@ -138,6 +138,9 @@ fi
 %{_libdir}/qt5/plugins/imageformats/libprocamheif.so
 %{_datadir}/procam/licenses
 %{_datadir}/localsearch3/extract-rules/10-procam-heif.rule
+%{_datadir}/translations/procam_eng_en.qm
+%{_datadir}/translations/procam-cs_CZ.qm
+%{_datadir}/translations/source/procam.ts
 
 %changelog
 * Sun Dec 06 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.4.0.beta.9-1
