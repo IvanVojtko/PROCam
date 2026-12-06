@@ -158,6 +158,22 @@ SettingsBase {
         // Learned GPU denoise for noisy HDR and night photos; on by default
         // from 1.4.0-beta.7 (an explicit off is kept).
         property bool learnedDenoise: true
+        // HDR bursts are exposed by the sensor's own highlight headroom,
+        // measured on a RAW frame in the viewfinder (Camera2Preview.
+        // rawMetering). No switch in the interface; off with
+        // dconf write /apps/procam/rawMetering false
+        property bool rawMetering: true
+        // Burst frames that shook while they were exposed (by the
+        // gyroscope) count less in the merge. No switch in the interface;
+        // off with dconf write /apps/procam/shakeWeights false
+        property bool shakeWeights: true
+        // A flash photo is a burst with the flash lit as a torch (where
+        // HDR bursts are taken); false for one frame with a flash pulse, as
+        // before: dconf write /apps/procam/flashBurst false
+        property bool flashBurst: true
+        // Document scans: the paper white and evenly lit; false keeps the
+        // colours as photographed: dconf write /apps/procam/documentWhitePaper false
+        property bool documentWhitePaper: true
         property bool estimatedExposureMetering: false
         property bool showExposureStatus: false
         property bool focusPeaking: false

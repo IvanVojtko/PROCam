@@ -24,6 +24,11 @@
 
 #include "../android/camera2_bridge.h"
 
+/* Linux-specific, declared by <fcntl.h> only with _GNU_SOURCE. */
+#ifndef F_SETPIPE_SZ
+#define F_SETPIPE_SZ 1031
+#endif
+
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -1008,6 +1013,13 @@ int main(int argc, char **argv)
                 return 3;
             }
         }
+        /* A viewfinder frame is 2-4 MB and the app reads the pipe once per
+         * turn of its event loop, at most a pipe-full at a time: with the
+         * default 64 KB a frame takes some 60 turns, which stretched to
+         * half a second while the interface was still loading. 1 MB is the
+         * most an unprivileged process gets; a refusal (not a pipe, lower
+         * limit) leaves the default. */
+        fcntl(output_fd, F_SETPIPE_SZ, 1 << 20);
         if ((focus_x < 0.0f) != (focus_y < 0.0f)) {
             fprintf(stderr, "--focus-x and --focus-y must be used together\n");
             return 2;

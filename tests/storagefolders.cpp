@@ -31,5 +31,17 @@ int main()
                                                  QStringLiteral("/home/u/Videos"), QString());
     assert(noUser.size() == 2);
     assert(!procamFolderAllowed(QStringLiteral("/run/media/u/card"), noUser));
+
+    // Recording limits: device memory keeps its reserve, a card may be
+    // filled, a FAT file ends at 4 GB.
+    const qint64 mb = 1 << 20, gb = 1 << 30;
+    assert(!procamFolderOnCard(QStringLiteral("/home/defaultuser/Videos/Camera")));
+    assert(procamFolderOnCard(QStringLiteral("/run/media/defaultuser/sdcard/Videos/ProCam")));
+    assert(procamRecordingLimit(180 * gb, QStringLiteral("ext4"), false, 100 * mb) == 180 * gb - 100 * mb);
+    assert(procamRecordingLimit(50 * mb, QStringLiteral("ext4"), false, 100 * mb) == 0);
+    assert(procamRecordingLimit(50 * mb, QStringLiteral("exfat"), true, 100 * mb) == 50 * mb);
+    assert(procamRecordingLimit(64 * gb, QStringLiteral("exfat"), true, 100 * mb) == 64 * gb);
+    assert(procamRecordingLimit(64 * gb, QStringLiteral("vfat"), true, 100 * mb) == 0xffffffffLL);
+    assert(procamRecordingLimit(2 * gb, QStringLiteral("vfat"), true, 100 * mb) == 2 * gb);
     return 0;
 }

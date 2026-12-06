@@ -618,6 +618,8 @@ PinchArea {
     // Shown while focus lock holds, also while filming; a tap goes back to
     // continuous focus.
     FloatingChip {
+        id: focusLockChip
+
         x: floatingTopBar.x + (floatingTopBar.width - width) / 2
         y: floatingTopBar.y + floatingTopBar.height + Theme.paddingMedium
         z: 3
@@ -627,6 +629,68 @@ PinchArea {
         checked: true
         text: "AF locked"
         onClicked: captureView.unlockFocus()
+    }
+
+    // The scene has turned dark and night mode is off: says for a few
+    // seconds that night mode is there (the moon in the top bar is easy to
+    // miss), and switches it on by a tap. Not more than once a minute.
+    FloatingChip {
+        id: nightHint
+
+        property real lastShownMs: 0
+        readonly property bool shown: nightHintTimer.running && nightChip.visible && !Settings.nightMode
+                                      && floatingTopBar.visible && !overlay._exposed
+                                      && !!captureView && !captureView.captureBusy
+
+        x: floatingTopBar.x + (floatingTopBar.width - width) / 2
+        y: (focusLockChip.visible ? focusLockChip.y + focusLockChip.height
+                                  : floatingTopBar.y + floatingTopBar.height) + Theme.paddingMedium
+        z: 3
+        width: nightHintRow.width + 2 * Theme.paddingLarge
+        height: Theme.itemSizeExtraSmall
+        menuDots: false
+        enabled: shown
+        opacity: shown ? 1.0 : 0.0
+        visible: opacity > 0.0
+        Behavior on opacity { FadeAnimator {} }
+        onClicked: Settings.nightMode = true
+
+        Row {
+            id: nightHintRow
+
+            anchors.centerIn: parent
+            spacing: Theme.paddingMedium
+
+            MoonIcon {
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Label {
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Dark scene: try Night mode"
+                font.pixelSize: Theme.fontSizeSmall
+                color: Theme.lightPrimaryColor
+            }
+        }
+
+        Timer {
+            id: nightHintTimer
+
+            interval: 6000
+        }
+
+        Connections {
+            target: captureView
+            ignoreUnknownSignals: true
+            onSceneDarkChanged: {
+                if (!captureView.sceneDark) {
+                    nightHintTimer.stop()
+                } else if (!Settings.nightMode && Date.now() - nightHint.lastShownMs > 60000) {
+                    nightHint.lastShownMs = Date.now()
+                    nightHintTimer.restart()
+                }
+            }
+        }
     }
 
     Item {

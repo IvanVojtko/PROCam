@@ -96,6 +96,12 @@ class Camera2Preview : public QQuickItem
     // Viewfinder scanning, a few times a second on a worker thread: QR codes
     // and documents (SceneScan).
     Q_PROPERTY(bool qrDetection READ qrDetection WRITE setQrDetection NOTIFY qrDetectionChanged)
+    // RAW metering for HDR bursts: once the scene has settled, one RAW frame
+    // is measured (the bridge's capture-raw-meter, nothing saved) for how
+    // close its highlights are to the sensor's clip level; sceneInfo() then
+    // carries rawPeak, rawClipped and rawExposure for the burst plan. Again
+    // after the exposure or the framing changes.
+    Q_PROPERTY(bool rawMetering READ rawMetering WRITE setRawMetering NOTIFY rawMeteringChanged)
     Q_PROPERTY(bool documentDetection READ documentDetection WRITE setDocumentDetection NOTIFY documentDetectionChanged)
     // The QR code in view ("" for none; kept 1.5 s after it was last read,
     // as a moving phone blurs it now and then), and where it is drawn
@@ -135,11 +141,15 @@ public:
     // thumbnail while the photo is processed. Returns a file URL or "".
     Q_INVOKABLE QString saveThumbnail(int captureRotation);
     // For the burst plan: motion (frame widths per second, -1 unknown),
-    // subjectMotion (0..1), faceLuma (0..1, -1 without a face), faceClipped.
+    // subjectMotion (0..1), faceLuma (0..1, -1 without a face), faceClipped;
+    // with a current RAW measurement (rawMetering) also rawPeak, rawClipped
+    // and rawExposure (ISO x nanoseconds of the measured frame).
     Q_INVOKABLE QVariantMap sceneInfo() const;
-    // A gyroscope reading in degrees per second (QML Gyroscope), for the
-    // night burst plan (PreviewAnalysis::GyroMeter).
-    Q_INVOKABLE void addGyroReading(qreal x, qreal y, qreal z);
+    // A gyroscope reading in degrees per second (QML Gyroscope) with its
+    // time stamp in microseconds, for the night burst plan
+    // (PreviewAnalysis::GyroMeter) and for the shake of each burst frame
+    // (GyroTrace).
+    Q_INVOKABLE void addGyroReading(qreal x, qreal y, qreal z, qreal timestampUs = 0);
     void setRawCaptureFormat(const QString &rawCaptureFormat);
     void setMaxFrameRate(int maxFrameRate);
 
@@ -236,6 +246,8 @@ public:
     bool recording() const { return m_recording; }
     bool qrDetection() const { return m_qrDetection; }
     void setQrDetection(bool enabled);
+    bool rawMetering() const { return m_rawMetering; }
+    void setRawMetering(bool enabled);
     bool documentDetection() const { return m_documentDetection; }
     void setDocumentDetection(bool enabled);
     QString qrCode() const { return m_qrCode; }
@@ -248,6 +260,10 @@ public:
     // saveThumbnail() does): [x0, y0, ... x3, y3], normalised and clockwise
     // from the top-left; empty without a document.
     Q_INVOKABLE QVariantList documentPhotoCorners(int captureRotation) const;
+    // Where on the outlined document the lens should focus before it is
+    // scanned (its print: SceneScan::documentFocusPoint), in this item's
+    // coordinates; (-1, -1) without a document.
+    Q_INVOKABLE QPointF documentFocusPoint() const;
 
     // Records to path (an .mp4 that must not exist yet); orientation is the
     // clockwise rotation players apply (0, 90, 180, 270). recordingStarted
@@ -399,6 +415,7 @@ signals:
     // bridge's stage); the app records through gst-droid instead.
     void videoStreamUnavailable(const QString &error);
     void qrDetectionChanged();
+    void rawMeteringChanged();
     void documentDetectionChanged();
     void qrCodeChanged();
     void documentChanged();
@@ -508,6 +525,9 @@ private:
     QElapsedTimer m_histogramTimer;
     PreviewAnalysis::MotionMeter m_motionMeter;
     PreviewAnalysis::GyroMeter m_gyroMeter;
+    // Which clock the gyroscope's stamps were found on ('b', 'm', or 'a' for
+    // none: the time of arrival is used), for the log.
+    char m_gyroClock = 0;
     QElapsedTimer m_motionClock;
     std::vector<std::array<float, 4>> m_faces;
     // The last detected faces, kept for 1.5 s after detection drops out
@@ -564,6 +584,26 @@ private:
     QElapsedTimer m_captureClock;
 
     bool m_qrDetection = false;
+    // RAW metering. The measurement holds while the exposure stays within
+    // 0.3 EV and the viewfinder has not travelled far (motion summed up, in
+    // frame widths); m_rawMeterRequestMs >= 0 while a frame is awaited.
+    struct RawMeter {
+        bool valid = false;
+        double peak = 0, bright = -1, clipped = 0, exposure = 0, travel = 0;
+        qint64 atMs = 0;
+    };
+    void updateRawMeter(qint64 nowMs);
+    void parseRawMeter(const QMap<QString, QString> &fields);
+    bool m_rawMetering = false;
+    RawMeter m_rawMeter;
+    qint64 m_rawMeterRequestMs = -1;
+    // The answer on its way was measured in other light (the torch changed).
+    bool m_rawMeterStale = false;
+    qint64 m_rawMeterLastRequestMs = -100000;
+    qint64 m_rawMeterMotionMs = -1;
+    qint64 m_exposureChangedMs = 0;
+    double m_settledExposure = 0;
+    int m_rawMeterFailures = 0;
     bool m_documentDetection = false;
     // One scan at a time; results of a scan started before clearScan()
     // (another camera, detection off) are dropped by generation.
@@ -579,6 +619,8 @@ private:
     SceneScan::Quad m_document;
     int m_documentHits = 0;
     int m_documentMisses = 0;
+    // Normalised to the frame, as m_document.
+    QPointF m_documentFocus = QPointF(0.5, 0.5);
 };
 
 #endif

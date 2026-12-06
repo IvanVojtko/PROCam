@@ -38,6 +38,15 @@ struct RenderSettings {
     // Tone refinements: black point, white point, clarity and 5% more
     // saturation (FinishOptions / YuvOptions).
     bool toneRefinements = true;
+    // Highlights up to the camera's own metered rendering where the lens
+    // shading table darkens the frame (FinishOptions::highlightRoom), and
+    // the pull of a cool cast towards neutral at dusk (FinishOptions::
+    // coolCast). RAW photos only.
+    // Frames that shook during their exposure (gyro_blur_px in the frames'
+    // metadata) count less in the merge and are not the reference.
+    bool shakeWeights = true;
+    bool exposureCorrection = true;
+    bool castCorrection = true;
 };
 
 // Every RAW frame of a render was only partly written by the HAL

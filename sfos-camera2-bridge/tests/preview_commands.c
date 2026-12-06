@@ -5,6 +5,56 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../android/preview_commands.h"
+#include "../android/raw_meter.h"
+
+// A RAW16 frame of `level` (share of the range above black) with the top
+// `bright_rows` rows at `bright`.
+static void fill_raw(uint8_t *data, int width, int height, int row_stride, int black, int white,
+                     float level, float bright, int bright_rows) {
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const float v = y < bright_rows ? bright : level;
+            const int value = black + (int)(v * (float)(white - black) + 0.5f);
+            data[(size_t)y * row_stride + 2 * x] = (uint8_t)(value & 0xff);
+            data[(size_t)y * row_stride + 2 * x + 1] = (uint8_t)(value >> 8);
+        }
+    }
+}
+static void raw_meter_tests(void) {
+    enum { W = 640, H = 480, STRIDE = 2 * W + 32 };
+    static uint8_t data[(size_t)STRIDE * H];
+    const int32_t black[4] = { 64, 64, 64, 64 };
+    struct raw_meter_stats stats;
+    // An even scene at a third of the range: that is its peak, nothing clipped.
+    fill_raw(data, W, H, STRIDE, 64, 1023, 0.34f, 0.34f, 0);
+    assert(raw_meter_measure(data, sizeof(data), W, H, STRIDE, black, 1023, &stats) == 0);
+    assert(stats.peak > 0.33f && stats.peak < 0.35f && stats.median > 0.33f && stats.median < 0.35f);
+    assert(stats.clipped == 0.0f && stats.cells == (W / 8) * (H / 8));
+    assert(stats.bright > 0.33f && stats.bright < 0.35f);
+    // A tenth of the frame clipped: the peak is at the clip level.
+    fill_raw(data, W, H, STRIDE, 64, 1023, 0.2f, 1.0f, H / 10);
+    assert(raw_meter_measure(data, sizeof(data), W, H, STRIDE, black, 1023, &stats) == 0);
+    assert(stats.peak > 0.99f && stats.clipped > 0.09f && stats.clipped < 0.11f);
+    assert(stats.bright > 0.99f);
+    assert(stats.median > 0.19f && stats.median < 0.21f);
+    // A highlight smaller than 0.1% of the frame does not set the peak.
+    fill_raw(data, W, H, STRIDE, 64, 1023, 0.2f, 0.2f, 0);
+    for (int x = 0; x < 16; ++x) data[2 * x + 1] = 0x03, data[2 * x] = 0xff;
+    assert(raw_meter_measure(data, sizeof(data), W, H, STRIDE, black, 1023, &stats) == 0);
+    assert(stats.peak < 0.21f && stats.clipped > 0.0f && stats.clipped < 0.001f);
+    // A lamp (0.4% of the frame) sets the peak, not the brightest 1%.
+    for (int x = 0; x < W / 4; ++x) data[2 * x + 1] = 0x03, data[2 * x] = 0xff;
+    assert(raw_meter_measure(data, sizeof(data), W, H, STRIDE, black, 1023, &stats) == 0);
+    assert(stats.peak > 0.99f && stats.bright < 0.21f && stats.clipped > 0.003f && stats.clipped < 0.005f);
+    // Values below black count as black; unusable frames are refused.
+    memset(data, 0, sizeof(data));
+    assert(raw_meter_measure(data, sizeof(data), W, H, STRIDE, black, 1023, &stats) == 0);
+    assert(stats.peak == 0.0f && stats.clipped == 0.0f);
+    assert(raw_meter_measure(data, sizeof(data) - 1 - 32, W, H, STRIDE, black, 1023, &stats) == -1);
+    assert(raw_meter_measure(data, sizeof(data), W, H, W, black, 1023, &stats) == -1);
+    assert(raw_meter_measure(data, sizeof(data), W, H, STRIDE, black, 64, &stats) == -1);
+    assert(raw_meter_measure(NULL, sizeof(data), W, H, STRIDE, black, 1023, &stats) == -1);
+}
 
 static struct preview_command command;
 static void invalid(const char *text) {
@@ -39,6 +89,12 @@ int main(void) {
     record_invalid("record-start -90 /a.mp4");
     record_invalid("record-start 90 relative.mp4");
     record_invalid("record-start 9x /a.mp4");
+    raw_meter_tests();
+    assert(preview_parse_capture_command("capture-raw-meter", &command));
+    assert(command.type == PREVIEW_COMMAND_CAPTURE_RAW_METER);
+    assert(preview_parse_capture_command(" capture-raw-meter\r", &command));
+    assert(command.type == PREVIEW_COMMAND_CAPTURE_RAW_METER);
+    invalid("capture-raw-meter /tmp/a.raw");
     assert(preview_parse_capture_command("capture-raw /tmp/a.raw /tmp/a.json", &command));
     assert(command.type == PREVIEW_COMMAND_CAPTURE_RAW);
     assert(!strcmp(command.path, "/tmp/a.raw"));

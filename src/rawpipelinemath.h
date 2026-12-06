@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <thread>
 #include <vector>
@@ -135,7 +136,39 @@ struct MergeOptions {
     // (mergeTileCount(width) x mergeTileCount(height), row major), e.g.
     // relativeTileNoise() of an earlier merge; null or a wrong size for 1.
     const std::vector<float> *tileNoise = nullptr;
+    // Optional motion blur of each alternate frame beyond the reference's,
+    // in plane pixels (one per alternate; e.g. from the gyroscope during
+    // the exposure, shakeBlurExcess()). A shaken frame then counts less
+    // the finer the detail: its weight at a frequency is what such a blur
+    // leaves of it there (squared), so it still helps against coarse noise
+    // and no longer softens the picture. Only where there is detail to
+    // soften: a coefficient whose power in the plain average is below one
+    // frame's noise holds mostly noise, which every frame reduces equally
+    // (MergeBlurDetail: the power, in units of that noise, at which the
+    // weights apply by half). Null, a wrong size, or no frame beyond
+    // MergeBlurFloor: all frames count equally.
+    const std::vector<float> *frameBlur = nullptr;
 };
+constexpr float MergeBlurFloor = 0.25f;
+constexpr float MergeBlurDetail = 0.3f;
+// The weight of a frame blurred by blur plane pixels at a frequency in
+// cycles per plane pixel (a box blur's response, as a Gaussian, squared).
+inline float mergeBlurWeight(float blur, float frequency)
+{
+    const float x = 3.14159265f * blur * frequency;
+    return std::exp(-x * x / 3.0f);
+}
+// Motion blur per frame in sensor pixels (GyroTrace::Shake::blurPx; the
+// reference first) as MergeOptions::frameBlur: what each alternate has
+// beyond the reference, in plane pixels (half the sensor's). Empty when any
+// frame has none (negative).
+std::vector<float> shakeBlurExcess(const std::vector<double> &blurPx);
+// Whether a frame with this blur may be the burst's reference: within half
+// a pixel (or a quarter more) of the steadiest frame.
+inline bool shakeAllowsReference(double blurPx, double steadiestPx)
+{
+    return blurPx <= steadiestPx + std::max(0.5, 0.25 * steadiestPx);
+}
 struct MergeStats {
     // Average Wiener weight pulling alternates towards the reference: 0 when
     // every alternate merged fully, 1 when all were rejected as motion.
@@ -146,6 +179,10 @@ struct MergeStats {
     // rejected (motion, a flickering light).
     int tilesX = 0, tilesY = 0;
     std::vector<float> tileFrames;
+    // How many frames the weights (MergeOptions::frameBlur) left on
+    // average, by the noise they let through; the frame count without
+    // weights.
+    double weightedFrames = 0;
 };
 // Noise variance of each tile of a merge relative to its typical tile (the
 // median), at least 1: tiles that averaged fewer frames kept more noise.
@@ -226,6 +263,18 @@ struct FinishOptions {
     // Night mode: dark scenes are lifted up to 8x the metered exposure (3x
     // otherwise), towards a dusk-like key rather than daylight.
     bool night = false;
+    // How far the highlight exposure may rise above targetGain. A lens
+    // shading table that darkens the centre instead of only brightening the
+    // corners (the bundled Jolla Phone 2 one: centre 0.45, corners 2) leaves
+    // the whole frame that much darker than the camera's own rendering of
+    // the metered exposure. The scene key lifts shadows and mid-tones
+    // anyway, but highlights stayed down there: snow, fog and paper came out
+    // grey. 1 / the table's centre gain; 1 = highlights stop at targetGain.
+    double highlightRoom = 1.0;
+    // Cool cast: strength (0..1) of the pull towards neutral when the
+    // near-neutral part of the scene is bluish as a whole (snow and concrete
+    // at dusk, beyond the camera's white balance range). 0 = off.
+    double coolCast = 0.0;
     // Noise of the merged planes (variance = scale * signal + offset at the
     // captured exposure, normalised units); all zero when unknown. In night
     // mode it limits the lift for scenes with little light (nightLiftCap).
@@ -274,6 +323,12 @@ struct FinishStats {
     // Tone refinements applied: display black point (0 = none), white
     // stretch (1 = none), and the measured output extremes.
     double blackPoint = 0, whiteScale = 1, lowLevel = 0, highLevel = 0;
+    // Cool cast correction: gains applied to red and blue (1 = none).
+    // What decided it: the share of the bright half that is already
+    // neutral, the share that has the common cast, and that cast (half the
+    // log blue/red ratio, positive = bluish).
+    double castRed = 1, castBlue = 1;
+    double castNeutralShare = 0, castClusterShare = 0, castCool = 0;
     // Milliseconds per stage: mosaic, demosaic, chroma, tone, apply, sharpen.
     std::array<double, 6> stageMs{{0, 0, 0, 0, 0, 0}};
 };
@@ -355,7 +410,8 @@ struct BurstPlan {
     // frames, fewer of them.
     bool tripod = false;
 };
-// clippedFraction: share of preview pixels in the top histogram bin.
+// clippedFraction: share of preview pixels in the top histogram bin; only
+// used where the scene has no RAW measurement (BurstScene::rawPeak).
 // equalExposure: frames at the metered exposure (YUV bursts, whose tone
 // curve is already applied, gain nothing from underexposure).
 // night: night mode, for scenes too dark for the preview's auto exposure:
@@ -388,7 +444,56 @@ struct BurstScene {
     // viewfinder.
     double faceLuma = -1.0;
     double faceClipped = 0.0;
+    // The sensor's headroom, from a RAW frame measured in the viewfinder
+    // (the bridge's capture-raw-meter) and scaled to the metered exposure:
+    // the brightest 0.1% of the frame by its strongest channel, as a share
+    // of the sensor's range (1 = clipped), and the share of clipped pixels.
+    // Negative rawPeak = not measured: the viewfinder's clipped share
+    // decides, as for YUV bursts.
+    double rawPeak = -1.0;
+    double rawClipped = 0.0;
+    // The brightest 1%, same measure (negative = not measured): a lit wall
+    // or a window, where the peak already follows a lamp. Night mode
+    // exposes for it.
+    double rawBright = -1.0;
 };
+// With a RAW measurement, where the brightest 0.1% of the frame is exposed
+// to (share of the sensor's range), and how far above the metered exposure
+// a burst may go for that (EV).
+constexpr double RawPeakTarget = 0.7;
+constexpr double RawOverMeteredEv = 0.5;
+// A RAW meter reading from this share of the sensor's range on is clipped
+// (the bridge's raw_meter.h counts clipped pixels from the same level).
+constexpr double RawClipLevel = 0.97;
+// A RAW meter reading (BurstScene::rawPeak, rawBright) taken at one
+// exposure, for an exposure `ratio` times that. A clipped reading says only
+// "at least this much" and stays clipped: a street at dusk measured clipped
+// (2.5% of the pixels) and scaled by 0.89 read as 0.89, got 0.35 EV of
+// headroom instead of 1.7, and its sky came out blown.
+inline double scaledRawLevel(double level, double ratio)
+{
+    return level >= RawClipLevel ? std::max(1.0, level * ratio) : level * ratio;
+}
+// Night mode collects up to 2 EV more than metered, but only as far as the
+// brightest 1% of the frame stays below this share of the sensor's range:
+// lamps may clip, a lit wall may not (real shots in a lit room clipped 3-5%
+// of the frame, which rendered as grey and coloured patches).
+constexpr double NightBrightTarget = 0.85;
+// Night mode where even the highest ISO does not reach that exposure (the
+// sensor's own noise is then as strong as the picture: a cellar at ISO
+// 19200 had 6 levels of signal under 6 of noise per pixel): frames get
+// longer instead, up to this many times what the blur budget allows for
+// the hand speed measured at the shutter press. That reading is about the
+// fastest the hand moves during the burst (11 real bursts: the typical
+// frame moved a third as fast), the frames that did shake are weighted
+// down in the merge (MergeOptions::frameBlur), and the denoising such a
+// scene needs hides more blur than this adds. Twice the frame time doubles
+// the signal over that noise; twice the frames only gains 1.4x. About
+// NightHandheldSeconds of light in all then, in at least
+// NightMinLongFrames frames, so the phone is not held for much longer.
+constexpr double NightDarkBudgetFactor = 3.0;
+constexpr double NightHandheldSeconds = 2.0;
+constexpr int NightMinLongFrames = 8;
 // With motion known, each frame is as long as keeps the blur within about
 // 1.5 pixels (2.5 in night mode, which has strong denoising): longer when
 // the phone is held still, shorter when it moves, instead of the fixed

@@ -522,14 +522,29 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             exposures.resize(count);
         }
 
+        // How far the picture moved during each frame's exposure, by the
+        // gyroscope (sensor pixels; the app writes gyro_blur_px into the
+        // frames' metadata): all frames or none.
+        std::vector<double> shake(count, -1.0);
+        bool shakeKnown = settings.shakeWeights && count > 1;
+        double steadiest = -1;
+        for (int i = 0; i < count && shakeKnown; ++i) {
+            const QJsonValue blur = metadata[i].value(QStringLiteral("gyro_blur_px"));
+            shake[i] = blur.isDouble() ? blur.toDouble() : -1.0;
+            shakeKnown = shake[i] >= 0;
+            if (shakeKnown && (steadiest < 0 || shake[i] < steadiest)) steadiest = shake[i];
+        }
         // Reference: the sharpest frame (least shake). A burst spans half a
         // second at most, and on a real indoor burst at 1/15 s the sharpest
         // frame was the sixth, 10% sharper than the best of the first three.
+        // Among the steadiest frames where the gyroscope says which they
+        // are: in a dark burst the sharpness measure also sees noise.
         std::vector<std::vector<float>> grays(count);
         int reference = 0;
         if (count > 1) {
             double best = -1;
             for (int i = 0; i < count; ++i) {
+                if (shakeKnown && !shakeAllowsReference(shake[i], steadiest)) continue;
                 std::vector<float> gray = greenImage(*frames[i], exposures[0] / exposures[i]);
                 const double s = sharpness(gray, frames[i]->width / 2, frames[i]->height / 2);
                 if (s > best) {
@@ -546,6 +561,10 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         std::swap(metadata[0], metadata[reference]);
         std::swap(exposures[0], exposures[reference]);
         std::swap(grays[0], grays[reference]);
+        std::swap(shake[0], shake[reference]);
+        // Shaken frames count less in the merge, the finer the detail
+        // (MergeOptions::frameBlur).
+        const std::vector<float> shakeExcess = shakeKnown ? shakeBlurExcess(shake) : std::vector<float>();
         std::vector<double> gains(count);
         for (int i = 0; i < count; ++i) gains[i] = exposures[0] / exposures[i];
         const int planeWidth = frames[0]->width / 2, planeHeight = frames[0]->height / 2;
@@ -600,6 +619,7 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         const double expectedNoise = std::sqrt(noise.meanVariance(expectedShadow) / count) / expectedShadow;
         const double severity = std::max(0.0, std::min(1.0, (expectedNoise - 0.015) / 0.085));
         MergeOptions mergeOptions;
+        if (!shakeExcess.empty()) mergeOptions.frameBlur = &shakeExcess;
         mergeOptions.spatialStrength = (1.0 + 1.5 * severity) * std::max(0.0, settings.spatialDenoise);
         mergeOptions.spatialFloor = settings.spatialFloor >= 0 ? settings.spatialFloor : 0.5 * severity;
         mergeOptions.spatialPilot = settings.spatialPilot >= 0 ? settings.spatialPilot : 2.5 * severity;
@@ -621,6 +641,8 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         MergeOptions temporalOnly = mergeOptions;
         temporalOnly.spatialStrength = 0.0;
         Planes merged = merge(pointers, gains, alignments, noise, learned ? temporalOnly : mergeOptions, &mergeStats);
+        // Fewer than count where shaken frames were weighted down.
+        const double mergedFrames = mergeStats.weightedFrames > 0 ? mergeStats.weightedFrames : double(count);
         QJsonObject learnedInfo;
         if (learned) {
             // Planes in units of the white level, as the network was trained.
@@ -668,7 +690,7 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
                 // mid grey up it fades out, as road and foliage got softer
                 // and showed a faint 2-pixel green checker the grain hid.
                 if (nightLift > 1.0) {
-                    const double frames = 1.0 + (count - 1) * (1.0 - mergeStats.rejection);
+                    const double frames = 1.0 + (mergedFrames - 1) * (1.0 - mergeStats.rejection);
                     NoiseModel residual = noise;
                     for (int k = 0; k < 4; ++k) {
                         residual.scale[k] /= frames;
@@ -746,7 +768,7 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             }
         }
         // Noise relative to signal at metered mid grey, after merging.
-        const double effectiveFrames = 1.0 + (count - 1) * (1.0 - mergeStats.rejection);
+        const double effectiveFrames = 1.0 + (mergedFrames - 1) * (1.0 - mergeStats.rejection);
         const double midGrey = 0.18 / options.targetGain / nightLift;
         options.relativeNoise = std::sqrt(noise.meanVariance(midGrey) / effectiveFrames) / midGrey;
         options.blackNoise = std::sqrt(noise.meanVariance(0.0) / effectiveFrames);
@@ -754,6 +776,45 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         for (int k = 0; k < 4; ++k) {
             options.mergedNoise.scale[k] /= effectiveFrames;
             options.mergedNoise.offset[k] /= effectiveFrames;
+        }
+        // Highlights up to the camera's own rendering of the metered
+        // exposure: the shading table's centre gain is the factor by which
+        // the frame is darker than that (FinishOptions::highlightRoom).
+        // Night mode too: a lit room came out darker and greyer than the
+        // normal photo of it (mid tones 116 against 158 of 255), and with
+        // this the two match; scenes that are dark with small lights, where
+        // night mode's own lift decides, barely change.
+        if (settings.exposureCorrection && options.shading) {
+            double centre = 0;
+            int greens = 0;
+            for (int p = 0; p < 4; ++p) {
+                if (phaseChannel(cfa, p) != 1) continue;
+                centre += shading.gain(p, 0.5, 0.5);
+                ++greens;
+            }
+            if (greens && centre > 0) options.highlightRoom = std::max(1.0, std::min(4.0, greens / centre));
+        }
+        // The cast is corrected only where the camera chose the white
+        // balance: not with a preset or a colour temperature.
+        const bool autoWhiteBalance = m.value(QStringLiteral("color_temperature_requested_kelvin")).toInt() == 0
+                && m.value(QStringLiteral("requested_settings")).toObject()
+                        .value(QStringLiteral("whiteBalance")).toInt() == 0;
+        if (settings.castCorrection && autoWhiteBalance && !options.night && wb.size() == 4) {
+            // Cool cast: where the camera's white balance is at its cool end
+            // (red gain well above blue: the Jolla Phone 2 stops near 1.5)
+            // in dim daylight: dusk, deep shade. In full daylight the white
+            // balance is right and blue things are blue; darker than dusk
+            // the light is lamps and screens, whose colour belongs to the
+            // scene. Metered exposure as ISO x nanoseconds: overcast noon
+            // about 1e9, dusk 2e10, a lit room at night from 5e10.
+            const double metered = m.value(QStringLiteral("iso")).toDouble()
+                    * m.value(QStringLiteral("exposure_time_ns")).toDouble() * std::max(0.05, settings.targetGain);
+            auto ramp = [](double v, double from, double to) {
+                return std::max(0.0, std::min(1.0, (v - from) / (to - from)));
+            };
+            const double blue = options.wbGains[3] > 0 ? options.wbGains[0] / options.wbGains[3] : 0.0;
+            options.coolCast = 0.6 * ramp(blue, 1.38, 1.46) * ramp(std::log(std::max(metered, 1.0)), std::log(5e9), std::log(1.5e10))
+                    * (1.0 - ramp(std::log(std::max(metered, 1.0)), std::log(3.5e10), std::log(6e10)));
         }
         FinishStats finishStats;
         const RgbImage rgb = finish(merged, options, &finishStats);
@@ -768,6 +829,16 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         if (info) {
             QJsonObject p;
             p.insert(QStringLiteral("frames"), count);
+            if (shakeKnown) {
+                // Per frame as merged (the reference first), sensor pixels.
+                QJsonArray blurs;
+                for (double blur : shake) blurs.append(std::round(blur * 100) / 100);
+                QJsonObject shaken;
+                shaken.insert(QStringLiteral("blur_px"), blurs);
+                shaken.insert(QStringLiteral("steadiest_px"), steadiest);
+                shaken.insert(QStringLiteral("weighted_frames"), mergedFrames);
+                p.insert(QStringLiteral("shake"), shaken);
+            }
             if (exposureOutliers) p.insert(QStringLiteral("exposure_outliers"), exposureOutliers);
             if (damagedFrames) p.insert(QStringLiteral("damaged_frames"), damagedFrames);
             p.insert(QStringLiteral("reference_frame"), reference);
@@ -804,6 +875,18 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             }
             p.insert(QStringLiteral("long_gain"), finishStats.longGain);
             p.insert(QStringLiteral("key_level"), finishStats.keyLevel);
+            p.insert(QStringLiteral("highlight_level"), finishStats.highlightLevel);
+            p.insert(QStringLiteral("highlight_room"), options.highlightRoom);
+            if (options.coolCast > 0) {
+                QJsonObject cast;
+                cast.insert(QStringLiteral("strength"), options.coolCast);
+                cast.insert(QStringLiteral("red_gain"), finishStats.castRed);
+                cast.insert(QStringLiteral("blue_gain"), finishStats.castBlue);
+                cast.insert(QStringLiteral("neutral_share"), finishStats.castNeutralShare);
+                cast.insert(QStringLiteral("cluster_share"), finishStats.castClusterShare);
+                cast.insert(QStringLiteral("cool"), finishStats.castCool);
+                p.insert(QStringLiteral("cool_cast"), cast);
+            }
             if (options.night) {
                 p.insert(QStringLiteral("key_snr"), finishStats.keySnr);
                 p.insert(QStringLiteral("night_lift_cap"), finishStats.nightLiftCap);

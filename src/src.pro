@@ -54,7 +54,7 @@ SOURCES += rawbracket.cpp \
 HEADERS += rawbracket.h rawbracketmath.h \
         rawpipeline.h rawpipelinemath.h rawframecheck.h raisr.h mldenoise.h \
         previewsize.h previewaids.h videoencoderlimits.h storagefolders.h \
-        camera2preview.h \
+        camera2preview.h gyrotrace.h \
         scenescan.h \
         previewnode.h \
         capturemodel.h \

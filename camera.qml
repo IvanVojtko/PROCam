@@ -185,6 +185,12 @@ ApplicationWindow {
         captureMirror: frontFacing && Settings.global.mirrorSelfies
         fill: Settings.global.viewfinderFill
         photoAspect: videoMode ? "16:9" : Settings.photoAspect
+        // The sensor's highlight headroom for HDR bursts, from a RAW frame
+        // measured once the scene has settled. Night mode too: it collects
+        // more light than metered only as far as lit walls and windows
+        // stay unclipped.
+        rawMetering: Settings.global.rawMetering && hdrCapture && rawCaptureFormat === "raw16"
+                     && !videoMode
         // Scanning the photo viewfinder, paused while a photo is taken.
         qrDetection: Settings.global.qrFilterEnabled && !videoMode && !window.camera2CaptureBusy
         documentDetection: Settings.global.documentDetection && !videoMode && !frontFacing

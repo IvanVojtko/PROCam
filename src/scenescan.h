@@ -74,6 +74,23 @@ double rectangleAspect(const Quad &corners, const QSizeF &imageSize, double foca
 // has there and at most maxPixels.
 QImage rectified(const QImage &image, const Quad &corners, qint64 maxPixels, double focalLength = 0);
 
+// Where on a document (corners normalised, as Document::corners) the lens
+// should focus: the spot with the most detail (print), normalised to the
+// frame. The middle of a page is often blank paper, which autofocus cannot
+// hold on to (a real scan was taken with the lens a long way off).
+QPointF documentFocusPoint(const PreviewAnalysis::LumaView &luma, const Quad &corners);
+
+// A flattened page with its paper made white and evenly lit, as a scanner
+// shows it: each colour channel is divided by the paper's level there (the
+// bright level of the surrounding area), which removes a colour cast (a
+// real page by a window came out sky blue) and the shading across the page
+// and leaves the print's contrast. Dark areas larger than a cell (photos,
+// logos) keep the page's overall level. Only pages: an image where less
+// than PaperShare of the pixels are near that paper level (a photograph, a
+// coloured card) is returned as it is. paperShare: the share found.
+constexpr double PaperShare = 0.55;
+QImage whitenedPaper(const QImage &scan, double *paperShare = nullptr);
+
 }
 
 #endif

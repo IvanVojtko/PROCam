@@ -1,4 +1,5 @@
 #include "camera2preview.h"
+#include "gyrotrace.h"
 #include "exifutils.h"
 #include "imageadjustments.h"
 #include "previewaids.h"
@@ -822,6 +823,11 @@ void Camera2Preview::setFlashMode(const QString &flashMode)
     const QString mode = flashMode == QLatin1String("auto") || flashMode == QLatin1String("on")
             || flashMode == QLatin1String("torch") ? flashMode : QStringLiteral("off");
     if (m_flashMode == mode) return;
+    // The light changes with a torch: the RAW measurement no longer holds.
+    if ((m_flashMode == QLatin1String("torch")) != (mode == QLatin1String("torch"))) {
+        m_rawMeter.valid = false;
+        m_rawMeterStale = m_rawMeterRequestMs >= 0;
+    }
     m_flashMode = mode;
     emit flashModeChanged();
     sendFlashMode();
@@ -1097,6 +1103,103 @@ QPointF Camera2Preview::mapFromFrame(const QPointF &point) const
                    drawRect.y() + (v * shown.height() - sourceRect.y()) / sourceRect.height() * drawRect.height());
 }
 
+void Camera2Preview::setRawMetering(bool enabled)
+{
+    if (m_rawMetering == enabled) {
+        return;
+    }
+    m_rawMetering = enabled;
+    emit rawMeteringChanged();
+}
+
+// Called for every viewfinder frame. A metering frame is asked for when
+// there is no current measurement and the scene has settled: the exposure
+// steady for 300 ms and the phone no longer sweeping. Never during a
+// capture or a recording, at most every 800 ms, and not at all once the
+// camera has refused three times in a row.
+void Camera2Preview::updateRawMeter(qint64 nowMs)
+{
+    const double motion = m_motionMeter.motion();
+    if (m_rawMeter.valid && m_rawMeterMotionMs >= 0 && motion > 0)
+        m_rawMeter.travel += motion * (nowMs - m_rawMeterMotionMs) / 1000.0;
+    m_rawMeterMotionMs = nowMs;
+    const double exposure = double(m_liveSensorSensitivity) * m_liveExposureTime.toDouble();
+    if (!(exposure > 0)) {
+        return;
+    }
+    if (!(m_settledExposure > 0) || std::abs(std::log2(exposure / m_settledExposure)) > 0.1) {
+        m_settledExposure = exposure;
+        m_exposureChangedMs = nowMs;
+    }
+    if (m_rawMeterRequestMs >= 0) {
+        if (nowMs - m_rawMeterRequestMs < 2500) {
+            return;
+        }
+        m_rawMeterRequestMs = -1; // no answer: the bridge gives up after 1.5 s
+        ++m_rawMeterFailures;
+    }
+    if (!m_rawMetering || m_rawMeterFailures >= 3 || !m_process || !m_running || !m_rawStreamActive
+            || m_rawCaptureFormat != QLatin1String("raw16") || m_previewCaptureRunning || m_recording) {
+        return;
+    }
+    if (nowMs - m_rawMeterLastRequestMs < 800 || nowMs - m_exposureChangedMs < 300 || motion > 0.06) {
+        return;
+    }
+    const bool current = m_rawMeter.valid && m_rawMeter.travel <= 0.15
+            && std::abs(std::log2(exposure / m_rawMeter.exposure)) <= 0.3;
+    if (current || m_process->write("capture-raw-meter\n") < 0) {
+        return;
+    }
+    m_rawMeterRequestMs = nowMs;
+    m_rawMeterLastRequestMs = nowMs;
+}
+
+void Camera2Preview::parseRawMeter(const QMap<QString, QString> &fields)
+{
+    m_rawMeterRequestMs = -1;
+    if (m_rawMeterStale) {
+        m_rawMeterStale = false;
+        return;
+    }
+    if (fields.value(QStringLiteral("raw-meter")) != QLatin1String("1")) {
+        const QString error = fields.value(QStringLiteral("error"));
+        // Busy with a capture or given up for one: not the camera's fault.
+        if (error != QLatin1String("busy") && error != QLatin1String("capture-started")) {
+            ++m_rawMeterFailures;
+            appendRawCaptureLog(QStringLiteral("raw-meter failed camera=%1 error=%2%3")
+                                .arg(m_cameraId, error, m_rawMeterFailures >= 3
+                                     ? QStringLiteral(" (metering off until the camera restarts)") : QString()));
+        }
+        return;
+    }
+    const double exposure = fields.value(QStringLiteral("iso")).toDouble()
+            * fields.value(QStringLiteral("shutter")).toDouble();
+    bool ok = false;
+    const double peak = fields.value(QStringLiteral("peak")).toDouble(&ok);
+    if (!ok || !(exposure > 0) || peak < 0) {
+        return;
+    }
+    const bool first = !m_rawMeter.valid;
+    const double before = m_rawMeter.peak;
+    m_rawMeterFailures = 0;
+    m_rawMeter.valid = true;
+    m_rawMeter.peak = qMin(1.0, peak);
+    // The brightest 1% (bridges before it was added: none).
+    const double bright = fields.value(QStringLiteral("bright")).toDouble(&ok);
+    m_rawMeter.bright = ok && bright >= 0 ? qMin(1.0, bright) : -1.0;
+    m_rawMeter.clipped = qBound(0.0, fields.value(QStringLiteral("clipped")).toDouble(), 1.0);
+    m_rawMeter.exposure = exposure;
+    m_rawMeter.travel = 0;
+    m_rawMeter.atMs = m_motionClock.isValid() ? m_motionClock.elapsed() : 0;
+    // The log follows the scene, not every repeat of the same reading.
+    if (first || std::abs(peak - before) > 0.1)
+        appendRawCaptureLog(QStringLiteral("raw-meter camera=%1 iso=%2 shutter=%3 peak=%4 bright=%5 clipped=%6 median=%7 ms=%8")
+                            .arg(m_cameraId, fields.value(QStringLiteral("iso")), fields.value(QStringLiteral("shutter")),
+                                 fields.value(QStringLiteral("peak")), fields.value(QStringLiteral("bright")),
+                                 fields.value(QStringLiteral("clipped")),
+                                 fields.value(QStringLiteral("median")), fields.value(QStringLiteral("ms"))));
+}
+
 void Camera2Preview::setQrDetection(bool enabled)
 {
     if (m_qrDetection == enabled) {
@@ -1157,6 +1260,11 @@ bool Camera2Preview::documentContains(qreal x, qreal y) const
     return polygon.containsPoint(QPointF(x, y), Qt::OddEvenFill);
 }
 
+QPointF Camera2Preview::documentFocusPoint() const
+{
+    return m_documentHits >= 2 ? mapFromFrame(m_documentFocus) : QPointF(-1, -1);
+}
+
 QVariantList Camera2Preview::documentPhotoCorners(int captureRotation) const
 {
     if (m_documentHits < 2 || !hasFrame()) {
@@ -1197,6 +1305,8 @@ struct ScanResult {
     bool documentFound = false;
     std::vector<SceneScan::QrCode> codes;
     SceneScan::Document document;
+    // Where its print is, for autofocus.
+    QPointF documentFocus;
     // Time spent, for preview-stats.
     qint64 qrNs = 0, documentNs = 0;
 };
@@ -1296,6 +1406,7 @@ void Camera2Preview::startScan()
                     m_documentHits = 1;
                 }
                 m_documentMisses = 0;
+                m_documentFocus = result.documentFocus;
                 if (!shown && m_documentHits >= 2) {
                     appendRawCaptureLog(QStringLiteral("scan document camera=%1 score=%2")
                                         .arg(m_cameraId).arg(result.document.score, 0, 'f', 2));
@@ -1329,6 +1440,8 @@ void Camera2Preview::startScan()
         if (document) {
             timer.restart();
             result.documentFound = SceneScan::findDocument(luma, &result.document);
+            if (result.documentFound)
+                result.documentFocus = SceneScan::documentFocusPoint(luma, result.document.corners);
             result.documentNs = timer.nsecsElapsed();
         }
         return result;
@@ -2104,6 +2217,12 @@ void Camera2Preview::startPreview()
     // (or camera) starts its viewfinder analysis afresh.
     m_motionMeter.reset();
     m_gyroMeter.reset();
+    m_rawMeter = RawMeter();
+    m_rawMeterRequestMs = -1;
+    m_rawMeterLastRequestMs = -100000;
+    m_rawMeterMotionMs = -1;
+    m_settledExposure = 0;
+    m_rawMeterFailures = 0;
     m_faces.clear();
     m_lastFaces.clear();
     m_subjectFaces.clear();
@@ -2464,6 +2583,7 @@ void Camera2Preview::parseFrames()
         }
         if (!m_motionClock.isValid()) m_motionClock.start();
         m_motionMeter.update(luma, m_motionClock.elapsed());
+        updateRawMeter(m_motionClock.elapsed());
         // The histogram (exposure readouts, burst planning) need not follow
         // every frame.
         if (!m_histogramTimer.isValid() || m_histogramTimer.elapsed() >= 150) {
@@ -2561,10 +2681,35 @@ QVariantList Camera2Preview::faces() const
     return list;
 }
 
-void Camera2Preview::addGyroReading(qreal x, qreal y, qreal z)
+void Camera2Preview::addGyroReading(qreal x, qreal y, qreal z, qreal timestampUs)
 {
     if (!m_motionClock.isValid()) m_motionClock.start();
     m_gyroMeter.update(x, y, z, m_motionClock.elapsed());
+    // Kept with its time on the clock the camera stamps frames with, so a
+    // burst can tell how far each frame moved while it was exposed. The
+    // sensor's own stamp where it is on a known clock (it is taken when
+    // the reading was made); otherwise the time it arrived here.
+    const qint64 boot = GyroTrace::clockNs(CLOCK_BOOTTIME), mono = GyroTrace::clockNs(CLOCK_MONOTONIC);
+    char clock = 0;
+    qint64 ns = GyroTrace::boottimeFromStamp(qint64(timestampUs * 1000.0), boot, mono, 2000000000, &clock);
+    if (ns < 0) {
+        ns = boot;
+        clock = 'a';
+    }
+    const double toRadians = 3.14159265358979323846 / 180.0;
+    GyroTrace::Sample sample;
+    sample.ns = ns;
+    sample.x = x * toRadians;
+    sample.y = y * toRadians;
+    sample.z = z * toRadians;
+    GyroTrace::shared().add(sample);
+    if (clock != m_gyroClock) {
+        m_gyroClock = clock;
+        appendRawCaptureLog(QStringLiteral("gyro-clock base=%1 lag_ms=%2")
+                            .arg(clock == 'b' ? QStringLiteral("boottime") : clock == 'm' ? QStringLiteral("monotonic")
+                                                                                         : QStringLiteral("arrival"))
+                            .arg((boot - ns) / 1000000));
+    }
 }
 
 QVariantMap Camera2Preview::sceneInfo() const
@@ -2581,6 +2726,16 @@ QVariantMap Camera2Preview::sceneInfo() const
     info.insert(QStringLiteral("faceSource"), source);
     info.insert(QStringLiteral("faceLuma"), face ? m_faceExposure.luma : -1.0);
     info.insert(QStringLiteral("faceClipped"), face ? m_faceExposure.clipped : 0.0);
+    // A little more travel than asks for a new measurement: one may be on
+    // its way when the shutter is pressed.
+    if (m_rawMetering && m_rawMeter.valid && m_rawMeter.travel <= 0.25) {
+        info.insert(QStringLiteral("rawPeak"), m_rawMeter.peak);
+        if (m_rawMeter.bright >= 0) info.insert(QStringLiteral("rawBright"), m_rawMeter.bright);
+        info.insert(QStringLiteral("rawClipped"), m_rawMeter.clipped);
+        info.insert(QStringLiteral("rawExposure"), m_rawMeter.exposure);
+        info.insert(QStringLiteral("rawAgeMs"), double((m_motionClock.isValid() ? m_motionClock.elapsed() : 0)
+                                                       - m_rawMeter.atMs));
+    }
     return info;
 }
 
@@ -2768,6 +2923,9 @@ void Camera2Preview::parseMetadata(const QByteArray &payload)
         for (auto it = parsedFields.constBegin(); it != parsedFields.constEnd(); ++it)
             sample.insert(it.key(), it.value());
         emit exposureSample(sample);
+    }
+    if (parsedFields.contains(QStringLiteral("raw-meter"))) {
+        parseRawMeter(parsedFields);
     }
     if (parsedFields.contains(QStringLiteral("capture-status"))) {
         parseCaptureResult(parsedFields);

@@ -263,8 +263,116 @@ static void pageFromPhoto()
     }
 }
 
+// A page photographed in blue light that falls off across it: the paper
+// comes out white and even, the print stays dark; a photograph is left alone.
+static void paperWhitened()
+{
+    const int width = 840, height = 1188;
+    QImage page(width, height, QImage::Format_RGB32);
+    {
+        QPainter painter(&page);
+        drawPage(painter, QSizeF(width, height));
+    }
+    // A photo-like dark picture on the page: not paper, not to be bleached.
+    {
+        QPainter painter(&page);
+        painter.fillRect(QRect(100, 900, 200, 200), QColor(60, 80, 50));
+    }
+    std::mt19937 random(3);
+    std::normal_distribution<double> noise(0, 2);
+    QImage lit = page;
+    for (int y = 0; y < height; ++y) {
+        QRgb *line = reinterpret_cast<QRgb *>(lit.scanLine(y));
+        for (int x = 0; x < width; ++x) {
+            const double light = 1.0 - 0.3 * y / height - 0.1 * x / width;
+            const double n = noise(random);
+            line[x] = qRgb(qBound(0, int(qRed(line[x]) * 0.66 * light + n), 255),
+                           qBound(0, int(qGreen(line[x]) * 0.9 * light + n), 255),
+                           qBound(0, int(qBlue(line[x]) * 1.12 * light + n), 255));
+        }
+    }
+    double share = 0;
+    const QImage white = SceneScan::whitenedPaper(lit, &share);
+    CHECK(share > 0.7);
+    CHECK(white.size() == lit.size());
+    int worstTint = 0, lowest = 255, highest = 0;
+    for (double v : {0.05, 0.31, 0.6, 0.95}) { // between the lines of print
+        for (double u : {0.04, 0.5, 0.96}) {
+            const QRgb paper = white.pixel(int(u * width), int(v * height));
+            worstTint = std::max(worstTint, std::max(std::abs(qRed(paper) - qGreen(paper)),
+                                                     std::abs(qBlue(paper) - qGreen(paper))));
+            lowest = std::min(lowest, qGreen(paper));
+            highest = std::max(highest, qGreen(paper));
+            if (qgetenv("SCENESCAN_VERBOSE") == "1")
+                std::printf("paper at %.2f %.2f: %d %d %d\n", u, v, qRed(paper), qGreen(paper), qBlue(paper));
+        }
+    }
+    CHECK(worstTint <= 6);
+    CHECK(lowest >= 238 && highest <= 253);
+    // Print and the dark picture keep their weight.
+    CHECK(qGray(white.pixel(int(0.1 * width), int(0.055 * height))) < 110);
+    CHECK(qGray(white.pixel(200, 1000)) < 130);
+    // The picture was (60, 80, 50) on the page: still green, the cast gone.
+    const QRgb picture = white.pixel(200, 1000);
+    CHECK(qGreen(picture) > qRed(picture) && qGreen(picture) > qBlue(picture));
+
+    // A photograph (the desk with a gradient of colours) has no paper.
+    QImage photo = desk(800, 600, 110, 9);
+    for (int y = 0; y < photo.height(); ++y) {
+        QRgb *line = reinterpret_cast<QRgb *>(photo.scanLine(y));
+        for (int x = 0; x < photo.width(); ++x) {
+            const int v = qGray(line[x]);
+            const double wave = std::sin(x * 0.11) * std::sin(y * 0.13);
+            line[x] = qRgb(qBound(0, int(v * (0.7 + 0.6 * wave)), 255), qBound(0, int(v * (1.0 - 0.5 * wave)), 255),
+                           qBound(0, int(v * (0.5 + 0.9 * std::abs(wave))), 255));
+        }
+    }
+    const QImage untouched = SceneScan::whitenedPaper(photo, &share);
+    CHECK(share < SceneScan::PaperShare);
+    CHECK(untouched == photo);
+}
+
+// Autofocus on a document goes to its print, not to the blank middle.
+static void focusOnPrint()
+{
+    const int width = 640, height = 480;
+    QImage scene = desk(width, height, 90, 21);
+    const SceneScan::Quad quad{{QPointF(150, 40), QPointF(500, 50), QPointF(510, 440), QPointF(140, 430)}};
+    {
+        QPainter painter(&scene);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setTransform(rectToQuad(QRectF(0, 0, 210, 297), quad));
+        painter.fillRect(QRectF(0, 0, 210, 297), QColor(235, 235, 235));
+        // Print only in a block near the top-left of the page.
+        for (double y = 30; y < 90; y += 6)
+            painter.fillRect(QRectF(20, y, 80, 2), QColor(40, 40, 40));
+    }
+    // Out of focus, as the viewfinder shows it before the lens has moved.
+    const QImage blurred = scene.scaled(width / 6, height / 6, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+            .scaled(width, height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    const QImage gray = blurred.convertToFormat(QImage::Format_Grayscale8);
+    SceneScan::Quad normalised;
+    for (int i = 0; i < 4; ++i) normalised[i] = QPointF(quad[i].x() / width, quad[i].y() / height);
+    const QPointF focus = SceneScan::documentFocusPoint(view(gray), normalised);
+    const QPointF onPage = rectToQuad(QRectF(0, 0, 210, 297), quad).inverted()
+            .map(QPointF(focus.x() * width, focus.y() * height));
+    CHECK(onPage.x() > 10 && onPage.x() < 115 && onPage.y() > 20 && onPage.y() < 105);
+    // A blank page: somewhere on it, near the middle.
+    QImage blank = desk(width, height, 90, 22);
+    {
+        QPainter painter(&blank);
+        painter.setTransform(rectToQuad(QRectF(0, 0, 210, 297), quad));
+        painter.fillRect(QRectF(0, 0, 210, 297), QColor(235, 235, 235));
+    }
+    const QImage blankGray = blank.convertToFormat(QImage::Format_Grayscale8);
+    const QPointF middle = SceneScan::documentFocusPoint(view(blankGray), normalised);
+    CHECK(middle.x() > 0.25 && middle.x() < 0.8 && middle.y() > 0.1 && middle.y() < 0.9);
+}
+
 int main()
 {
+    paperWhitened();
+    focusOnPrint();
     qrCode();
     documentOnDesk();
     notADocument();

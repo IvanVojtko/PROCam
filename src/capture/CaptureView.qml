@@ -222,17 +222,66 @@ FocusScope {
         onDeviceIdChanged: Settings.torch = false
     }
 
-    // Hand shake for night bursts: the gyroscope sees the hand directly,
-    // also in the dark, and tells a tripod or a table from a steady hand
-    // (Camera2Preview.addGyroReading, the burst plan's gyroMotion).
+    // Hand shake for bursts: the gyroscope sees the hand directly, also in
+    // the dark. Night mode plans its frames by it and tells a tripod or a
+    // table from a steady hand (the burst plan's gyroMotion); every burst
+    // learns from it how far each frame moved while it was exposed, and
+    // counts the shaken ones less (Camera2Preview.addGyroReading,
+    // CameraExtensions.shakeWeights).
     Gyroscope {
-        active: captureView.effectiveActive && captureView._camera2NightCapture
+        active: captureView.effectiveActive && captureView._camera2HdrCapture
                 && camera2Viewfinder !== null
-        dataRate: 50
+        dataRate: 100
         onReadingChanged: {
             if (camera2Viewfinder && typeof camera2Viewfinder.addGyroReading === "function")
-                camera2Viewfinder.addGyroReading(reading.x, reading.y, reading.z)
+                camera2Viewfinder.addGyroReading(reading.x, reading.y, reading.z, reading.timestamp)
         }
+    }
+    // A flash photo as a burst: the flash stays lit as a torch from the
+    // shutter press until the frames are taken (_camera2FlashTorchBurst),
+    // and the burst is planned and merged like any other once the auto
+    // exposure has settled in its light. One frame under a flash pulse at
+    // the gain a dark room needs came out noisier than night mode without
+    // flash.
+    Timer {
+        id: flashTorchTimer
+        interval: 50
+        repeat: true
+        property int steady: 0
+        property real exposure: 0
+        onTriggered: {
+            var waited = Date.now() - captureView._camera2FlashTorchStartedMs
+            var now = captureView._camera2CurrentIso() * captureView._camera2CurrentShutterNs()
+            steady = now > 0 && Math.abs(now - exposure) <= 0.05 * now ? steady + 1 : 0
+            exposure = now
+            // Settled: the exposure results steady for 150 ms, not before
+            // the torch's light has reached them; 2 s at most.
+            if (!((waited >= 600 && steady >= 3 && exposureLogic.captureReady
+                   && exposureLogic.resultAeState !== 1) || waited >= 2000))
+                return
+            stop()
+            extensions.logCaptureEvent("capture flash torch settled ms=" + waited + " ae=" + exposureLogic.resultAeState
+                                       + " iso=" + captureView._camera2CurrentIso()
+                                       + " shutter=" + captureView._camera2CurrentShutterNs())
+            captureView._camera2FlashTorchReady = true
+            camera._completeCapture()
+            // Not started (no exposure reading, still busy): the torch
+            // goes out again.
+            if (!captureView.captureBusy)
+                captureView._endFlashTorchBurst()
+        }
+    }
+    // The torch never stays lit past a capture that got lost.
+    Timer {
+        id: flashTorchGuard
+        interval: 12000
+        onTriggered: captureView._endFlashTorchBurst()
+    }
+    function _endFlashTorchBurst() {
+        flashTorchTimer.stop()
+        flashTorchGuard.stop()
+        _camera2FlashTorchReady = false
+        _camera2FlashTorchBurst = false
     }
     // HDR is a global switch: every photo is a merged RAW16 burst, in both
     // formats. Night mode is a burst too, of long frames.
@@ -253,15 +302,25 @@ FocusScope {
     // ProCam's video recorder uses the flash as a torch instead.
     readonly property string _camera2FlashMode: !Settings.camera2FlashSupported(Settings.deviceId) ? "off"
                                                 : _camera2VideoActive ? (Settings.torch ? "torch" : "off")
+                                                : _camera2FlashTorchBurst ? "torch"
                                                 : _camera2ViewfinderActive && !Settings.nightMode
                                                   ? Settings.global.camera2Flash : "off"
     // The photo being taken fires the flash (decided at the shutter press).
     property bool _camera2FlashShot: false
+    // A flash burst (flashTorchTimer): the torch is lit for it, and the
+    // exposure has settled in its light.
+    property bool _camera2FlashTorchBurst: false
+    property bool _camera2FlashTorchReady: false
+    property real _camera2FlashTorchStartedMs: 0
     // Too dark for the preview's auto exposure: the top bar offers night mode.
     // Bright again: night mode switches itself off (its long frames would
     // only clip), and the moon goes with it.
     property bool sceneDark: false
     onSceneDarkChanged: if (!sceneDark) Settings.nightMode = false
+    // This camera's night burst is planned from a RAW measurement
+    // (camera.qml rawMetering).
+    readonly property bool _nightRawMetered: Settings.global.rawMetering
+                                             && Settings.camera2BurstFormat(Settings.deviceId) !== "yuv"
     // A night burst is being exposed: the photo needs the phone held still.
     readonly property bool nightCaptureRunning: captureBusy && !!_camera2BurstPlan
                                                 && _camera2BurstPlan.night === true
@@ -439,11 +498,45 @@ FocusScope {
         var corners = camera2Viewfinder.documentPhotoCorners(_camera2CaptureRotation())
         if (corners.length !== 8) return
         extensions.logCaptureEvent("capture document")
+        _focusOnDocument()
         _pendingDocumentCorners = corners
         _triggerCapture()
         // Refused, or waiting (busy, exposure): no document for a later shot.
-        if (!captureBusy && !captureTimer.running && !_captureQueued && !_captureOnFocus)
+        if (!captureBusy && !captureTimer.running && !_captureQueued && !_captureOnFocus) {
             _pendingDocumentCorners = null
+            _releaseDocumentFocus()
+        }
+    }
+
+    // A scan focuses on the document first, on its print: continuous
+    // autofocus often does not hold on a close, mostly blank page (a real
+    // scan was taken with the lens a long way off). Set like a tap there;
+    // the burst waits for the lens (the bridge's focus hold) and the focus
+    // goes back to automatic once the frames are taken.
+    property bool _documentFocusSet: false
+    function _focusOnDocument() {
+        if (typeof camera2Viewfinder.documentFocusPoint !== "function"
+                || typeof camera2Viewfinder.mapToSensor !== "function")
+            return
+        var spot = camera2Viewfinder.documentFocusPoint()
+        if (spot.x < 0 || spot.y < 0) return
+        var sensor = camera2Viewfinder.mapToSensor(spot.x, spot.y)
+        if (sensor.x < 0 || sensor.y < 0) return
+        var local = focusArea.mapFromItem(camera2Viewfinder, spot.x, spot.y)
+        focusTimer.stop()
+        focusLocked = true
+        tapFocusActive = true
+        tapExposureEv = 0
+        _camera2FocusPoint = Qt.point(local.x / focusArea.width, local.y / focusArea.height)
+        _camera2SensorFocusPoint = sensor
+        _documentFocusSet = true
+        camera2Viewfinder.setFocusPoint(sensor.x, sensor.y)
+        extensions.logCaptureEvent("capture document focus x=" + sensor.x.toFixed(3) + " y=" + sensor.y.toFixed(3))
+    }
+    function _releaseDocumentFocus() {
+        if (!_documentFocusSet) return
+        _documentFocusSet = false
+        _resetFocus()
     }
 
     // A finished photo goes to the photo list, or first becomes a HEIC
@@ -559,8 +652,10 @@ FocusScope {
                                  : _camera2BracketSuffix(_camera2BracketQueue[index])
     }
 
-    // A flash photo is one warm RAW frame, never a burst or a bracket: "on",
-    // or "auto" while the preview's AE reports FLASH_REQUIRED (state 4).
+    // A flash photo: "on", or "auto" while the preview's AE reports
+    // FLASH_REQUIRED (state 4). A burst under the flash lit as a torch
+    // where bursts are taken (_completeCapture); otherwise one warm RAW
+    // frame with a flash pulse, never a bracket.
     function _camera2FlashFires() {
         return _warmRawReady && !!camera2Viewfinder
                 && (_camera2FlashMode === "on"
@@ -806,6 +901,7 @@ FocusScope {
         }
 
         camera2CaptureWatchdog.stop()
+        _endFlashTorchBurst()
         _camera2CapturePending = false
         _camera2CaptureRunning = false
         _camera2LiveJpegCaptureRunning = false
@@ -999,6 +1095,11 @@ FocusScope {
     // ISO above about 1/15 s at ISO 5300 (where the preview runs out of
     // exposure) for a second, back below about 1/15 s at ISO 3000 to clear,
     // so the moon does not flicker at the threshold.
+    // Where the night burst is planned from a RAW measurement it no longer
+    // clips what is lit, so it is offered much earlier: from about 1/15 s
+    // at ISO 1800, until about 1/15 s at ISO 1000. A snowy path under
+    // lamps (1/15 s at ISO 2100) came out dim and orange in Normal mode,
+    // with no moon to tap; the night photo next to it was far better.
     Timer {
         id: darkSceneTimer
 
@@ -1013,7 +1114,9 @@ FocusScope {
             if (!camera2Viewfinder) return
             var exposure = Number(camera2Viewfinder.liveExposureTime) * camera2Viewfinder.liveSensorSensitivity
             if (!(exposure > 0)) return
-            var dark = captureView.sceneDark ? exposure >= 2e11 : exposure >= 3.5e11
+            var metered = captureView._nightRawMetered
+            var dark = captureView.sceneDark ? exposure >= (metered ? 0.7e11 : 2e11)
+                                             : exposure >= (metered ? 1.2e11 : 3.5e11)
             votes = dark === captureView.sceneDark ? 0 : votes + 1
             if (votes >= 2) {
                 captureView.sceneDark = dark
@@ -1234,6 +1337,8 @@ FocusScope {
         }
 
         function _finishCamera2ImageCapture(path, mimeType) {
+            captureView._endFlashTorchBurst()
+            captureView._releaseDocumentFocus()
             var imageUrl = captureView._localFileUrl(path)
             var bracketActive = captureView._camera2BracketQueue.length > 0
             if (!bracketActive) {
@@ -1308,6 +1413,8 @@ FocusScope {
         // A burst whose frames are captured and queued for merging: release
         // the camera for the next photo; extensions.burstRendered adds it.
         function _completeQueuedCamera2Capture() {
+            captureView._endFlashTorchBurst()
+            captureView._releaseDocumentFocus()
             captureView._camera2BracketMerging = false
             captureView._camera2FeedbackGiven = false
             captureView._camera2Exposing = false
@@ -1325,6 +1432,8 @@ FocusScope {
         }
 
         function _failCamera2ImageCapture(error) {
+            captureView._endFlashTorchBurst()
+            captureView._releaseDocumentFocus()
             var cameraId = String(captureView._camera2ResolvedCameraId)
             if (captureView._camera2BurstPlan && !captureView._camera2BracketMerging
                     && error.indexOf("cancelled") < 0
@@ -1631,7 +1740,24 @@ FocusScope {
                 camera2CaptureErrorNotification.publishMessage("Waiting for exposure, try again")
                 return
             }
+            // Waiting for the exposure to settle under the torch.
+            if (captureView._camera2FlashTorchBurst && !captureView._camera2FlashTorchReady)
+                return
             var flashShot = captureView._camera2FlashFires()
+            if (flashShot && Settings.global.flashBurst && captureView._camera2BurstRequested()) {
+                extensions.logCaptureEvent("capture flash torch mode=" + captureView._camera2FlashMode
+                                           + " ae=" + exposureLogic.resultAeState
+                                           + " iso=" + captureView._camera2CurrentIso()
+                                           + " shutter=" + captureView._camera2CurrentShutterNs())
+                captureView._camera2FlashTorchReady = false
+                captureView._camera2FlashTorchStartedMs = Date.now()
+                captureView._camera2FlashTorchBurst = true
+                flashTorchTimer.steady = 0
+                flashTorchTimer.exposure = 0
+                flashTorchTimer.start()
+                flashTorchGuard.restart()
+                return
+            }
             var burstRequested = !flashShot && captureView._camera2BurstRequested()
             var bracketRequested = !flashShot && captureView._camera2BracketSteps().length > 0
             if ((bracketRequested || burstRequested) &&
@@ -1696,10 +1822,16 @@ FocusScope {
                                                + " frames=" + burstPlan.frames + " iso=" + burstPlan.iso
                                                + " shutter=" + burstPlan.shutterNs
                                                + " night=" + (burstPlan.night === true)
+                                               + " torch=" + captureView._camera2FlashTorchBurst
                                                + " motion=" + scene.motion + " subject=" + scene.subjectMotion
                                                + " gyro=" + burstPlan.gyroMotion + " still=" + burstPlan.stillSeconds
                                                + " tripod=" + (burstPlan.tripod === true)
-                                               + " faces=" + scene.faceCount + " faceLuma=" + scene.faceLuma)
+                                               + " faces=" + scene.faceCount + " faceLuma=" + scene.faceLuma
+                                               + " under=" + Number(burstPlan.underexposureEv).toFixed(2)
+                                               + " rawPeak=" + Number(burstPlan.rawPeak).toFixed(3)
+                                               + " rawBright=" + Number(burstPlan.rawBright).toFixed(3)
+                                               + " rawClipped=" + Number(burstPlan.rawClipped).toFixed(4)
+                                               + " previewClipped=" + Number(burstPlan.clippedFraction).toFixed(4))
                     console.log("burst plan frames=" + burstPlan.frames + " iso=" + burstPlan.iso
                                 + " motion=" + (scene.motion !== undefined ? scene.motion.toFixed(4) : "?")
                                 + " faces=" + (scene.faceCount !== undefined ? scene.faceCount : 0)
@@ -2022,6 +2154,8 @@ FocusScope {
 
         keepBurstFrames: Settings.global.keepBurstFrames
         learnedDenoise: Settings.global.learnedDenoise
+        shakeWeights: Settings.global.shakeWeights
+        documentWhitePaper: Settings.global.documentWhitePaper
         // Selfies saved as the mirrored viewfinder shows them.
         captureMirror: Settings.global.mirrorSelfies && captureView.camera2Viewfinder !== null
                        && captureView.camera2Viewfinder.selfieCamera
@@ -2118,6 +2252,8 @@ FocusScope {
 
         onRawBracketReady: {
             if (captureView._camera2BracketQueue.length < 2) return
+            // The frames are taken: the flash burst's torch goes out.
+            captureView._endFlashTorchBurst()
             captureView._camera2CaptureFeedback()
             captureView._camera2WarmRawBracketRawPaths = rawPaths
             captureView._camera2WarmRawBracketMetadataPaths = metadataPaths

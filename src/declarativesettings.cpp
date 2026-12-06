@@ -19,10 +19,12 @@
 #include <QTemporaryFile>
 #include <partitionmanager.h>
 
+#include <errno.h>
 #include <pwd.h>
+#include <string.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <sys/types.h>
-#include <limits>
 
 DeclarativeSettings::DeclarativeSettings(QObject *parent)
     : QObject(parent)
@@ -187,30 +189,23 @@ bool DeclarativeSettings::verifyWritable(const QString &path)
     return file.open();
 }
 
-static qint64 getMaxBytes(Partition partition)
-{
-    const qint64 vfatMaxFileSize = std::numeric_limits<quint32>::max();
-    qint64 realMaxBytes = partition.bytesAvailable();
-    if (partition.filesystemType() == "vfat" && partition.bytesAvailable() > vfatMaxFileSize)
-        realMaxBytes = vfatMaxFileSize;
-
-    return realMaxBytes;
-}
-
-// The recording limit for a picked video folder, as for the storage choice:
-// a memory card may be filled, device memory keeps minSpaceForRecording free.
+// How large a recording into the folder may grow. Asked of the folder
+// itself: under Sailjail the folders ProCam may write to are mounted one by
+// one over an empty /home, so the partition list's figures for /home are
+// those of that empty file system, and the folder's mount point is not in
+// the list at all (a picked video folder got 0 from the lookup: "Storage
+// full" with the storage nearly empty).
 qint64 DeclarativeSettings::maxFileSizeIn(const QString &directory) const
 {
-    const QString rootPath = QStorageInfo(directory).rootPath();
-    const QVector<Partition> partitions = m_partitionManager->partitions();
-    auto it = std::find_if(partitions.begin(), partitions.end(), [rootPath](const Partition &partition) {
-        return partition.mountPath() == rootPath; });
-    if (it == partitions.end())
+    struct statvfs space;
+    if (::statvfs(QFile::encodeName(directory).constData(), &space) != 0) {
+        qWarning() << "Could not read the free space of" << directory << strerror(errno);
         return 0;
-
-    if (it->storageType() == Partition::External)
-        return getMaxBytes(*it);
-    return qMax((qint64)0, getMaxBytes(*it) - (m_minSpaceForRecording.value(100).toLongLong() << 20));
+    }
+    return procamRecordingLimit(qint64(space.f_bavail) * qint64(space.f_frsize),
+                                QString::fromLatin1(QStorageInfo(directory).fileSystemType()),
+                                procamFolderOnCard(directory),
+                                m_minSpaceForRecording.value(100).toLongLong() << 20);
 }
 
 void DeclarativeSettings::verifyStoragePath()
@@ -233,16 +228,9 @@ void DeclarativeSettings::verifyStoragePath()
         if (it != partitions.end()) {
             const Partition &partition = *it;
             if (partition.status() == Partition::Mounted) {
-                if (verifyWritable(storagePath())) {
-                    m_storagePathStatus = Available;
-                    m_storageMaxFileSize = getMaxBytes(partition);
-                } else {
-                    m_storagePathStatus = Unavailable;
-                    m_storageMaxFileSize = 0;
-                }
+                m_storagePathStatus = verifyWritable(storagePath()) ? Available : Unavailable;
             } else if(partition.status() == Partition::Mounting) {
                 m_storagePathStatus = Mounting;
-                m_storageMaxFileSize = 0;
             }
         }
     }
@@ -253,16 +241,6 @@ void DeclarativeSettings::verifyStoragePath()
     } else {
         m_photoDirectory = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation) + QLatin1String("/ProCam");
         m_videoDirectory = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation) + QLatin1String("/ProCam");
-        QVector<Partition> partitions = m_partitionManager->partitions(Partition::User | Partition::Mass);
-        auto it = std::find_if(partitions.begin(), partitions.end(), [path](const Partition &partition) {
-            return QStandardPaths::writableLocation(QStandardPaths::MoviesLocation).startsWith(partition.mountPath()); });
-        if (it != partitions.end()) {
-            const Partition &partition = *it;
-            m_storageMaxFileSize = qMax((qint64)0,
-                                        getMaxBytes(partition) - (m_minSpaceForRecording.value(100).toLongLong() << 20));
-        } else {
-            m_storageMaxFileSize = 0;
-        }
     }
 
     const QString customPhotoPath = customPhotoDirectory();
@@ -272,13 +250,12 @@ void DeclarativeSettings::verifyStoragePath()
 
     const QString customVideoPath = customVideoDirectory();
     m_customVideoDirectoryAvailable = !customVideoPath.isEmpty() && customDirectoryUsable(customVideoPath);
-    if (m_customVideoDirectoryAvailable) {
+    if (m_customVideoDirectoryAvailable)
         m_videoDirectory = customVideoPath;
-        m_storageMaxFileSize = maxFileSizeIn(customVideoPath);
-    }
 
     QDir(m_photoDirectory).mkpath(QLatin1String("."));
     QDir(m_videoDirectory).mkpath(QLatin1String(".recording"));
+    m_storageMaxFileSize = maxFileSizeIn(m_videoDirectory);
 
     if (prevPhotoPath != m_photoDirectory || prevPhotoAvailable != m_customPhotoDirectoryAvailable) {
         emit photoDirectoryChanged();
@@ -320,6 +297,9 @@ void DeclarativeSettings::completePhoto(const QUrl &file)
 void DeclarativeSettings::refreshMaxFileSize()
 {
     m_partitionManager->refresh();
+    // The partition list reports a change only when its own figures moved,
+    // which are not the video folder's under Sailjail.
+    verifyStoragePath();
 }
 
 QUrl DeclarativeSettings::completeCapture(const QUrl &file)

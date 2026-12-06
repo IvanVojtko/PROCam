@@ -186,11 +186,80 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   assert(overlay.includes('(captureView.sceneDark || Settings.nightMode)') && overlay.includes('MoonIcon {'));
   assert(source.includes('&& (Settings.global.hdrBurst || Settings.nightMode)'));
   assert(source.includes('_camera2NightCapture, _camera2SceneInfo())') && source.includes('metadata.night_mode = _camera2NightCapture'));
-  assert(source.includes('exposure >= 3.5e11') && source.includes('exposure >= 2e11'));
+  assert(source.includes('exposure >= (metered ? 1.2e11 : 3.5e11)') && source.includes('exposure >= (metered ? 0.7e11 : 2e11)'));
+  // RAW-metered night bursts do not clip what is lit: offered earlier, with
+  // a hint under the top bar when the scene turns dark.
+  assert(source.includes('readonly property bool _nightRawMetered: Settings.global.rawMetering'));
+  assert(overlay.includes('text: "Dark scene: try Night mode"') && overlay.includes('onClicked: Settings.nightMode = true'));
+  assert(overlay.includes('Date.now() - nightHint.lastShownMs > 60000'));
   assert(read('src/capture/CaptureOverlay.qml').includes('captureView.nightCaptureRunning'));
   assert(source.includes('onSceneDarkChanged: if (!sceneDark) Settings.nightMode = false'));
   assert(read('src/capture/MoonIcon.qml').includes('source: lit ? "moon-lit.svg" : "moon.svg"'));
-  assert(read('src/declarativecameraextensions.cpp').includes('night ? 16 : 8, yuv, night, burstScene);'));
+  // Up to 16 RAW frames for the plan to use (night mode always, a normal
+  // burst at very high gain); YUV bursts stay at 8.
+  assert(read('src/declarativecameraextensions.cpp').includes('night || !yuv ? 16 : 8, yuv, night, burstScene);'));
+  // RAW metering: the viewfinder asks the bridge for a measured RAW frame
+  // and the burst plan gets the sensor's headroom from it.
+  {
+    const preview = read('src/camera2preview.cpp');
+    assert(preview.includes('m_process->write("capture-raw-meter\\n")'));
+    assert(preview.includes('parsedFields.contains(QStringLiteral("raw-meter"))'));
+    assert(preview.includes('info.insert(QStringLiteral("rawPeak"), m_rawMeter.peak);'));
+    assert(preview.includes('|| m_previewCaptureRunning || m_recording) {'));
+    const bridge = read('sfos-camera2-bridge/android/preview.c');
+    assert(bridge.includes('command.type == PREVIEW_COMMAND_CAPTURE_RAW_METER'));
+    assert(bridge.includes('"raw-meter=1 iso=%d shutter=%lld peak=%.4f bright=%.4f clipped=%.5f'));
+    const extensions = read('src/declarativecameraextensions.cpp');
+    // Scaled to the metered exposure; a clipped reading stays clipped.
+    assert(extensions.includes('burstScene.rawPeak = RawPipeline::scaledRawLevel(scene.value(QStringLiteral("rawPeak")).toDouble(), ratio);'));
+    assert(read('camera.qml').includes('rawMetering: Settings.global.rawMetering && hdrCapture && rawCaptureFormat === "raw16"'));
+    assert(settings.includes('property bool rawMetering: true'));
+    // Night mode meters too (the brightest 1% keeps lit walls unclipped).
+    assert(!read('camera.qml').includes('&& !videoMode && !Settings.nightMode'));
+    assert(preview.includes('info.insert(QStringLiteral("rawBright"), m_rawMeter.bright);'));
+    assert(extensions.includes('burstScene.rawBright = RawPipeline::scaledRawLevel('));
+    // A torch changes the light: the measurement is dropped.
+    assert(preview.includes('m_rawMeterStale = m_rawMeterRequestMs >= 0;'));
+  }
+  // The gyroscope's readings reach every burst with their time stamps, and
+  // the frames get their shake written into their metadata for the merge.
+  {
+    assert(source.includes('camera2Viewfinder.addGyroReading(reading.x, reading.y, reading.z, reading.timestamp)'));
+    assert(source.includes('active: captureView.effectiveActive && captureView._camera2HdrCapture'));
+    assert(source.includes('shakeWeights: Settings.global.shakeWeights'));
+    assert(settings.includes('property bool shakeWeights: true'));
+    assert(read('src/camera2preview.cpp').includes('GyroTrace::shared().add(sample);'));
+    const extensions = read('src/declarativecameraextensions.cpp');
+    assert(extensions.includes('appendRawCaptureLog(annotateBurstShake(paths,'));
+    assert(extensions.includes('context.insert(QStringLiteral("gyro_blur_px")'));
+    // Frame metadata is rewritten whole: the location consent stays as captured.
+    assert(!extensions.slice(extensions.indexOf('static QString annotateBurstShake'),
+                             extensions.indexOf('bool DeclarativeCameraExtensions::combineRawBurst')).includes('enrichSidecar'));
+    assert(read('src/rawpipeline.cpp').includes('metadata[i].value(QStringLiteral("gyro_blur_px"))'));
+  }
+  // A document scan focuses on the document's print first and gives the
+  // focus back afterwards; the scan's paper is made white.
+  {
+    assert(source.includes('_focusOnDocument()\n        _pendingDocumentCorners = corners'));
+    assert(source.split('captureView._releaseDocumentFocus()').length - 1 >= 3);
+    assert(source.includes('documentWhitePaper: Settings.global.documentWhitePaper'));
+    assert(settings.includes('property bool documentWhitePaper: true'));
+    assert(read('src/camera2preview.cpp').includes('result.documentFocus = SceneScan::documentFocusPoint(luma, result.document.corners);'));
+    assert(read('src/declarativecameraextensions.cpp').includes('const QImage white = SceneScan::whitenedPaper(scan, &paperShare);'));
+  }
+  // A flash photo is a burst under the flash lit as a torch: lit at the
+  // press, the burst planned once the exposure has settled, out when the
+  // frames are taken or the capture ends any other way.
+  {
+    assert(settings.includes('property bool flashBurst: true'));
+    assert(source.includes(': _camera2FlashTorchBurst ? "torch"'));
+    assert(source.includes('if (flashShot && Settings.global.flashBurst && captureView._camera2BurstRequested()) {'));
+    assert(source.split('captureView._endFlashTorchBurst()').length - 1 >= 5);
+    assert(source.includes('onTriggered: captureView._endFlashTorchBurst()'));
+    const bridge = read('sfos-camera2-bridge/android/preview.c');
+    assert(bridge.includes('context.raw_flash = context.flash_mode == PREVIEW_FLASH_TORCH;'));
+    assert(bridge.includes('if (raw_request) preview_configure_request(raw_request, &context, characteristics, 1);'));
+  }
   assert(read('sfos-camera2-bridge/android/preview_commands.h').includes('#define PREVIEW_MAX_RAW_BRACKET 16'));
   assert(read('src/camera2preview.cpp').includes('count > 16 ||'));
   assert(read('src/rawpipeline.cpp').includes('options.night = m.value(QStringLiteral("night_mode")).toBool();'));

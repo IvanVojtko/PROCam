@@ -787,7 +787,34 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
     const float *tileNoise = options.tileNoise && options.tileNoise->size() == std::size_t(tilesX) * tilesY
             ? options.tileNoise->data() : nullptr;
     std::vector<double> rowRejection(tilesY, 0.0);
+    std::vector<double> rowFrames(tilesY, 0.0);
     std::vector<float> tileFrames(std::size_t(tilesX) * tilesY, float(frameCount));
+    // Weights of shaken frames per frequency (MergeOptions::frameBlur):
+    // beside the plain merge, (reference + sum w (alternate + a (reference
+    // - alternate))) / (1 + sum w) per coefficient; the result lies between
+    // the two (below).
+    bool weighted = false;
+    if (options.frameBlur && frameCount > 1 && options.frameBlur->size() == std::size_t(frameCount - 1)) {
+        for (float blur : *options.frameBlur) weighted = weighted || blur > MergeBlurFloor;
+    }
+    std::vector<float> weights, weightNorm, weightSquares;
+    double weightedFrames = frameCount;
+    if (weighted) {
+        weights.resize(std::size_t(frameCount - 1) * 256);
+        weightNorm.assign(256, 1.0f);
+        weightSquares.assign(256, 1.0f);
+        for (int z = 1; z < frameCount; ++z) {
+            const float blur = std::max(0.0f, (*options.frameBlur)[z - 1]);
+            for (int i = 0; i < 256; ++i) {
+                // tables.radius is 1 at the corner of the spectrum: 0.707
+                // cycles per pixel.
+                const float w = blur > MergeBlurFloor ? mergeBlurWeight(blur, tables.radius[i] * 0.70710678f) : 1.0f;
+                weights[std::size_t(z - 1) * 256 + i] = w;
+                weightNorm[i] += w;
+                weightSquares[i] += w * w;
+            }
+        }
+    }
 
     // Tile rows two apart never overlap, so each pass can run in parallel.
     for (int pass = 0; pass < 2; ++pass) {
@@ -795,6 +822,9 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
             const int ty = 2 * index + pass;
             float tile[4][256], rr[4][256], ri[4][256], ar[4][256], ai[4][256], mr[4][256], mi[4][256];
             double rejection = 0;
+            // The same sums with the shaken frames' weights.
+            float wr[4][256], wi[4][256], wpulled[4][256], wkept2[4][256];
+            double frames = 0;
             for (int tx = 0; tx < tilesX; ++tx) {
                 const int ox = tx * MergeTileStride - MergeTileStride;
                 const int oy = ty * MergeTileStride - MergeTileStride;
@@ -823,6 +853,14 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                     std::fill(&pulled[0][0], &pulled[0][0] + 4 * 256, 1.0f);
                     std::fill(&kept2[0][0], &kept2[0][0] + 4 * 256, 0.0f);
                 }
+                if (weighted) {
+                    for (int p = 0; p < 4; ++p) {
+                        std::copy(rr[p], rr[p] + 256, wr[p]);
+                        std::copy(ri[p], ri[p] + 256, wi[p]);
+                    }
+                    std::fill(&wpulled[0][0], &wpulled[0][0] + 4 * 256, 1.0f);
+                    std::fill(&wkept2[0][0], &wkept2[0][0] + 4 * 256, 0.0f);
+                }
                 for (int z = 1; z < frameCount; ++z) {
                     const TileOffset offset = z - 1 < int(alignments.size())
                             && alignments[z - 1].tilesX == tilesX && alignments[z - 1].tilesY == tilesY
@@ -830,6 +868,7 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                     load(z, ox + offset.dx, oy + offset.dy, tile);
                     forwardPair(tile[0], tile[1], ar[0], ai[0], ar[1], ai[1]);
                     forwardPair(tile[2], tile[3], ar[2], ai[2], ar[3], ai[3]);
+                    const float *frameWeights = weighted ? &weights[std::size_t(z - 1) * 256] : nullptr;
                     for (int p = 0; p < 4; ++p) {
                         const float threshold = temporal * sigma2[p];
                         double weightSum = 0;
@@ -837,26 +876,58 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                             const float dr = rr[p][i] - ar[p][i], di = ri[p][i] - ai[p][i];
                             const float d2 = dr * dr + di * di;
                             const float a = d2 / (d2 + threshold + 1e-30f);
-                            mr[p][i] += ar[p][i] + a * dr;
-                            mi[p][i] += ai[p][i] + a * di;
+                            const float re = ar[p][i] + a * dr, im = ai[p][i] + a * di;
+                            mr[p][i] += re;
+                            mi[p][i] += im;
                             weightSum += a;
                             pulled[p][i] += a;
                             kept2[p][i] += (1.0f - a) * (1.0f - a);
+                            if (frameWeights) {
+                                const float w = frameWeights[i];
+                                wr[p][i] += w * re;
+                                wi[p][i] += w * im;
+                                wpulled[p][i] += w * a;
+                                wkept2[p][i] += w * (1.0f - a) * w * (1.0f - a);
+                            }
                         }
                         rejection += weightSum / 256;
                     }
                 }
-                if (trackFrames) {
+                if (trackFrames && !weighted) {
                     double variance = 0;
                     for (int p = 0; p < 4; ++p)
                         for (int i = 0; i < 256; ++i) variance += pulled[p][i] * pulled[p][i] + kept2[p][i];
                     tileFrames[std::size_t(ty) * tilesX + tx] = float(4.0 * 256.0 * frameCount * frameCount / variance);
                 }
                 const float inverseCount = 1.0f / frameCount;
+                double tileVariance = 0, tileWeightVariance = 0;
                 for (int p = 0; p < 4; ++p) {
-                    const float merged2 = sigma2[p] / frameCount;
+                    const float evenMerged2 = sigma2[p] / frameCount;
                     for (int i = 0; i < 256; ++i) {
+                        float merged2 = evenMerged2;
                         float re = mr[p][i] * inverseCount, im = mi[p][i] * inverseCount;
+                        if (weighted) {
+                            // Between the plain average and the weighted
+                            // one by how much signal the coefficient holds
+                            // (its power over one frame's noise, in the
+                            // plain average): where there is none, the
+                            // shaken frames only reduce noise and count
+                            // fully; where there is detail to soften, by
+                            // their weights.
+                            const float scale = 1.0f / weightNorm[i];
+                            // (Noise alone leaves 1 / N of a frame's
+                            // power in the average, and often twice that.)
+                            const float signal = std::max(0.0f, (re * re + im * im) / (sigma2[p] + 1e-30f)
+                                                          - 2.0f * inverseCount);
+                            const float q = signal / (signal + MergeBlurDetail);
+                            re += q * (wr[p][i] * scale - re);
+                            im += q * (wi[p][i] * scale - im);
+                            const float weightVariance = (1.0f - q) * inverseCount + q * weightSquares[i] * scale * scale;
+                            merged2 = sigma2[p] * weightVariance;
+                            tileWeightVariance += weightVariance;
+                            tileVariance += (1.0f - q) * (pulled[p][i] * pulled[p][i] + kept2[p][i]) * inverseCount * inverseCount
+                                    + q * (wpulled[p][i] * wpulled[p][i] + wkept2[p][i]) * scale * scale;
+                        }
                         if (spatial > 0 && i) {
                             const float m2 = re * re + im * im;
                             const float shaping = floor + (1.0f - floor) * tables.radius[i];
@@ -873,6 +944,10 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                         mr[p][i] = re;
                         mi[p][i] = im;
                     }
+                }
+                if (weighted) {
+                    tileFrames[std::size_t(ty) * tilesX + tx] = float(4.0 * 256.0 / tileVariance);
+                    frames += 4.0 * 256.0 / tileWeightVariance;
                 }
                 inversePair(mr[0], mi[0], mr[1], mi[1], tile[0], tile[1]);
                 inversePair(mr[2], mi[2], mr[3], mi[3], tile[2], tile[3]);
@@ -892,6 +967,7 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                 }
             }
             rowRejection[ty] = rejection;
+            rowFrames[ty] = frames;
         });
     }
     if (stats) {
@@ -902,11 +978,28 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
         stats->tilesX = tilesX;
         stats->tilesY = tilesY;
         stats->tileFrames = std::move(tileFrames);
+        if (weighted) {
+            weightedFrames = 0;
+            for (double frames : rowFrames) weightedFrames += frames;
+            weightedFrames /= double(tilesX) * tilesY;
+        }
+        stats->weightedFrames = weightedFrames;
     }
     return out;
 }
 
 } // namespace
+
+std::vector<float> shakeBlurExcess(const std::vector<double> &blurPx)
+{
+    std::vector<float> excess;
+    for (double blur : blurPx) {
+        if (!(blur >= 0)) return std::vector<float>();
+    }
+    for (std::size_t i = 1; i < blurPx.size(); ++i)
+        excess.push_back(float(0.5 * std::sqrt(std::max(0.0, blurPx[i] * blurPx[i] - blurPx[0] * blurPx[0]))));
+    return excess;
+}
 
 std::vector<float> relativeTileNoise(const MergeStats &stats)
 {
@@ -1102,6 +1195,32 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
                : clippedFraction < 0.08 ? 1.2 : 1.7)
             : clippedFraction < 0.002 ? 0.5 : clippedFraction < 0.02 ? 1.0
             : clippedFraction < 0.08 ? 1.7 : 2.5;
+    // The sensor's own headroom, where a RAW frame was measured just before
+    // (BurstScene::rawPeak): the viewfinder's top bin fills with anything
+    // bright (snow, paper, a white wall) long before the sensor clips, and
+    // bursts came out 2 EV darker than needed. The brightest 0.1% goes to
+    // RawPeakTarget of the range: less than the metered exposure where it
+    // would clip, up to RawOverMeteredEv more where there is room. A frame
+    // that clips at the metered exposure cannot say by how much: steps by
+    // the clipped share, as before but of sensor pixels.
+    if (!equalExposure && night && scene.rawPeak >= 0 && scene.rawBright >= 0) {
+        // Night mode: its 2 EV over the metered exposure only as far as the
+        // brightest 1% keeps clear of the clip level (lamps, smaller, may
+        // clip); with that much clipped at the metered exposure already,
+        // no more than metered.
+        under = scene.rawBright < RawClipLevel
+                ? std::max(0.5, 2.0 + std::log2(std::max(scene.rawBright, 0.02) / NightBrightTarget))
+                : scene.rawClipped < 0.08 ? 2.2 : 2.5;
+    } else if (!equalExposure && scene.rawPeak >= 0) {
+        if (scene.rawPeak < RawClipLevel) {
+            under = std::log2(std::max(scene.rawPeak, 0.02) / RawPeakTarget);
+            // Night mode already collects 2 EV more than metered.
+            under = std::max(night ? 0.5 : -RawOverMeteredEv, under);
+        } else {
+            under = scene.rawClipped < 0.005 ? 0.7 : scene.rawClipped < 0.02 ? 1.0
+                    : scene.rawClipped < 0.08 ? 1.7 : 2.5;
+        }
+    }
     // A face in hard light: keep its highlights (a blown forehead cannot be
     // recovered, least of all from YUV frames, which are tone mapped).
     if (scene.faceLuma >= 0) {
@@ -1140,6 +1259,7 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
     // the blur budget no longer applies, frames of up to 1 s.
     const bool tripod = night && scene.gyroMotion >= 0 && scene.stillSeconds >= TripodStillSeconds
             && scene.subjectMotion <= 0.05;
+    double relaxed = 0;
     if (tripod) {
         limit = 1e9 * TripodMaxFrameSeconds;
     } else if (motion >= 0) {
@@ -1151,10 +1271,33 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
         double seconds = budget / speed;
         // Moving subjects: short frames whatever the hand does.
         if (scene.subjectMotion > 0.05) seconds = std::min(seconds, night ? 1.0 / 15 : 1.0 / 60);
-        seconds = std::max(night ? 1.0 / 15 : 1.0 / 250, std::min(night ? 1.0 / 3 : 1.0 / 15, seconds));
-        limit = 1e9 * seconds;
+        const double held = std::max(night ? 1.0 / 15 : 1.0 / 250, std::min(night ? 1.0 / 3 : 1.0 / 15, seconds));
+        limit = 1e9 * held;
+        // Too dark for the highest ISO (below): the budget relaxes. Not
+        // with subjects moving, which blur whatever the hand does.
+        if (night && scene.subjectMotion <= 0.05)
+            relaxed = 1e9 * std::max(held, std::min(1.0 / 3, NightDarkBudgetFactor * seconds));
     }
     double time = std::min(limit, wanted / minIso);
+    // Past the highest ISO the frames would only come out dark and be
+    // brightened digitally (a real ISO 19200 shot at 1/80 s was 2x under,
+    // using an eighth of the sensor's range): the frame gets longer
+    // instead, as far as the metered brightness needs, up to the handheld
+    // limit (1/60 s with subjects moving). A little blur costs less than
+    // that much noise. Night mode has its own, longer schedule.
+    if (!night) {
+        const double needed = metered * std::pow(2.0, -std::max(0.0, under));
+        const double longest = 1e9 / (scene.subjectMotion > 0.05 ? 60 : 15);
+        if (needed / time > maxIso) time = std::max(time, std::min(longest, needed / maxIso));
+    }
+    // Night mode: longer frames where the highest ISO is not enough
+    // (NightDarkBudgetFactor).
+    bool lengthened = false;
+    if (night && relaxed > time && wanted / time > maxIso) {
+        const double longer = std::min(double(maxExposureNs), std::min(relaxed, wanted / maxIso));
+        lengthened = longer > time;
+        time = std::max(time, longer);
+    }
     time = std::max(double(minExposureNs), std::min(double(maxExposureNs), time));
     const int iso = int(std::max<double>(minIso, std::min<double>(maxIso, std::round(wanted / time))));
     plan.exposureNs = int64_t(std::llround(time));
@@ -1162,9 +1305,18 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
     const double captured = double(plan.exposureNs) * iso;
     plan.targetGain = std::max(0.25, std::min(16.0, metered / captured));
     plan.underexposureEv = std::log2(metered / captured);
-    plan.frames = night ? maxFrames
-                        : std::max(2, std::min(maxFrames, 4 + int(std::lround(under)) + (iso >= 400 ? 2 : 0)
-                                                          + (iso >= 1600 ? 2 : 0)));
+    // More frames the more headroom was left and the higher the gain: up to
+    // 8, and for RAW at very high gain 12 (ISO 6400) or 16 (ISO 12800), as
+    // night mode takes, where each frame adds little time and the noise is
+    // what limits the photo. (YUV bursts gain little beyond 8.)
+    int frames = std::min(8, 4 + int(std::lround(std::max(0.0, under))) + (iso >= 400 ? 2 : 0)
+                             + (iso >= 1600 ? 2 : 0));
+    if (!equalExposure) frames += (iso >= 6400 ? 4 : 0) + (iso >= 12800 ? 4 : 0);
+    plan.frames = night ? maxFrames : std::max(2, std::min(maxFrames, frames));
+    // Lengthened night frames: about NightHandheldSeconds of light in all.
+    if (lengthened)
+        plan.frames = std::max(std::min(NightMinLongFrames, maxFrames),
+                               std::min(maxFrames, int(NightHandheldSeconds * 1e9 / double(plan.exposureNs))));
     if (tripod) {
         // Long frames, fewer: about TripodTotalSeconds of light in all.
         plan.tripod = true;
@@ -2069,7 +2221,7 @@ std::vector<float> upscaleCrop(const std::vector<float> &rgb, int width, const Z
 // towards 0.9 when they stop short, in the upper tones only.
 struct ToneEnds {
     float blackPoint = 0, whiteScale = 1, whiteReference = 1, low = 0, high = 0;
-    static constexpr float blackTarget = 0.02f;
+    float blackTarget = 0.02f;
 
     float operator()(float v) const
     {
@@ -2097,7 +2249,16 @@ static ToneEnds measureToneEnds(std::vector<float> &sample, bool black, bool whi
     if (sample.empty()) return ends;
     ends.low = float(percentile(sample, 0.002));
     ends.high = float(percentile(sample, 0.995));
-    if (black && ends.low > 0.03f && ends.low < 0.25f) ends.blackPoint = ends.low;
+    // A hazy scene (fog, a wet window) has no real blacks to restore: from
+    // 0.35 the move gets smaller, none from 0.47. (It used to stop at once
+    // at 0.25, so two shots of one foggy scene could come out differently;
+    // and bright, even scenes now render brighter, a snowy apron through a
+    // wet window at 0.31 where it was 0.21.)
+    if (black && ends.low > 0.03f && ends.low < 0.47f) {
+        ends.blackPoint = ends.low;
+        const float keep = std::max(0.0f, std::min(1.0f, (ends.low - 0.35f) / 0.12f));
+        ends.blackTarget = 0.02f + (ends.low - 0.02f) * keep;
+    }
     if (white && ends.high > 0.45f && ends.high < 0.86f) {
         ends.whiteScale = std::min(1.12f, 0.9f / ends.high);
         ends.whiteReference = ends.high;
@@ -2307,6 +2468,86 @@ static void protectLitFace(const std::vector<float> &luma, int width, int height
 // Super-resolved detail is swapped in only where it exceeds this many times
 // the measured difference noise (see the detail swap in finish()).
 static const float DetailCoring = 2.0f;
+
+// Cool cast (FinishOptions::coolCast): gains for red and blue that pull a
+// bluish scene part of the way to neutral. At dusk and in deep shade the
+// light is bluer than the camera's white balance goes, and snow, concrete
+// and paper all come out blue. Colours are compared as log(R/G), log(B/G)
+// over the brighter half of the frame (weighted by brightness: light
+// surfaces show the light's colour best). Nothing is changed when
+//  - part of the scene is already neutral (the white balance is right and
+//    the blue things are blue: sky over a road, a window in a lit room),
+//  - the scene's colours do not share one cast (a colourful scene), or
+//  - the cast is not a cool one (warm light is usually wanted as it is).
+struct CastEstimate {
+    double red = 1, blue = 1;
+    double neutralShare = 0, clusterShare = 0, cool = 0;
+};
+template <typename Clipped>
+static CastEstimate coolCastGains(const std::vector<float> &rgb, const std::vector<float> &luma, int width,
+                                  int height, Clipped clipped, double strength)
+{
+    CastEstimate estimate;
+    std::vector<float> lumas;
+    lumas.reserve(std::size_t(width / 4 + 1) * (height / 4 + 1));
+    for (int y = 0; y < height; y += 4)
+        for (int x = (y / 4) % 4; x < width; x += 4) lumas.push_back(luma[std::size_t(y) * width + x]);
+    if (lumas.size() < 256) return estimate;
+    const float floor = float(percentile(lumas, 0.5)), cap = float(percentile(lumas, 0.95));
+    std::vector<float>().swap(lumas);
+    if (!(floor > 0) || !(cap > floor)) return estimate;
+    struct Sample { float a, b, w; };
+    std::vector<Sample> samples;
+    double total = 0, neutral = 0, sumA = 0, sumB = 0, sumW = 0;
+    for (int y = 0; y < height; y += 4) {
+        for (int x = (y / 4) % 4; x < width; x += 4) {
+            const std::size_t i = std::size_t(y) * width + x;
+            const float l = luma[i];
+            if (l < floor || clipped(x, y)) continue;
+            const float w = std::min(l, cap);
+            total += w;
+            const float r = rgb[i * 3], g = rgb[i * 3 + 1], b = rgb[i * 3 + 2];
+            if (!(r > 0) || !(g > 0) || !(b > 0)) continue;
+            const float a = std::log(r / g), c = std::log(b / g);
+            if (std::abs(a) > 0.9f || std::abs(c) > 0.9f) continue; // a strong colour of its own
+            if (a * a + c * c < 0.12f * 0.12f) neutral += w;
+            samples.push_back({a, c, w});
+            sumA += double(w) * a;
+            sumB += double(w) * c;
+            sumW += w;
+        }
+    }
+    if (!(total > 0) || !(sumW > 0)) return estimate;
+    estimate.neutralShare = neutral / total;
+    // The cast: the mean of what lies around the mean (two rounds, so a
+    // second group of colours pulls it less).
+    double centreA = sumA / sumW, centreB = sumB / sumW, near = 0;
+    for (int round = 0; round < 2; ++round) {
+        double a = 0, b = 0, w = 0;
+        for (const Sample &sample : samples) {
+            const double da = sample.a - centreA, db = sample.b - centreB;
+            if (da * da + db * db > 0.25 * 0.25) continue;
+            a += double(sample.w) * sample.a;
+            b += double(sample.w) * sample.b;
+            w += sample.w;
+        }
+        if (!(w > 0)) return estimate;
+        centreA = a / w;
+        centreB = b / w;
+        near = w;
+    }
+    estimate.clusterShare = near / total;
+    // Half the log blue/red ratio: positive = bluish.
+    estimate.cool = 0.5 * (centreB - centreA);
+    const double deadband = 0.06;
+    if (estimate.neutralShare >= 0.05 || estimate.clusterShare < 0.5 || estimate.cool <= deadband
+            || centreA > 0 || centreB < 0)
+        return estimate;
+    const double shift = std::min(std::log(1.3), std::max(0.0, std::min(1.0, strength)) * (estimate.cool - deadband));
+    estimate.red = std::exp(shift);
+    estimate.blue = std::exp(-shift);
+    return estimate;
+}
 
 RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats *stats)
 {
@@ -2549,6 +2790,33 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
         }
     });
 
+    if (options.coolCast > 0) {
+        const CastEstimate cast = coolCastGains(rgb, luma, width, height, [&](int x, int y) {
+            return !guess.empty() && guessAt(x, y) >= 0.25f;
+        }, options.coolCast);
+        if (stats) {
+            stats->castRed = cast.red;
+            stats->castBlue = cast.blue;
+            stats->castNeutralShare = cast.neutralShare;
+            stats->castClusterShare = cast.clusterShare;
+            stats->castCool = cast.cool;
+        }
+        if (cast.red != 1 || cast.blue != 1) {
+            const float red = float(cast.red), blue = float(cast.blue);
+            parallelFor(0, height, [&](int y) {
+                for (int x = 0; x < width; ++x) {
+                    const std::size_t i = std::size_t(y) * width + x;
+                    float *p = &rgb[i * 3];
+                    // Rebuilt highlights were made neutral: they stay so.
+                    const float keep = guess.empty() ? 1.0f : 1.0f - std::min(1.0f, guessAt(x, y));
+                    p[0] *= 1 + (red - 1) * keep;
+                    p[2] *= 1 + (blue - 1) * keep;
+                    luma[i] = float(Luma[0] * p[0] + Luma[1] * p[1] + Luma[2] * p[2]);
+                }
+            });
+        }
+    }
+
     lap(1);
 
     // 3. Chroma denoise: blur colour differences at half resolution.
@@ -2622,12 +2890,15 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
     const double highlight = percentile(highlights.size() >= samples.size() / 4 ? highlights : samples, 0.999);
     std::vector<float>().swap(highlights);
     const double targetGain = std::max(1e-3, options.targetGain);
+    // Highlights may rise to the camera's own rendering of the metered
+    // exposure (FinishOptions::highlightRoom), never above.
+    const double highlightGain = targetGain * std::max(1.0, options.highlightRoom);
     // With exposure fusion, down to half the captured exposure, so rebuilt
     // highlights above the sensor clip level are compressed rather than
     // clipped again (the long exposure keeps the mid tones).
     const double shortFloor = options.localToneMapping > 0 ? 0.5 : 1.0;
     double shortGain = std::max(shortFloor * std::min(1.0, targetGain),
-                                std::min(targetGain, 0.92 / std::max(highlight, 1e-6)));
+                                std::min(highlightGain, 0.92 / std::max(highlight, 1e-6)));
     // Scene key at the metered exposure (noise below black counts as black).
     for (float v : samples) logSum += std::log(std::max(0.0f, v) * targetGain + 1e-4);
     const double key = std::exp(logSum / std::max<std::size_t>(1, samples.size()));
@@ -2807,8 +3078,22 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
             const float chromaScale = lc < curved ? lc / std::max(curved, 1e-4f) : 1.0f;
             const float pixelSaturation = faceZones.empty() ? saturation
                     : saturation + (skinSaturation - saturation) * skinWeight(faceZones, x, y, g);
+            // The boost stops where a channel would leave the range: a
+            // colour that is already strong (LED light, a painted sign)
+            // keeps its hue and gradation instead of clipping flat.
+            float amount = pixelSaturation * chromaScale;
+            const float plain = std::min(1.0f, pixelSaturation) * chromaScale;
+            if (amount > plain) {
+                float room = amount;
+                for (int k = 0; k < 3; ++k) {
+                    const float d = g[k] - l;
+                    if (d > 1e-6f) room = std::min(room, (1.0f - lc) / d);
+                    else if (d < -1e-6f) room = std::min(room, lc / -d);
+                }
+                amount = std::max(plain, room);
+            }
             for (int k = 0; k < 3; ++k)
-                p[k] = std::max(0.0f, std::min(1.0f, lc + pixelSaturation * chromaScale * (g[k] - l)));
+                p[k] = std::max(0.0f, std::min(1.0f, lc + amount * (g[k] - l)));
             fused[i] = lc;
         }
     });

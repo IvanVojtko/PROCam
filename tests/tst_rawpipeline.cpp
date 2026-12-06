@@ -7,6 +7,7 @@
 #include <random>
 #include <thread>
 #include "../src/rawpipelinemath.h"
+#include "../src/gyrotrace.h"
 #include "../src/rawpipeline.h"
 #include "../src/rawframecheck.h"
 #include "../src/raisr.h"
@@ -551,6 +552,173 @@ private slots:
         QVERIFY2(ghost < 0.12, qPrintable(QStringLiteral("ghost %1").arg(ghost)));
     }
 
+    void shakenFramesCountLess()
+    {
+        // Eight noisy frames of fine detail, four of them shaken (6 plane
+        // pixels sideways). The merge cannot tell that much blur from the
+        // noise of one frame and averages the shaken frames in, which
+        // softens the picture. Told how far each frame moved
+        // (MergeOptions::frameBlur), it takes the fine detail from the
+        // steady frames and still uses the shaken ones where there is only
+        // noise to reduce.
+        const Scene scene = detailScene(512, 384);
+        QVERIFY(scene.width);
+        const int count = 8, shift = 6;
+        const Planes clean = toPlanes(mosaicFrame(scene, 0, 0, 0, 0.5, 0, 0, 9), 1.0);
+        Planes cleanShaken = clean;
+        for (int p = 0; p < 4; ++p) {
+            for (int y = 0; y < clean.height; ++y) {
+                for (int x = 0; x < clean.width; ++x) {
+                    double sum = 0;
+                    for (int k = 0; k < shift; ++k)
+                        sum += clean.phase[p][std::size_t(y) * clean.width + std::min(clean.width - 1, x + k)];
+                    cleanShaken.phase[p][std::size_t(y) * clean.width + x] = float(sum / shift);
+                }
+            }
+        }
+        std::vector<float> blur;
+        for (int i = 1; i < count; ++i) blur.push_back(i >= 4 ? float(shift) : 0.0f);
+        const std::vector<Alignment> alignments(count - 1);
+        Planes evenLow;
+        MergeStats evenLowStats;
+        // From clean daylight to a dark room: noise per pixel of 1%, 3% and
+        // 6% of the range.
+        const double levels[3][2] = {{2e-4, 1e-5}, {1.5e-3, 1e-4}, {6e-3, 4e-4}};
+        for (int level = 0; level < 3; ++level) {
+            const double s = levels[level][0], o = levels[level][1];
+            std::mt19937 random(5 + level);
+            std::vector<Planes> frames;
+            for (int i = 0; i < count; ++i) {
+                Planes frame = i >= 4 ? cleanShaken : clean;
+                for (int p = 0; p < 4; ++p) {
+                    for (float &v : frame.phase[p]) {
+                        std::normal_distribution<double> noise(0.0, std::sqrt(s * v + o));
+                        v = float(v + noise(random));
+                    }
+                }
+                frames.push_back(frame);
+            }
+            std::vector<const Planes *> pointers;
+            for (const Planes &f : frames) pointers.push_back(&f);
+            NoiseModel noise;
+            QVERIFY(noiseFromProfile({s, o}, &noise));
+            MergeOptions options;
+            options.spatialStrength = 0;
+            MergeStats evenStats, weightedStats;
+            const Planes even = merge(pointers, alignments, noise, options, &evenStats);
+            options.frameBlur = &blur;
+            const Planes weighted = merge(pointers, alignments, noise, options, &weightedStats);
+            options.frameBlur = nullptr;
+            const Planes steadyOnly = merge({pointers[0], pointers[1], pointers[2], pointers[3]},
+                                            std::vector<Alignment>(3), noise, options, nullptr);
+            const double evenError = rmsError(even, clean, 16), weightedError = rmsError(weighted, clean, 16);
+            const double steadyError = rmsError(steadyOnly, clean, 16);
+            // At edges (where the shake shows) and on even areas.
+            auto partError = [&clean](const Planes &merged, bool edges) {
+                double sum = 0;
+                long n = 0;
+                for (int p = 0; p < 4; ++p) {
+                    for (int y = 16; y < clean.height - 16; ++y) {
+                        for (int x = 16; x < clean.width - 16; ++x) {
+                            const std::size_t i = std::size_t(y) * clean.width + x;
+                            const bool edge = std::abs(clean.phase[p][i + 2] - clean.phase[p][i - 2]) > 0.04f;
+                            if (edge != edges) continue;
+                            const double d = merged.phase[p][i] - clean.phase[p][i];
+                            sum += d * d;
+                            ++n;
+                        }
+                    }
+                }
+                return std::sqrt(sum / std::max(1L, n));
+            };
+            qInfo("shaken frames, noise level %d: rms even %.5f, weighted %.5f, the four steady alone %.5f; "
+                  "frames %.1f of %d, rejection %.3f", level, evenError, weightedError, steadyError,
+                  weightedStats.weightedFrames, count, evenStats.rejection);
+            qInfo("   at edges: even %.5f, weighted %.5f, steady %.5f; even areas: even %.5f, weighted %.5f, steady %.5f",
+                  partError(even, true), partError(weighted, true), partError(steadyOnly, true),
+                  partError(even, false), partError(weighted, false), partError(steadyOnly, false));
+            // Overall as good as averaging all eight (within 3% in the
+            // darkest case) and better than dropping the shaken four. At
+            // edges, where the shake shows,
+            // as good as the steady four alone and clearly better than all
+            // eight (while one frame's noise still lets the detail
+            // through); on even areas nearly the noise of all eight.
+            QVERIFY2(weightedError < 1.03 * evenError, qPrintable(QStringLiteral("%1 vs %2").arg(weightedError).arg(evenError)));
+            QVERIFY2(weightedError < 1.01 * steadyError,
+                     qPrintable(QStringLiteral("%1 vs %2").arg(weightedError).arg(steadyError)));
+            QVERIFY(partError(weighted, true) < 1.02 * partError(steadyOnly, true));
+            if (level < 2) QVERIFY(partError(weighted, true) < 0.9 * partError(even, true));
+            QVERIFY(partError(weighted, false) < 1.04 * partError(even, false));
+            QCOMPARE(evenStats.weightedFrames, double(count));
+            QVERIFY(weightedStats.weightedFrames > 4.0 && weightedStats.weightedFrames < 8.0);
+            // The tile map still counts between one frame and all of them.
+            for (float frames : weightedStats.tileFrames) QVERIFY(frames >= 0.99f && frames <= count + 0.01f);
+            // No frame beyond the reference's blur: exactly the plain merge.
+            const std::vector<float> none(count - 1, 0.1f);
+            options.frameBlur = &none;
+            const Planes same = merge(pointers, alignments, noise, options, nullptr);
+            for (int p = 0; p < 4; ++p) QVERIFY(same.phase[p] == even.phase[p]);
+        }
+        // Blur per frame from the gyroscope (sensor pixels, the reference
+        // first) as that excess in plane pixels; none when a frame has no
+        // reading.
+        const std::vector<float> excess = shakeBlurExcess({3.0, 3.0, 5.0, 1.0});
+        QCOMPARE(int(excess.size()), 3);
+        QCOMPARE(excess[0], 0.0f);
+        QVERIFY(std::abs(excess[1] - 2.0f) < 1e-5f);
+        QCOMPARE(excess[2], 0.0f);
+        QVERIFY(shakeBlurExcess({3.0, -1.0, 2.0}).empty());
+        QVERIFY(shakeAllowsReference(1.4, 1.0) && !shakeAllowsReference(1.6, 1.0));
+        QVERIFY(shakeAllowsReference(9.9, 8.0) && !shakeAllowsReference(10.1, 8.0));
+    }
+
+    void gyroShake()
+    {
+        // Turning at 0.01 rad/s about x for 100 ms with a focal length of
+        // 3000 px: the picture travels 3 px.
+        GyroTrace::Trace trace;
+        const int64_t ms = 1000000;
+        for (int i = 0; i <= 40; ++i) trace.add({1000 * ms + i * 10 * ms, 0.01, 0.0, 0.0});
+        GyroTrace::Shake shake = trace.shake(1100 * ms, 1200 * ms, 3000, 1400);
+        QVERIFY(std::abs(shake.blurPx - 3.0) < 1e-6);
+        QVERIFY(std::abs(shake.shiftY - 3.0) < 1e-6 && std::abs(shake.shiftX) < 1e-9);
+        QCOMPARE(shake.samples, 9);
+        // Between readings too (speeds in a straight line between them).
+        shake = trace.shake(1103 * ms, 1118 * ms, 3000, 1400);
+        QVERIFY(std::abs(shake.blurPx - 0.45) < 1e-6);
+        // Not covered by readings: no answer.
+        QVERIFY(trace.shake(900 * ms, 1100 * ms, 3000, 1400).blurPx < 0);
+        QVERIFY(trace.shake(1350 * ms, 1450 * ms, 3000, 1400).blurPx < 0);
+        // There and back: the blur is the path's extent, not where it ends.
+        GyroTrace::Trace swing;
+        for (int i = 0; i <= 20; ++i) swing.add({i * 10 * ms, 0.0, i < 10 ? 0.02 : -0.02, 0.0});
+        shake = swing.shake(0, 200 * ms, 3000, 1400);
+        QVERIFY(shake.blurPx > 5.0 && shake.blurPx < 6.1);
+        QVERIFY(std::abs(shake.shiftX) < 0.7);
+        // Turning about the lens axis counts at the given radius.
+        GyroTrace::Trace roll;
+        for (int i = 0; i <= 20; ++i) roll.add({i * 10 * ms, 0.0, 0.0, 0.01});
+        QVERIFY(std::abs(roll.shake(50 * ms, 150 * ms, 3000, 1400).blurPx - 1.4) < 1e-6);
+        // A pause in the readings, or a clock that went back: no answer.
+        GyroTrace::Trace gap;
+        gap.add({0, 0.01, 0, 0});
+        gap.add({10 * ms, 0.01, 0, 0});
+        gap.add({200 * ms, 0.01, 0, 0});
+        QVERIFY(gap.shake(5 * ms, 150 * ms, 3000, 1400).blurPx < 0);
+        gap.add({100 * ms, 0.01, 0, 0});
+        QCOMPARE(int(gap.size()), 1);
+        // Stamps on either clock land on CLOCK_BOOTTIME; others are refused.
+        char base = 0;
+        const int64_t boot = 500000 * ms, mono = 400000 * ms, age = 1000 * ms;
+        QCOMPARE(GyroTrace::boottimeFromStamp(boot - 20 * ms, boot, mono, age, &base), boot - 20 * ms);
+        QCOMPARE(base, 'b');
+        QCOMPARE(GyroTrace::boottimeFromStamp(mono - 20 * ms, boot, mono, age, &base), boot - 20 * ms);
+        QCOMPARE(base, 'm');
+        QVERIFY(GyroTrace::boottimeFromStamp(1234, boot, mono, age, &base) < 0);
+        QCOMPARE(base, char(0));
+        QVERIFY(GyroTrace::clockNs(CLOCK_BOOTTIME) > 0);
+    }
+
     void mosaicMergeMatchesPlanes()
     {
         const Scene scene = detailScene(256, 192);
@@ -794,8 +962,9 @@ private slots:
         // RAWPIPELINE_RENDER=<sidecar.json>[,<sidecar.json>...] (a burst,
         // reference first) [RAWPIPELINE_OUT=<file.jpg>]
         // [RAWPIPELINE_CALIBRATION=<dir> RAWPIPELINE_MODEL=<model>]
-        // [RAWPIPELINE_NO_SR=1]: render a device capture on the host (not
-        // run by default).
+        // [RAWPIPELINE_NO_SR=1] [RAWPIPELINE_TARGET_GAIN=<the photo's
+        // target_gain>] [RAWPIPELINE_NO_LIFT=1] [RAWPIPELINE_NO_CAST=1]:
+        // render a device capture on the host (not run by default).
         const QString metadata = qEnvironmentVariable("RAWPIPELINE_RENDER");
         if (metadata.isEmpty()) QSKIP("set RAWPIPELINE_RENDER=<sidecar.json> to run");
         RenderSettings settings;
@@ -814,6 +983,15 @@ private slots:
             settings.superResolution = false;
         if (qEnvironmentVariableIsSet("RAWPIPELINE_NO_TONE"))
             settings.toneRefinements = false;
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_NO_LIFT"))
+            settings.exposureCorrection = false;
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_NO_CAST"))
+            settings.castCorrection = false;
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_NO_SHAKE"))
+            settings.shakeWeights = false;
+        // As on the phone for noisy bursts (needs a GPU here too).
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_LEARNED"))
+            settings.learnedDenoise = true;
         QImage image;
         QJsonObject info;
         QString error;
@@ -1050,6 +1228,165 @@ private slots:
         BurstPlan limited = planBurst(1000000000, 6400, 0.0, minT, 50000000, 50, 6400, 8);
         QVERIFY(limited.exposureNs <= 50000000 && limited.iso <= 6400);
         QVERIFY(limited.targetGain > 1.0 && limited.targetGain <= 16.0);
+
+        // A RAW frame measured in the viewfinder replaces the viewfinder's
+        // guess. Snow at noon (a real scene): the viewfinder's top bin is
+        // full, but the sensor is at half its range at the metered exposure.
+        // No underexposure then: a little more light than metered instead,
+        // by a longer frame at base ISO.
+        BurstScene snow;
+        snow.rawPeak = 0.48;
+        BurstPlan snowGuess = planBurst(7900000, 100, 0.15, minT, maxT, 100, 19200, 16);
+        BurstPlan snowMeasured = planBurst(7900000, 100, 0.15, minT, maxT, 100, 19200, 16, false, false, snow);
+        qInfo("snow: guessed %.2f EV under (%.1f ms), measured %.2f EV (%.1f ms)", snowGuess.underexposureEv,
+              snowGuess.exposureNs / 1e6, snowMeasured.underexposureEv, snowMeasured.exposureNs / 1e6);
+        QVERIFY(snowGuess.underexposureEv > 2.4);
+        QVERIFY(std::abs(snowMeasured.underexposureEv + RawOverMeteredEv) < 0.05);
+        QCOMPARE(snowMeasured.iso, 100);
+        QVERIFY(snowMeasured.exposureNs > 7900000 && snowMeasured.targetGain < 1.0);
+        QVERIFY(snowMeasured.frames >= 2 && snowMeasured.frames <= 8);
+        // Highlights close to the clip level: just enough headroom to bring
+        // them to RawPeakTarget.
+        BurstScene bright;
+        bright.rawPeak = 0.9;
+        BurstPlan brightPlan = planBurst(7900000, 100, 0.0, minT, maxT, 100, 19200, 16, false, false, bright);
+        QVERIFY(std::abs(brightPlan.underexposureEv - std::log2(0.9 / RawPeakTarget)) < 0.05);
+        // Clipped at the metered exposure: more headroom the more is clipped.
+        BurstScene lamp = bright, brightWindow = bright;
+        lamp.rawPeak = brightWindow.rawPeak = 1.0;
+        lamp.rawClipped = 0.002;
+        brightWindow.rawClipped = 0.2;
+        BurstPlan lampPlan = planBurst(33333333, 400, 0.0, minT, maxT, 100, 19200, 16, false, false, lamp);
+        BurstPlan brightWindowPlan = planBurst(33333333, 400, 0.0, minT, maxT, 100, 19200, 16, false, false,
+                                               brightWindow);
+        QVERIFY(lampPlan.underexposureEv > brightPlan.underexposureEv && lampPlan.underexposureEv < 1.0);
+        QVERIFY(std::abs(brightWindowPlan.underexposureEv - 2.5) < 0.05);
+        // The reading is taken a moment before the shot and scaled to the
+        // exposure metered at the press. Unclipped readings scale; a clipped
+        // one stays clipped, so the clipped share decides. A real street at
+        // dusk: clipped reading, 2.5% of the pixels clipped, metered 0.89 of
+        // the measured exposure. Scaled as it was, it read 0.89 and the
+        // burst kept 0.35 EV of headroom; the sky came out blown.
+        QVERIFY(std::abs(scaledRawLevel(0.5, 0.89) - 0.445) < 1e-9);
+        QVERIFY(std::abs(scaledRawLevel(0.9, 1.2) - 1.08) < 1e-9);
+        QCOMPARE(scaledRawLevel(1.0, 0.89), 1.0);
+        QCOMPARE(scaledRawLevel(RawClipLevel, 0.75), 1.0);
+        QVERIFY(std::abs(scaledRawLevel(1.0, 1.3) - 1.3) < 1e-9);
+        BurstScene dusk;
+        dusk.rawPeak = dusk.rawBright = scaledRawLevel(1.0, 0.89);
+        dusk.rawClipped = 0.0251;
+        BurstPlan duskPlan = planBurst(66666667, 3400, 0.021, minT, maxT, 100, 19200, 16, false, false, dusk);
+        QVERIFY(std::abs(duskPlan.underexposureEv - 1.7) < 0.05);
+        // YUV bursts have no RAW to measure; night mode keeps its plan when
+        // the sensor has room (it already collects more than metered).
+        BurstPlan yuvSnow = planBurst(7900000, 100, 0.15, minT, maxT, 100, 19200, 8, true, false, snow);
+        QCOMPARE(yuvSnow.exposureNs, planBurst(7900000, 100, 0.15, minT, maxT, 100, 19200, 8, true).exposureNs);
+        BurstScene darkRoom;
+        darkRoom.rawPeak = 0.1;
+        BurstPlan nightMeasured = planBurst(70000000, 17912, 0.0, minT, maxT, 100, 19200, 16, false, true, darkRoom);
+        QCOMPARE(nightMeasured.exposureNs, night16.exposureNs);
+        QCOMPARE(nightMeasured.iso, night16.iso);
+        // Night mode in a lit room (a real pair of shots: the normal burst
+        // had the brightest 1% at 0.38 of the range at the metered
+        // exposure; night mode took 1.5 EV more and clipped 3% of the
+        // frame): only as much more as keeps that 1% below the clip level.
+        BurstScene litRoom;
+        litRoom.gyroMotion = 0.022;
+        litRoom.rawPeak = 0.42;
+        litRoom.rawBright = 0.38;
+        BurstPlan nightLit = planBurst(66666667, 4052, 0.0, minT, 660000000, 100, 19200, 16, false, true, litRoom);
+        BurstScene litUnmeasured = litRoom;
+        litUnmeasured.rawPeak = litUnmeasured.rawBright = -1;
+        BurstPlan nightLitBlind = planBurst(66666667, 4052, 0.0, minT, 660000000, 100, 19200, 16, false, true,
+                                            litUnmeasured);
+        qInfo("night in a lit room: %.2f EV over metered (unmeasured %.2f), brightest 1%% at %.2f", -nightLit.underexposureEv,
+              -nightLitBlind.underexposureEv, 0.38 * std::pow(2.0, -nightLit.underexposureEv));
+        QVERIFY(std::abs(nightLitBlind.underexposureEv + 1.5) < 0.05);
+        QVERIFY(std::abs(0.38 * std::pow(2.0, -nightLit.underexposureEv) - NightBrightTarget) < 0.03);
+        QCOMPARE(nightLit.frames, 16);
+        // Lamps in a dark street (clipped, but well under 1% of the frame)
+        // change nothing; with 1% and more clipped at the metered exposure
+        // night mode takes no more than metered.
+        BurstScene street = litRoom;
+        street.rawPeak = 1.0;
+        street.rawClipped = 0.004;
+        street.rawBright = 0.15;
+        QVERIFY(std::abs(planBurst(66666667, 4052, 0.0, minT, 660000000, 100, 19200, 16, false, true, street)
+                         .underexposureEv + 1.5) < 0.05);
+        BurstScene shopWindow = street;
+        shopWindow.rawBright = 1.0;
+        shopWindow.rawClipped = 0.03;
+        const BurstPlan nightWindow = planBurst(66666667, 4052, 0.0, minT, 660000000, 100, 19200, 16, false, true,
+                                                shopWindow);
+        QVERIFY(nightWindow.underexposureEv > 0.1 && nightWindow.underexposureEv < 0.3);
+        // A cellar (a real shot: preview 70 ms at ISO 17912, the auto
+        // exposure at its limit; the gyroscope read 0.0093 frame widths/s
+        // at the press, the frames then moved a third as fast; 16 frames of
+        // 1/15 s at the top ISO came out with the sensor's noise as strong
+        // as the picture): the frames get as long as the wanted exposure
+        // needs at the top ISO, within three times the blur budget, and
+        // fewer of them, about 2 s of light.
+        BurstScene cellar;
+        cellar.motion = 0.0008;
+        cellar.gyroMotion = 0.0093;
+        BurstPlan nightCellar = planBurst(69993000, 17912, 0.0006, minT, 660000000, 100, 19200, 16, false, true, cellar);
+        qInfo("night cellar: %d frames of %.0f ms at ISO %d, gain %.2f", nightCellar.frames, nightCellar.exposureNs / 1e6,
+              nightCellar.iso, nightCellar.targetGain);
+        QCOMPARE(nightCellar.iso, 19200);
+        QVERIFY(nightCellar.exposureNs > 175000000 && nightCellar.exposureNs < 197000000);
+        QCOMPARE(nightCellar.frames, 10);
+        QVERIFY(!nightCellar.tripod);
+        // Never longer than 1/3 s, nor fewer than 8 frames (a camera whose
+        // preview meters 100 ms at the top ISO, a steadier hand); a shaky
+        // hand (three times its budget is still under 1/15 s) and a moving
+        // subject keep 16 frames of 1/15 s.
+        BurstScene cellarSteady = cellar;
+        cellarSteady.gyroMotion = 0.004;
+        BurstPlan nightCellarSteady = planBurst(100000000, 19200, 0.0, minT, 660000000, 100, 19200, 16, false, true,
+                                                cellarSteady);
+        QVERIFY(nightCellarSteady.exposureNs <= 333333334 && nightCellarSteady.exposureNs > 270000000);
+        QCOMPARE(nightCellarSteady.iso, 19200);
+        QCOMPARE(nightCellarSteady.frames, 8);
+        BurstScene cellarShaky = cellar;
+        cellarShaky.gyroMotion = 0.03;
+        BurstPlan nightCellarShaky = planBurst(69993000, 17912, 0.0, minT, 660000000, 100, 19200, 16, false, true,
+                                               cellarShaky);
+        QVERIFY(nightCellarShaky.exposureNs <= 66666667);
+        QCOMPARE(nightCellarShaky.frames, 16);
+        BurstScene cellarSubject = cellar;
+        cellarSubject.subjectMotion = 0.2;
+        QVERIFY(planBurst(69993000, 17912, 0.0, minT, 660000000, 100, 19200, 16, false, true, cellarSubject)
+                .exposureNs <= 66666667);
+        // Where the top ISO does reach the wanted exposure nothing changes:
+        // 16 frames within the blur budget.
+        BurstPlan nightDim = planBurst(66666667, 2000, 0.0, minT, 660000000, 100, 19200, 16, false, true, cellar);
+        QVERIFY(nightDim.exposureNs <= 66666667 && nightDim.iso < 19200);
+        QCOMPARE(nightDim.frames, 16);
+        // A dim room with the phone moving (a real shot: preview 50 ms at
+        // ISO 10468, 0.029 frame widths/s, which planned 12.7 ms at the top
+        // ISO and came out 2.15x under): the frame is lengthened until the
+        // top ISO covers the metered brightness, and 16 frames are taken.
+        BurstScene moving2;
+        moving2.motion = 0.0288;
+        BurstPlan label = planBurst(49992000, 10468, 0.0, minT, 660000000, 100, 19200, 16, false, false, moving2);
+        qInfo("dim and moving: %d frames of %.1f ms at ISO %d, gain %.2f", label.frames, label.exposureNs / 1e6,
+              label.iso, label.targetGain);
+        QCOMPARE(label.iso, 19200);
+        QVERIFY(label.exposureNs > 18000000 && label.exposureNs < 21000000);
+        QVERIFY(std::abs(label.targetGain - std::sqrt(2.0)) < 0.05);
+        QCOMPARE(label.frames, 16);
+        // Never past the handheld limit for it, and 8 frames where the
+        // camera takes no more.
+        BurstPlan darker = planBurst(100000000, 19200, 0.0, minT, 660000000, 100, 19200, 8, false, false, moving2);
+        QVERIFY(darker.exposureNs <= 66666667 && darker.exposureNs > 60000000);
+        QCOMPARE(darker.frames, 8);
+        // ISO 6400 to 12800: 12 frames; YUV stays at 8.
+        BurstScene steadyRoom;
+        steadyRoom.motion = 0.004;
+        BurstPlan evening12 = planBurst(49992000, 19200, 0.0, minT, maxT, 100, 19200, 16, false, false, steadyRoom);
+        QVERIFY(evening12.iso >= 6400 && evening12.iso < 12800);
+        QCOMPARE(evening12.frames, 12);
+        QCOMPARE(planBurst(49992000, 19200, 0.0, minT, maxT, 100, 19200, 8, true, false, steadyRoom).frames, 8);
         QCOMPARE(planBurst(0, 100, 0, minT, maxT, 50, 6400, 8).frames, 0);
     }
 
@@ -2490,6 +2827,213 @@ private slots:
         QVERIFY(grain(superResolved) <= 1.05 * grain(plain));
     }
 
+    // A bright, even scene: light neutral ground with soft texture and a
+    // few dark objects, `top` at its brightest (captured, linear).
+    static Scene evenScene(int width, int height, float top, float darkest)
+    {
+        Scene scene = detailScene(width, height);
+        float low = 1e9f, high = 0;
+        for (std::size_t i = 0; i < scene.rgb.size(); i += 3) {
+            low = std::min(low, scene.rgb[i + 1]);
+            high = std::max(high, scene.rgb[i + 1]);
+        }
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                float *p = &scene.rgb[(std::size_t(y) * width + x) * 3];
+                float v = top * (0.65f + 0.35f * (p[1] - low) / std::max(1e-6f, high - low));
+                if (x > width / 8 && x < width / 4 && y > height / 2 && y < height * 3 / 4) v = darkest;
+                p[0] = p[1] = p[2] = v;
+            }
+        }
+        return scene;
+    }
+
+    static int percentileOf(const RgbImage &image, int channel, double fraction)
+    {
+        std::vector<int> values;
+        for (std::size_t i = channel; i < image.rgb.size(); i += 3) values.push_back(image.rgb[i]);
+        const std::size_t k = std::min(values.size() - 1, std::size_t(fraction * values.size()));
+        std::nth_element(values.begin(), values.begin() + k, values.end());
+        return values[k];
+    }
+
+    void whitesReachTheCamerasRendering()
+    {
+        // Snow under an overcast sky as a real burst had it: the brightest
+        // part at 0.44 of the sensor's range once the 1.41x underexposure is
+        // undone, and a lens shading table that darkens the centre to 0.45
+        // (the bundled one). At the camera's own rendering (shading centre
+        // 1) that is 0.62 linear: white. Stopping the highlights at
+        // targetGain left them at 0.28: grey (185 of 255 with all the tone
+        // refinements, as measured on the phone).
+        const int w = 512, h = 384;
+        const Planes planes = toPlanes(mosaicFrame(evenScene(w, h, 0.44f / 1.41f, 0.01f), 0, 0, 0, 1.0, 1e-5, 1e-7, 21), 1.0);
+        ShadingGrid shading;
+        shading.rows = shading.cols = 2;
+        for (std::vector<float> &phase : shading.phase) phase.assign(4, 0.45f);
+        FinishOptions options = finishOptions(0);
+        options.shading = &shading;
+        options.targetGain = 1.41;
+        options.blackPoint = options.whitePoint = true;
+        FinishStats before, after;
+        const RgbImage grey = finish(planes, options, &before);
+        options.highlightRoom = 1 / 0.45;
+        const RgbImage white = finish(planes, options, &after);
+        dump(grey, "snow_highlights_at_target_gain");
+        dump(white, "snow_highlights_at_camera_rendering");
+        qInfo("snow whites: %d -> %d of 255 (short gain %.2f -> %.2f)", percentileOf(grey, 1, 0.99),
+              percentileOf(white, 1, 0.99), before.shortGain, after.shortGain);
+        QVERIFY(std::abs(before.shortGain - 1.41) < 0.01);
+        QVERIFY(std::abs(after.shortGain - 1.41 / 0.45) < 0.05);
+        QVERIFY(percentileOf(grey, 1, 0.99) < 170);
+        QVERIFY(percentileOf(white, 1, 0.99) >= 205);
+        // Nothing clips, and the dark object stays dark.
+        QVERIFY(percentileOf(white, 1, 0.999) < 250);
+        QVERIFY(percentileOf(white, 1, 0.01) < 40);
+        // Night mode and a scene whose highlights already fill the range
+        // are not touched: the room is only used where there is any.
+        const Scene hdr = hdrScene(w, h);
+        const Planes contrast = toPlanes(mosaicFrame(hdr, 0, 0, 0, 0.25, 1e-5, 1e-7, 22), 1.0);
+        FinishOptions plain = finishOptions(0);
+        plain.targetGain = 4.0;
+        FinishOptions roomy = plain;
+        roomy.highlightRoom = 1 / 0.45;
+        QCOMPARE(finish(contrast, roomy, nullptr).rgb, finish(contrast, plain, nullptr).rgb);
+    }
+
+    void hazyScenesKeepTheirBlackPoint()
+    {
+        // The black point move fades out for hazy scenes instead of
+        // stopping at once: a slightly lighter darkest tone must not make
+        // the whole photo jump (it did, at an output level of 0.25).
+        const int w = 384, h = 256;
+        FinishOptions options = finishOptions(0);
+        options.blackPoint = options.whitePoint = true;
+        double previousLow = -1, previousDark = -1, largestStep = 0;
+        bool crossed = false;
+        for (int step = 0; step < 24; ++step) {
+            const float darkest = 0.02f + 0.008f * step;
+            const Planes planes = toPlanes(mosaicFrame(evenScene(w, h, 0.5f, darkest), 0, 0, 0, 1.0, 1e-5, 1e-7, 23), 1.0);
+            FinishStats stats;
+            const RgbImage image = finish(planes, options, &stats);
+            const double dark = percentileOf(image, 1, 0.01);
+            if (previousLow >= 0) {
+                largestStep = std::max(largestStep, std::abs(dark - previousDark));
+                crossed = crossed || (previousLow < 0.47 && stats.lowLevel >= 0.47);
+            }
+            previousLow = stats.lowLevel;
+            previousDark = dark;
+        }
+        qInfo("black point: largest step between neighbouring scenes %.1f of 255", largestStep);
+        QVERIFY2(crossed, "the scenes must span the old limit");
+        QVERIFY(largestStep < 16);
+    }
+
+    void coolCastPulledTowardsNeutral()
+    {
+        // Snow and concrete at dusk: everything near-neutral is blue (red at
+        // 0.61 of green, blue at 1.5, as measured in a real photo). Part of
+        // the cast is taken out; a warm cast, a scene with something truly
+        // neutral in it, and a colourful scene are left alone.
+        const int w = 512, h = 384;
+        auto render = [&](float red, float blue, float neutralShare, double strength, FinishStats *stats) {
+            Scene scene = evenScene(w, h, 0.5f, 0.02f);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    if (x < w * neutralShare) continue;
+                    float *p = &scene.rgb[(std::size_t(y) * w + x) * 3];
+                    p[0] *= red;
+                    p[2] *= blue;
+                }
+            }
+            FinishOptions options = finishOptions(0);
+            options.coolCast = strength;
+            return finish(toPlanes(mosaicFrame(scene, 0, 0, 0, 1.0, 1e-5, 1e-7, 24), 1.0), options, stats);
+        };
+        auto blueOverRed = [&](const RgbImage &image) {
+            double r = 0, b = 0;
+            for (int y = h / 8; y < h / 4; ++y)
+                for (int x = w / 2; x < w * 3 / 4; ++x) {
+                    r += image.rgb[(std::size_t(y) * w + x) * 3];
+                    b += image.rgb[(std::size_t(y) * w + x) * 3 + 2];
+                }
+            return b / r;
+        };
+        FinishStats off, dusk, warm, anchored;
+        const RgbImage blue = render(0.61f, 1.5f, 0, 0, &off);
+        const RgbImage corrected = render(0.61f, 1.5f, 0, 0.6, &dusk);
+        dump(blue, "dusk_cast");
+        dump(corrected, "dusk_cast_corrected");
+        qInfo("cool cast: blue/red %.2f -> %.2f (gains %.2f, %.2f; cast %.2f, neutral share %.3f)", blueOverRed(blue),
+              blueOverRed(corrected), dusk.castRed, dusk.castBlue, dusk.castCool, dusk.castNeutralShare);
+        QCOMPARE(off.castRed, 1.0);
+        QVERIFY(dusk.castRed > 1.15 && dusk.castRed <= 1.3 && std::abs(dusk.castRed * dusk.castBlue - 1) < 1e-6);
+        QVERIFY(blueOverRed(corrected) < 0.8 * blueOverRed(blue));
+        // Still on the cool side: a pull, not a reversal.
+        QVERIFY(blueOverRed(corrected) > 1.05);
+        render(1.5f, 0.61f, 0, 0.6, &warm);
+        QCOMPARE(warm.castRed, 1.0);
+        // A third of the frame is neutral: the white balance is right.
+        render(0.61f, 1.5f, 0.34f, 0.6, &anchored);
+        QVERIFY(anchored.castNeutralShare > 0.05);
+        QCOMPARE(anchored.castRed, 1.0);
+        // A weak cast within the dead band.
+        FinishStats slight;
+        render(0.95f, 1.05f, 0, 0.6, &slight);
+        QCOMPARE(slight.castRed, 1.0);
+    }
+
+    void strongColoursKeepTheirGradation()
+    {
+        // A strong blue from dark to bright (painted insulation boards, LED
+        // light): the saturation boost used to push its blue channel into
+        // the limit over much of the range, leaving a flat patch. Now the
+        // boost stops at the limit; a mild colour is boosted as before.
+        const int w = 512, h = 256;
+        Scene scene;
+        scene.width = w;
+        scene.height = h;
+        scene.rgb.resize(std::size_t(w) * h * 3);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                float *p = &scene.rgb[(std::size_t(y) * w + x) * 3];
+                const float level = 0.05f + 0.5f * x / w;
+                if (y < h / 2) {
+                    p[0] = 0.25f * level; p[1] = 0.45f * level; p[2] = 1.0f * level; // strong blue
+                } else {
+                    p[0] = 0.8f * level; p[1] = 1.0f * level; p[2] = 0.9f * level;   // mild green-grey
+                }
+            }
+        }
+        const Planes planes = toPlanes(mosaicFrame(scene, 0, 0, 0, 1.0, 1e-5, 1e-7, 25), 1.0);
+        FinishOptions options = finishOptions(0);
+        FinishOptions plain = options;
+        plain.saturation = 1.0;
+        const RgbImage boosted = finish(planes, options, nullptr);
+        const RgbImage unboosted = finish(planes, plain, nullptr);
+        dump(boosted, "strong_blue_ramp");
+        int pinned = 0, total = 0;
+        double chromaBoosted = 0, chromaPlain = 0;
+        for (int y = 8; y < h - 8; ++y) {
+            for (int x = 8; x < w - 8; ++x) {
+                const uint8_t *p = &boosted.rgb[(std::size_t(y) * w + x) * 3];
+                const uint8_t *q = &unboosted.rgb[(std::size_t(y) * w + x) * 3];
+                if (y < h / 2 - 8) {
+                    ++total;
+                    // Pinned by the boost: at the limit where the plain render is not.
+                    if (p[2] == 255 && q[2] < 250) ++pinned;
+                } else if (y > h / 2 + 8) {
+                    chromaBoosted += p[1] - p[0];
+                    chromaPlain += q[1] - q[0];
+                }
+            }
+        }
+        qInfo("strong blue: %.2f%% of pixels pinned at the limit by the boost; mild colour chroma x%.2f",
+              100.0 * pinned / total, chromaBoosted / chromaPlain);
+        QVERIFY(pinned < total / 100);
+        QVERIFY(chromaBoosted > 1.2 * chromaPlain);
+    }
+
     void smallHighlightInDarkScene()
     {
         // Night room: dim textured background, a lamp-lit face that is NOT
@@ -2553,7 +3097,10 @@ private slots:
         };
         qInfo("clipped face rebuilt: R %.0f G %.0f B %.0f, G spread %.1f",
               face(rebuilt, 0), face(rebuilt, 1), face(rebuilt, 2), spread(rebuilt, 1));
-        QVERIFY2(face(rebuilt, 0) - face(rebuilt, 2) > 25, "rebuilt face lost its skin colour");
+        // (Red is at the limit here; the saturation boost no longer pushes
+        // blue further down next to a pinned channel, so a little less than
+        // the 27 it was.)
+        QVERIFY2(face(rebuilt, 0) - face(rebuilt, 2) > 20, "rebuilt face lost its skin colour");
         QVERIFY2(spread(rebuilt, 1) > 3, "rebuilt face has no texture");
     }
 

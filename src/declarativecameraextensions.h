@@ -41,6 +41,12 @@ class DeclarativeCameraExtensions : public QObject
     Q_PROPERTY(bool keepBurstFrames MEMBER m_keepBurstFrames NOTIFY keepBurstFramesChanged)
     // Learned GPU denoise for noisy RAW merges (RawPipeline::RenderSettings).
     Q_PROPERTY(bool learnedDenoise MEMBER m_learnedDenoise NOTIFY learnedDenoiseChanged)
+    // Burst frames that shook during their exposure (by the gyroscope)
+    // count less in the merge.
+    Q_PROPERTY(bool shakeWeights MEMBER m_shakeWeights NOTIFY shakeWeightsChanged)
+    // Document scans get their paper made white and evenly lit
+    // (SceneScan::whitenedPaper).
+    Q_PROPERTY(bool documentWhitePaper MEMBER m_documentWhitePaper NOTIFY documentWhitePaperChanged)
     // A camera whose RAW frames came out damaged keeps taking RAW photos
     // instead of switching to YUV frames: for testers.
     // One value for the whole app, whichever instance sets it.
@@ -229,6 +235,8 @@ signals:
     void pendingRendersChanged();
     void keepBurstFramesChanged();
     void learnedDenoiseChanged();
+    void shakeWeightsChanged();
+    void documentWhitePaperChanged();
     void keepTryingRawChanged();
 
 public:
@@ -310,6 +318,8 @@ private:
     bool m_bracketBurst = false;
     bool m_keepBurstFrames = false;
     bool m_learnedDenoise = false;
+    bool m_shakeWeights = true;
+    bool m_documentWhitePaper = true;
     qreal m_bracketEv = 0.0;
     QString m_bracketBaseShutterNs;
     QString m_bracketCombineTargetPath;

@@ -94,9 +94,18 @@ merged RAW bursts (HDR, night mode), multi-frame super-resolution and sharp
 # The indexer reads its extract rules only at start: without a restart new
 # HEIC photos stay plain files and the Gallery does not list them.
 systemctl-user try-restart localsearch-3.service || :
+# The launch booster (50-procam.conf) otherwise starts with the next user
+# session. Started, not restarted: a running ProCam was forked from the
+# booster and a restart would close it.
+systemctl-user daemon-reload || :
+systemctl-user start booster-silica-media@procam.service || :
 
 %postun
 systemctl-user try-restart localsearch-3.service || :
+if [ "$1" -eq 0 ]; then
+    systemctl-user stop booster-silica-media@procam.service || :
+    systemctl-user daemon-reload || :
+fi
 
 %files
 %license LICENSES/BSD-3-Clause.txt
@@ -110,6 +119,7 @@ systemctl-user try-restart localsearch-3.service || :
 %{_datadir}/procam/cover
 %{_bindir}/procam
 %{_datadir}/dbus-1/services/com.procam.camera.service
+%{_prefix}/lib/systemd/user/user-session.target.d/50-procam.conf
 %dir %{_datadir}/jolla-settings
 %dir %{_datadir}/jolla-settings/pages
 %dir %{_datadir}/jolla-settings/pages/procam
@@ -130,6 +140,20 @@ systemctl-user try-restart localsearch-3.service || :
 %{_datadir}/localsearch3/extract-rules/10-procam-heif.rule
 
 %changelog
+* Sun Dec 06 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.4.0.beta.9-1
+- Faster start: launched through a sandboxed booster kept ready in the user
+  session; the camera helper's frame pipe is 1 MB. About 1.3 s to the first
+  viewfinder frame on the Jolla Phone 2 instead of 2 to 2.5 s.
+- Highlights rendered up to the camera's metered brightness (snow, fog and
+  paper no longer grey); cool cast pulled back at dusk.
+- Bursts planned from a RAW frame measured in the viewfinder, in night mode
+  too; 12 or 16 frames in dim light, longer frames at the ISO limit.
+- Night: lit rooms as bright as in normal mode, longer frames in near
+  darkness, offered earlier with a hint chip.
+- Burst frames weighted by gyroscope shake; the steadiest is the reference.
+- Flash photos are bursts under the flash lit as a torch.
+- Document scan: focus on the page first, paper whitened.
+- Recording into a picked video folder no longer reports "Storage full".
 * Sat Nov 21 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.4.0.beta.8-1
 - Jolla Phone 2 main camera: exposures up to 0.66 s, the longest its sensor
   driver takes (longer requests wrapped around: 1 s ran as 0.32 s). Night

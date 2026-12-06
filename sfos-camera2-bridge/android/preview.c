@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "preview_commands.h"
+#include "raw_meter.h"
 #include "recorder.h"
 
 enum preview_error {
@@ -234,6 +235,14 @@ struct preview_context {
     struct preview_raw_image_metadata raw_bracket_image[PREVIEW_MAX_RAW_BRACKET];
     // The RAW capture generation whose first exposure has been reported.
     atomic_int capture_started_generation;
+    // capture-raw-meter: 1 while its frame is awaited. The result callback
+    // fills the exposure the frame was taken with (status 1 once known).
+    atomic_int raw_meter_state;
+    atomic_int raw_meter_result_status;
+    int64_t raw_meter_timestamp_ns;
+    int64_t raw_meter_exposure_time_ns;
+    int32_t raw_meter_sensitivity;
+    int64_t raw_meter_command_ms;
     // Video mode: requests use the record template and video autofocus.
     int video;
     // preview_ppm entry, for the start-up timing lines.
@@ -606,10 +615,14 @@ static void preview_configure_request(ACaptureRequest *request,
                                    context->exposure_time_ns);
     // Auto flash: the preview's AE then reports FLASH_REQUIRED, which the app
     // reads from the meter lines. Stills fire the flash per photo instead.
-    // Torch: the flash stays lit (video); otherwise preview frames keep it
-    // off, also after a torch (precapture switches the AE mode instead).
-    if (!still && metadata && sfos_camera2_metadata_has_u8(metadata, ACAMERA_CONTROL_AE_AVAILABLE_MODES,
-                                                           ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH)) {
+    // Torch: the flash stays lit (video, and a photo burst under the flash);
+    // otherwise the frames keep it off, also after a torch (precapture
+    // switches the AE mode instead). Stills too: burst frames and the RAW
+    // metering frame keep a torch lit (left to their template they would
+    // switch it off for their frame); the one frame with a flash pulse sets
+    // its own mode after this (preview_prepare_flash).
+    if (metadata && sfos_camera2_metadata_has_u8(metadata, ACAMERA_CONTROL_AE_AVAILABLE_MODES,
+                                                 ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH)) {
         sfos_camera2_set_request_u8(request, ACAMERA_FLASH_MODE,
                                     context->flash_mode == PREVIEW_FLASH_TORCH
                                     ? ACAMERA_FLASH_MODE_TORCH : ACAMERA_FLASH_MODE_OFF);
@@ -2151,13 +2164,119 @@ static uint8_t *preview_pack_i420(AImage *image, int32_t width, int32_t height,
     return packed;
 }
 
+static void preview_write_message(struct preview_context *context, const char *payload,
+                                  int payload_size);
+
+// capture-raw-meter failed or was given up: "raw-meter=0 error=...".
+static void preview_raw_meter_failed(struct preview_context *context, const char *error)
+{
+    atomic_store_explicit(&context->raw_meter_state, 0, memory_order_release);
+    char payload[96];
+    const int size = snprintf(payload, sizeof(payload), "raw-meter=0 error=%s\n", error);
+    preview_write_message(context, payload, size);
+}
+
+static void preview_raw_meter_completed(void *opaque, ACameraCaptureSession *session,
+                                        ACaptureRequest *request, const ACameraMetadata *result)
+{
+    (void)session; (void)request;
+    struct preview_context *context = opaque;
+    if (atomic_load_explicit(&context->raw_meter_state, memory_order_acquire) != 1) return;
+    context->raw_meter_timestamp_ns = sfos_camera2_first_i64(result, ACAMERA_SENSOR_TIMESTAMP, -1);
+    context->raw_meter_exposure_time_ns = sfos_camera2_first_i64(result, ACAMERA_SENSOR_EXPOSURE_TIME, -1);
+    context->raw_meter_sensitivity = sfos_camera2_first_i32(result, ACAMERA_SENSOR_SENSITIVITY, -1);
+    atomic_store_explicit(&context->raw_meter_result_status, 1, memory_order_release);
+}
+
+static void preview_raw_meter_capture_failed(void *opaque, ACameraCaptureSession *session,
+                                             ACaptureRequest *request, ACameraCaptureFailure *failure)
+{
+    (void)session; (void)request; (void)failure;
+    struct preview_context *context = opaque;
+    if (atomic_load_explicit(&context->raw_meter_state, memory_order_acquire) == 1)
+        preview_raw_meter_failed(context, "capture");
+}
+
+// The metering frame: measured (raw_meter.h), reported with the exposure it
+// was taken with, and dropped. Nothing is written to disk.
+static void preview_raw_meter_image(struct preview_context *context, AImageReader *reader)
+{
+    AImage *image = NULL;
+    const media_status_t status = AImageReader_acquireNextImage(reader, &image);
+    if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return;
+    if (status != AMEDIA_OK || !image) {
+        preview_raw_meter_failed(context, "image");
+        return;
+    }
+    int64_t timestamp = 0;
+    AImage_getTimestamp(image, &timestamp);
+    // The capture result names the frame and its exposure; it comes about
+    // when the image does.
+    const int64_t deadline = sfos_camera2_now_ms() + 300;
+    while (atomic_load_explicit(&context->raw_meter_result_status, memory_order_acquire) == 0 &&
+            atomic_load_explicit(&context->raw_meter_state, memory_order_acquire) == 1 &&
+            sfos_camera2_now_ms() < deadline) {
+        sfos_camera2_sleep_10_ms();
+    }
+    const bool known = atomic_load_explicit(&context->raw_meter_result_status, memory_order_acquire) == 1;
+    if (known && context->raw_meter_timestamp_ns > 0 && timestamp > 0 &&
+            context->raw_meter_timestamp_ns != timestamp) {
+        // Another capture's late frame: not ours, keep waiting.
+        AImage_delete(image);
+        return;
+    }
+    int32_t width = 0, height = 0, format = 0, planes = 0, row_stride = 0;
+    uint8_t *data = NULL;
+    int length = 0;
+    struct raw_meter_stats stats;
+    const bool measured = known &&
+        context->raw_meter_exposure_time_ns > 0 && context->raw_meter_sensitivity > 0 &&
+        AImage_getWidth(image, &width) == AMEDIA_OK &&
+        AImage_getHeight(image, &height) == AMEDIA_OK &&
+        AImage_getFormat(image, &format) == AMEDIA_OK && format == AIMAGE_FORMAT_RAW16 &&
+        AImage_getNumberOfPlanes(image, &planes) == AMEDIA_OK && planes == 1 &&
+        AImage_getPlaneRowStride(image, 0, &row_stride) == AMEDIA_OK &&
+        AImage_getPlaneData(image, 0, &data, &length) == AMEDIA_OK && data && length > 0 &&
+        raw_meter_measure(data, (size_t)length, width, height, row_stride,
+                          context->raw_static.black_level, context->raw_static.white_level,
+                          &stats) == 0;
+    AImage_delete(image);
+    if (atomic_load_explicit(&context->raw_meter_state, memory_order_acquire) != 1) return;
+    if (!measured) {
+        preview_raw_meter_failed(context, known ? "frame" : "result");
+        return;
+    }
+    atomic_store_explicit(&context->raw_meter_state, 0, memory_order_release);
+    char payload[224];
+    const int size = snprintf(payload, sizeof(payload),
+        "raw-meter=1 iso=%d shutter=%lld peak=%.4f bright=%.4f clipped=%.5f median=%.4f cells=%d ms=%lld\n",
+        context->raw_meter_sensitivity, (long long)context->raw_meter_exposure_time_ns,
+        stats.peak, stats.bright, stats.clipped, stats.median, stats.cells,
+        (long long)(sfos_camera2_now_ms() - context->raw_meter_command_ms));
+    preview_write_message(context, payload, size);
+}
+
 static void preview_raw_image_available(void *opaque, AImageReader *reader)
 {
     struct preview_context *context = opaque;
     int bracket_index = -1;
+    if (atomic_load_explicit(&context->raw_meter_state, memory_order_acquire) == 1) {
+        preview_raw_meter_image(context, reader);
+        return;
+    }
     const bool bracket = context->raw_bracket_count > 0;
     if (!bracket && atomic_load_explicit(&context->raw_status,
-                                         memory_order_acquire) != 0) return;
+                                         memory_order_acquire) != 0) {
+        // Nothing waits for this frame (a metering frame that came after
+        // its time): out of the queue with it, or the next capture would
+        // get it as its first image.
+        AImage *stale = NULL;
+        if (AImageReader_acquireNextImage(reader, &stale) == AMEDIA_OK && stale) {
+            AImage_delete(stale);
+            fprintf(stderr, "raw-image dropped: no capture waiting\n");
+        }
+        return;
+    }
 
     AImage *image = NULL;
     media_status_t status = AImageReader_acquireNextImage(reader, &image);
@@ -3557,9 +3676,56 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 preview_write_capture_result(&context, "command-error", "-", PREVIEW_INVALID_ARGUMENT);
                 continue;
             }
+            if (command.type == PREVIEW_COMMAND_CAPTURE_RAW_METER) {
+                // Only between captures, and only one at a time: the RAW
+                // reader hands its frames to whoever waits.
+                bool busy = atomic_load_explicit(&context.raw_meter_state, memory_order_acquire) != 0 ||
+                    atomic_load_explicit(&context.raw_status, memory_order_acquire) == 0 ||
+                    atomic_load_explicit(&context.jpeg_status, memory_order_acquire) == 0;
+                for (int index = 0; index < context.raw_bracket_count && !busy; ++index) {
+                    busy = atomic_load_explicit(&context.raw_bracket_status[index], memory_order_acquire) == 0;
+                }
+                if (!raw_target || !raw_request || context.raw_yuv || context.raw_jpeg) {
+                    preview_raw_meter_failed(&context, "unavailable");
+                } else if (busy) {
+                    char payload[] = "raw-meter=0 error=busy\n";
+                    preview_write_message(&context, payload, (int)sizeof(payload) - 1);
+                } else {
+                    context.raw_meter_command_ms = sfos_camera2_now_ms();
+                    context.raw_meter_timestamp_ns = 0;
+                    atomic_store_explicit(&context.raw_meter_result_status, 0, memory_order_release);
+                    atomic_store_explicit(&context.raw_meter_state, 1, memory_order_release);
+                    ACaptureRequest *meter_requests[] = { raw_request };
+                    ACameraCaptureSession_captureCallbacks meter_callbacks = {
+                        .context = &context,
+                        .onCaptureStarted = NULL,
+                        .onCaptureProgressed = NULL,
+                        .onCaptureCompleted = preview_raw_meter_completed,
+                        .onCaptureFailed = preview_raw_meter_capture_failed,
+                        .onCaptureSequenceCompleted = NULL,
+                        .onCaptureSequenceAborted = NULL,
+                        .onCaptureBufferLost = NULL,
+                    };
+                    const camera_status_t meter_status = ACameraCaptureSession_capture(
+                        session, &meter_callbacks, 1, meter_requests, NULL);
+                    if (meter_status != ACAMERA_OK) preview_raw_meter_failed(&context, "submit");
+                }
+                continue;
+            }
             if (command.type == PREVIEW_COMMAND_CAPTURE_RAW ||
                     command.type == PREVIEW_COMMAND_CAPTURE_JPEG ||
                     command.type == PREVIEW_COMMAND_CAPTURE_RAW_BRACKET) {
+                // A metering frame still on its way would be taken for this
+                // capture's first image: it gets a moment to arrive (it
+                // usually has), then is given up.
+                const int64_t meter_deadline = sfos_camera2_now_ms() + 1000;
+                while (atomic_load_explicit(&context.raw_meter_state, memory_order_acquire) == 1 &&
+                        sfos_camera2_now_ms() < meter_deadline) {
+                    sfos_camera2_sleep_10_ms();
+                }
+                if (atomic_load_explicit(&context.raw_meter_state, memory_order_acquire) == 1) {
+                    preview_raw_meter_failed(&context, "capture-started");
+                }
                 fprintf(stderr, "capture-command received type=%s frames=%d\n",
                     command.type == PREVIEW_COMMAND_CAPTURE_RAW_BRACKET ? "raw-bracket" :
                     command.type == PREVIEW_COMMAND_CAPTURE_RAW ? "raw" : "jpeg",
@@ -3683,6 +3849,9 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 context.flash_mode = command.flash_mode;
                 preview_configure_request(request, &context, characteristics, 0);
                 preview_configure_request(focus_request, &context, characteristics, 0);
+                if (jpeg_request) preview_configure_request(jpeg_request, &context, characteristics, 1);
+                if (raw_request) preview_configure_request(raw_request, &context, characteristics, 1);
+                fprintf(stderr, "flash mode=%d\n", context.flash_mode);
                 ACaptureRequest *requests[] = { request };
                 ACameraCaptureSession_setRepeatingRequest(
                     session, &preview_callbacks, 1, requests, &context.repeat_sequence);
@@ -3880,7 +4049,8 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 const int generation = atomic_fetch_add_explicit(
                     &context.raw_bracket_generation, 1, memory_order_acq_rel) + 1;
                 context.raw_bracket_count = command.bracket_count;
-                context.raw_flash = 0;
+                // A burst under the torch is a flash photo (its metadata).
+                context.raw_flash = context.flash_mode == PREVIEW_FLASH_TORCH;
                 context.raw_command_ms = sfos_camera2_now_ms();
                 context.raw_submit_ms = 0;
                 context.raw_available_ms = 0;
@@ -4006,6 +4176,10 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                     context.raw_bracket_count = 0;
                 }
             }
+        }
+        if (atomic_load_explicit(&context.raw_meter_state, memory_order_acquire) == 1 &&
+                sfos_camera2_now_ms() - context.raw_meter_command_ms > 1500) {
+            preview_raw_meter_failed(&context, "timeout");
         }
         preview_video_step(&video, &context, session, &preview_callbacks, request,
                            focus_request);

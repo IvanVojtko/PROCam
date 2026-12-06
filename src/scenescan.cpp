@@ -806,4 +806,171 @@ QImage rectified(const QImage &source, const Quad &c, qint64 maxPixels, double f
     return out;
 }
 
+
+QPointF documentFocusPoint(const PreviewAnalysis::LumaView &luma, const Quad &c)
+{
+    const QPointF centre = (c[0] + c[1] + c[2] + c[3]) / 4;
+    if (!luma.data || luma.width < 32 || luma.height < 32) return centre;
+    // A window of a tenth of the frame at 5 x 5 places inside the page, by
+    // its brightness steps; slightly in favour of the middle.
+    const int half = std::max(6, std::min(luma.width, luma.height) / 20);
+    QPointF best = centre;
+    double bestDetail = -1;
+    for (int j = 0; j < 5; ++j) {
+        for (int i = 0; i < 5; ++i) {
+            const double u = 0.2 + 0.15 * i, v = 0.2 + 0.15 * j;
+            const QPointF top = c[0] + (c[1] - c[0]) * u, bottom = c[3] + (c[2] - c[3]) * u;
+            const QPointF point = top + (bottom - top) * v;
+            const int cx = int(point.x() * luma.width), cy = int(point.y() * luma.height);
+            if (cx - half < 0 || cy - half < 0 || cx + half + 2 >= luma.width || cy + half + 2 >= luma.height) continue;
+            double detail = 0;
+            for (int y = cy - half; y < cy + half; y += 2) {
+                for (int x = cx - half; x < cx + half; x += 2) {
+                    const int here = luma.at(x, y);
+                    detail += std::abs(luma.at(x + 2, y) - here) + std::abs(luma.at(x, y + 2) - here);
+                }
+            }
+            detail *= 1.0 - 0.2 * std::hypot(u - 0.5, v - 0.5);
+            if (detail > bestDetail) {
+                bestDetail = detail;
+                best = point;
+            }
+        }
+    }
+    return best;
+}
+
+QImage whitenedPaper(const QImage &source, double *paperShare)
+{
+    if (paperShare) *paperShare = 0;
+    const QImage image = source.convertToFormat(QImage::Format_RGB32);
+    const int width = image.width(), height = image.height();
+    if (image.isNull() || width < 64 || height < 64) return source;
+    // sRGB to linear light and back.
+    float linear[256];
+    for (int i = 0; i < 256; ++i) {
+        const double v = i / 255.0;
+        linear[i] = float(v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4));
+    }
+    std::vector<unsigned char> table(4097);
+    for (int i = 0; i <= 4096; ++i) {
+        const double v = i / 4096.0;
+        table[i] = static_cast<unsigned char>(std::lround(255.0 * (v <= 0.0031308 ? 12.92 * v
+                                                                     : 1.055 * std::pow(v, 1 / 2.4) - 0.055)));
+    }
+    auto encoded = [&table](float v) {
+        return int(table[int(std::min(1.0f, std::max(0.0f, v)) * 4096.0f + 0.5f)]);
+    };
+    // The paper's level per cell and channel: the 80th percentile, which
+    // print (less than half of any cell of a page) does not reach.
+    const int cell = std::max(16, std::min(width, height) / 24);
+    const int gridW = (width + cell - 1) / cell, gridH = (height + cell - 1) / cell;
+    std::vector<float> paper(std::size_t(gridW) * gridH * 3);
+    for (int gy = 0; gy < gridH; ++gy) {
+        for (int gx = 0; gx < gridW; ++gx) {
+            int histogram[3][256] = {};
+            int count = 0;
+            for (int y = gy * cell; y < std::min(height, (gy + 1) * cell); y += 2) {
+                const QRgb *line = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+                for (int x = gx * cell; x < std::min(width, (gx + 1) * cell); x += 2) {
+                    ++histogram[0][qRed(line[x])];
+                    ++histogram[1][qGreen(line[x])];
+                    ++histogram[2][qBlue(line[x])];
+                    ++count;
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                int above = 0, level = 255;
+                for (; level > 0; --level) {
+                    above += histogram[k][level];
+                    if (above * 5 >= count) break;
+                }
+                paper[(std::size_t(gy) * gridW + gx) * 3 + k] = std::max(linear[level], 1e-3f);
+            }
+        }
+    }
+    // The page's overall paper level: the median cell. Cells much darker
+    // than it hold something else than paper (a photo, a logo, a shadow's
+    // core) and take that level, so they are not bleached.
+    float overall[3];
+    for (int k = 0; k < 3; ++k) {
+        std::vector<float> values;
+        for (std::size_t i = k; i < paper.size(); i += 3) values.push_back(paper[i]);
+        std::nth_element(values.begin(), values.begin() + values.size() / 2, values.end());
+        overall[k] = values[values.size() / 2];
+    }
+    for (std::size_t i = 0; i < paper.size(); i += 3) {
+        const float level = 0.2126f * paper[i] + 0.7152f * paper[i + 1] + 0.0722f * paper[i + 2];
+        const float typical = 0.2126f * overall[0] + 0.7152f * overall[1] + 0.0722f * overall[2];
+        if (level < 0.45f * typical) {
+            for (int k = 0; k < 3; ++k) paper[i + k] = overall[k];
+        }
+    }
+    // Smoothed, so cell borders do not show.
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<float> smooth(paper.size());
+        for (int gy = 0; gy < gridH; ++gy) {
+            for (int gx = 0; gx < gridW; ++gx) {
+                for (int k = 0; k < 3; ++k) {
+                    float sum = 0;
+                    int n = 0;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int x = gx + dx, y = gy + dy;
+                            if (x < 0 || y < 0 || x >= gridW || y >= gridH) continue;
+                            sum += paper[(std::size_t(y) * gridW + x) * 3 + k];
+                            ++n;
+                        }
+                    }
+                    smooth[(std::size_t(gy) * gridW + gx) * 3 + k] = sum / n;
+                }
+            }
+        }
+        paper.swap(smooth);
+    }
+    auto paperAt = [&](int x, int y, float *level) {
+        const double fx = std::min(std::max((x + 0.5) / cell - 0.5, 0.0), gridW - 1.0);
+        const double fy = std::min(std::max((y + 0.5) / cell - 0.5, 0.0), gridH - 1.0);
+        const int x0 = int(fx), y0 = int(fy), x1 = std::min(gridW - 1, x0 + 1), y1 = std::min(gridH - 1, y0 + 1);
+        const float wx = float(fx - x0), wy = float(fy - y0);
+        for (int k = 0; k < 3; ++k) {
+            const float top = paper[(std::size_t(y0) * gridW + x0) * 3 + k] * (1 - wx)
+                    + paper[(std::size_t(y0) * gridW + x1) * 3 + k] * wx;
+            const float bottom = paper[(std::size_t(y1) * gridW + x0) * 3 + k] * (1 - wx)
+                    + paper[(std::size_t(y1) * gridW + x1) * 3 + k] * wx;
+            level[k] = top * (1 - wy) + bottom * wy;
+        }
+    };
+    // A page is mostly paper: pixels within a quarter of that level.
+    long near = 0, sampled = 0;
+    for (int y = 0; y < height; y += 4) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+        for (int x = 0; x < width; x += 4) {
+            float level[3];
+            paperAt(x, y, level);
+            const float r = linear[qRed(line[x])] / level[0], g = linear[qGreen(line[x])] / level[1],
+                    b = linear[qBlue(line[x])] / level[2];
+            near += r > 0.75f && g > 0.75f && b > 0.75f;
+            ++sampled;
+        }
+    }
+    const double share = sampled ? double(near) / sampled : 0.0;
+    if (paperShare) *paperShare = share;
+    if (share < PaperShare) return source;
+    // Paper to a little under white, so its texture is not clipped away.
+    QImage out(width, height, QImage::Format_RGB32);
+    for (int y = 0; y < height; ++y) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(image.constScanLine(y));
+        QRgb *target = reinterpret_cast<QRgb *>(out.scanLine(y));
+        for (int x = 0; x < width; ++x) {
+            float level[3];
+            paperAt(x, y, level);
+            target[x] = qRgb(encoded(0.93f * linear[qRed(line[x])] / level[0]),
+                             encoded(0.93f * linear[qGreen(line[x])] / level[1]),
+                             encoded(0.93f * linear[qBlue(line[x])] / level[2]));
+        }
+    }
+    return out;
+}
+
 }

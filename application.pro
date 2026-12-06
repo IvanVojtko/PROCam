@@ -45,7 +45,11 @@ oneshot.path  = /usr/lib/oneshot.d
 schema.files = dconf/00-procam.txt
 schema.path  = /etc/dconf/db/vendor.d/
 
-INSTALLS += target desktop icons qml service schema
+# The sandboxed launch booster procam.desktop starts through.
+usersession.path = /usr/lib/systemd/user/user-session.target.d
+usersession.files = 50-procam.conf
+
+INSTALLS += target desktop icons qml service schema usersession
 
 packagesExist(qdeclarative5-boostable) {
     message("Building with qdeclarative-boostable support")

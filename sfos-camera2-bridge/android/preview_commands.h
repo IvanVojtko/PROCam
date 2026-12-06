@@ -31,6 +31,7 @@ enum preview_command_type {
     PREVIEW_COMMAND_QUIT,
     PREVIEW_COMMAND_RESUME,
     PREVIEW_COMMAND_FLASH,
+    PREVIEW_COMMAND_CAPTURE_RAW_METER,
 };
 
 // "flash off|auto|on|torch": auto lets the preview's AE report
@@ -131,6 +132,11 @@ static bool preview_parse_capture_command(const char *line, struct preview_comma
         if (strlen(args[0]) >= sizeof(command->path)) return true;
         strcpy(command->path, args[0]);
         command->type = PREVIEW_COMMAND_CAPTURE_JPEG;
+    } else if (!strcmp(name, "capture-raw-meter") && n == 0) {
+        // One RAW frame at the viewfinder's exposure, measured and dropped
+        // (raw_meter.h): answered with "raw-meter=...", no file, no capture
+        // result.
+        command->type = PREVIEW_COMMAND_CAPTURE_RAW_METER;
     } else if (!strcmp(name, "capture-raw") && (n == 2 || (n == 3 && !strcmp(args[2], "flash")))) {
         if (strlen(args[0]) >= sizeof(command->path) ||
                 strlen(args[1]) >= sizeof(command->metadata_path)) return true;

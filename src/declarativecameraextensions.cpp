@@ -12,6 +12,7 @@
 #include "rawbracket.h"
 #include "rawpipeline.h"
 #include "rawpipelinemath.h"
+#include "gyrotrace.h"
 #include "scenescan.h"
 #include "videoencoderlimits.h"
 
@@ -2160,12 +2161,29 @@ QVariantMap DeclarativeCameraExtensions::camera2BurstPlan(
         burstScene.gyroMotion = std::hypot(gyroTilt * frameScale, gyroRoll * 0.625);
         burstScene.stillSeconds = scene.value(QStringLiteral("stillMs"), 0.0).toDouble() / 1000.0;
     }
+    // The sensor's headroom from the viewfinder's RAW measurement
+    // (Camera2Preview::rawMetering), scaled from the exposure it was taken
+    // with to the one metered now (a clipped reading stays clipped); ignored
+    // when they are more than half a stop apart (the light changed since).
+    const double rawExposure = scene.value(QStringLiteral("rawExposure"), 0.0).toDouble();
+    const double meteredExposure = meteredShutterNs.toDouble() * meteredIso;
+    if (!yuv && rawExposure > 0 && meteredExposure > 0 && scene.contains(QStringLiteral("rawPeak"))) {
+        const double ratio = meteredExposure / rawExposure;
+        if (ratio > 0.7 && ratio < 1.42) {
+            burstScene.rawPeak = RawPipeline::scaledRawLevel(scene.value(QStringLiteral("rawPeak")).toDouble(), ratio);
+            if (scene.contains(QStringLiteral("rawBright")))
+                burstScene.rawBright = RawPipeline::scaledRawLevel(
+                            scene.value(QStringLiteral("rawBright")).toDouble(), ratio);
+            burstScene.rawClipped = scene.value(QStringLiteral("rawClipped"), 0.0).toDouble();
+        }
+    }
     const RawPipeline::BurstPlan plan = RawPipeline::planBurst(
                 meteredShutterNs.toLongLong(), meteredIso, clipped, qint64(range[0].toDouble()),
                 maxShutter, int(camera2IsoMin(m_camera2SelectedCamera)),
-                // Night mode: 16 frames (a stop cleaner); a normal burst
-                // gains little beyond 8 indoors and would only take longer.
-                int(camera2IsoMax(m_camera2SelectedCamera)), night ? 16 : 8, yuv, night, burstScene);
+                // Up to 16 RAW frames: night mode always, a normal burst
+                // only at very high gain (the plan decides; 8 otherwise).
+                // YUV bursts gain little beyond 8.
+                int(camera2IsoMax(m_camera2SelectedCamera)), night || !yuv ? 16 : 8, yuv, night, burstScene);
     if (plan.frames < 2) return result;
     result.insert(QStringLiteral("frames"), plan.frames);
     result.insert(QStringLiteral("shutterNs"), QString::number(plan.exposureNs));
@@ -2173,6 +2191,9 @@ QVariantMap DeclarativeCameraExtensions::camera2BurstPlan(
     result.insert(QStringLiteral("targetGain"), plan.targetGain);
     result.insert(QStringLiteral("underexposureEv"), plan.underexposureEv);
     result.insert(QStringLiteral("clippedFraction"), clipped);
+    result.insert(QStringLiteral("rawPeak"), burstScene.rawPeak);
+    result.insert(QStringLiteral("rawClipped"), burstScene.rawClipped);
+    result.insert(QStringLiteral("rawBright"), burstScene.rawBright);
     result.insert(QStringLiteral("night"), night);
     result.insert(QStringLiteral("tripod"), plan.tripod);
     result.insert(QStringLiteral("gyroMotion"), burstScene.gyroMotion);
@@ -2955,6 +2976,102 @@ bool DeclarativeCameraExtensions::combineRawBracket(
     return true;
 }
 
+// How far the picture moved while each frame of a burst was exposed, from
+// the gyroscope's readings (GyroTrace), written into the frames' metadata
+// as gyro_blur_px (sensor pixels): the merge counts shaken frames less
+// (RawPipeline::RenderSettings::shakeWeights). Also where each frame ended
+// (gyro_shift_px) and, with the first frame, the readings themselves, to
+// check the clocks and axes against the frames' own shifts. Returns a line
+// for the log; nothing is written when the readings do not cover the burst.
+static QString annotateBurstShake(const QStringList &paths, double sensorWidthMm)
+{
+    struct Frame { QString path; QJsonObject metadata; qint64 start = 0, exposure = 0; GyroTrace::Shake shake; };
+    QVector<Frame> frames;
+    double focalMm = 0;
+    int width = 0;
+    for (const QString &path : paths) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) return QStringLiteral("burst gyro unreadable frame metadata");
+        const QJsonObject m = QJsonDocument::fromJson(file.readAll()).object();
+        Frame frame;
+        frame.path = path;
+        frame.metadata = m;
+        frame.start = qint64(m.value(QStringLiteral("sensor_timestamp_ns")).toDouble());
+        frame.exposure = qint64(m.value(QStringLiteral("exposure_time_ns")).toDouble());
+        if (frame.start <= 0 || frame.exposure <= 0) return QStringLiteral("burst gyro no frame times");
+        if (!(focalMm > 0)) focalMm = m.value(QStringLiteral("focal_length_mm")).toDouble();
+        if (width <= 0) width = m.value(QStringLiteral("width")).toInt();
+        frames.append(frame);
+    }
+    const GyroTrace::Trace &trace = GyroTrace::shared();
+    if (frames.isEmpty() || width <= 0 || trace.size() < 2) return QStringLiteral("burst gyro no readings");
+    // The frames' stamps on the gyroscope's clock (the newest frame is at
+    // most a minute old).
+    char clock = 0;
+    const qint64 boot = GyroTrace::clockNs(CLOCK_BOOTTIME), mono = GyroTrace::clockNs(CLOCK_MONOTONIC);
+    const qint64 last = GyroTrace::boottimeFromStamp(frames.last().start, boot, mono, 60000000000LL, &clock);
+    if (last < 0) return QStringLiteral("burst gyro frame clock unknown stamp=%1 boot=%2 mono=%3")
+            .arg(frames.last().start).arg(boot).arg(mono);
+    const qint64 offset = last - frames.last().start;
+    // Focal length in pixels: a turn of one radian moves the picture that
+    // far (a typical main camera's ratio when the probe has no sensor
+    // size); turning about the lens axis is judged a third of the width
+    // from the centre.
+    const double focalPx = (focalMm > 0 && sensorWidthMm > 0 ? focalMm / sensorWidthMm : 0.75) * width;
+    const double rollRadiusPx = 0.35 * width;
+    // The stamp is the first row's start; the middle rows, read out about
+    // 15 ms later, stand for the frame.
+    const qint64 middleRow = 15000000;
+    QStringList blurs;
+    for (Frame &frame : frames) {
+        const qint64 from = frame.start + offset + middleRow;
+        frame.shake = trace.shake(from, from + frame.exposure, focalPx, rollRadiusPx);
+        if (frame.shake.blurPx < 0)
+            return QStringLiteral("burst gyro readings do not cover the frames (clock=%1 newest_reading_ms=%2 frame_end_ms=%3)")
+                    .arg(QChar::fromLatin1(clock)).arg((boot - trace.lastNs()) / 1000000)
+                    .arg((boot - (from + frame.exposure)) / 1000000);
+        blurs.append(QString::number(frame.shake.blurPx, 'f', 1));
+    }
+    for (int i = 0; i < frames.size(); ++i) {
+        const Frame &frame = frames.at(i);
+        // Added to the frame's own metadata, everything else as it was.
+        QJsonObject context = frame.metadata;
+        context.insert(QStringLiteral("gyro_blur_px"), std::round(frame.shake.blurPx * 100) / 100);
+        context.insert(QStringLiteral("gyro_shift_px"), QJsonArray{std::round(frame.shake.shiftX * 100) / 100,
+                                                                   std::round(frame.shake.shiftY * 100) / 100,
+                                                                   std::round(frame.shake.shiftRoll * 100) / 100});
+        context.insert(QStringLiteral("gyro_samples"), frame.shake.samples);
+        if (i == 0) {
+            // Readings from 100 ms before the first frame to 100 ms after
+            // the last: [ms since the first frame's stamp, x, y, z in
+            // radians per second].
+            const qint64 origin = frames.first().start + offset;
+            QJsonArray readings;
+            for (const GyroTrace::Sample &sample : trace.slice(origin - 100000000,
+                    frames.last().start + offset + frames.last().exposure + 100000000)) {
+                readings.append(QJsonArray{std::round(double(sample.ns - origin) / 1e5) / 10,
+                                           std::round(sample.x * 1e5) / 1e5, std::round(sample.y * 1e5) / 1e5,
+                                           std::round(sample.z * 1e5) / 1e5});
+            }
+            QJsonObject recorded;
+            recorded.insert(QStringLiteral("frame_clock"), clock == 'b' ? QStringLiteral("boottime")
+                                                                         : QStringLiteral("monotonic"));
+            recorded.insert(QStringLiteral("focal_px"), std::round(focalPx));
+            recorded.insert(QStringLiteral("roll_radius_px"), std::round(rollRadiusPx));
+            recorded.insert(QStringLiteral("middle_row_ms"), double(middleRow) / 1e6);
+            recorded.insert(QStringLiteral("readings"), readings);
+            context.insert(QStringLiteral("gyro_trace"), recorded);
+        }
+        const QByteArray bytes = QJsonDocument(context).toJson();
+        QSaveFile target(frame.path);
+        if (!target.open(QIODevice::WriteOnly) || target.write(bytes) != bytes.size() || !target.commit())
+            return QStringLiteral("burst gyro could not write frame metadata: %1").arg(target.errorString());
+    }
+    return QStringLiteral("burst gyro frames=%1 clock=%2 samples=%3 blur_px=%4")
+            .arg(frames.size()).arg(clock == 'b' ? QStringLiteral("boottime") : QStringLiteral("monotonic"))
+            .arg(frames.first().shake.samples).arg(blurs.join(QLatin1Char(',')));
+}
+
 bool DeclarativeCameraExtensions::combineRawBurst(
         const QString &targetPath, const QVariantList &sourcePaths,
         int jpegQuality, qreal targetGain)
@@ -2969,12 +3086,17 @@ bool DeclarativeCameraExtensions::combineRawBurst(
         emit rawImageCaptureFailed(QStringLiteral("Burst merge target is incomplete"));
         return false;
     }
+    if (m_shakeWeights) {
+        appendRawCaptureLog(annotateBurstShake(paths, cameraLensObject(m_camera2SelectedCamera)
+                .value(QStringLiteral("sensor_physical_size_mm")).toArray().at(0).toDouble()));
+    }
     BurstJob job;
     job.target = targetPath;
     job.sources = paths;
     job.quality = qBound(1, jpegQuality, 100);
     job.settings = rawPipelineSettings();
     job.settings.learnedDenoise = m_learnedDenoise;
+    job.settings.shakeWeights = m_shakeWeights;
     job.settings.targetGain = std::isfinite(targetGain) && targetGain > 0 ? targetGain : 1.0;
     job.directory = QSharedPointer<QTemporaryDir>(m_rawBracketDirectory.take());
     job.queued.start();
@@ -3035,7 +3157,7 @@ void DeclarativeCameraExtensions::convertToHeic(const QString &path, int jpegQua
 // The document cut out of the JPEG at path and flattened (see
 // cropDocument()); an error, or empty when the JPEG was replaced.
 static QString cropDocumentFile(const QString &path, const SceneScan::Quad &shown, int quality,
-                                QString *details)
+                                bool whitePaper, QString *details)
 {
     QImageReader reader(path);
     reader.setAutoTransform(true); // the corners are on the photo as seen
@@ -3067,11 +3189,21 @@ static QString cropDocumentFile(const QString &path, const SceneScan::Quad &show
     // seen almost straight on (35 mm equivalent: 43.27 mm diagonal).
     const int focal35 = ExifUtils::focalLength35mm(path);
     const double focal = focal35 > 0 ? focal35 / 43.2666 * std::hypot(photo.width(), photo.height()) : 0;
-    const QImage scan = SceneScan::rectified(photo, corners, qint64(photo.width()) * photo.height(), focal);
+    QImage scan = SceneScan::rectified(photo, corners, qint64(photo.width()) * photo.height(), focal);
     if (scan.isNull())
         return QStringLiteral("Could not flatten the document");
-    *details = QStringLiteral("found=%1 refined=%2 focal35=%3 size=%4x%5")
-            .arg(found ? 1 : 0).arg(refined ? 1 : 0).arg(focal35).arg(scan.width()).arg(scan.height());
+    // A page's paper white and evenly lit, as a scanner shows it; other
+    // things that were outlined (a picture, a coloured card) stay as taken.
+    double paperShare = 0;
+    bool whitened = false;
+    if (whitePaper) {
+        const QImage white = SceneScan::whitenedPaper(scan, &paperShare);
+        whitened = paperShare >= SceneScan::PaperShare && !white.isNull();
+        if (whitened) scan = white;
+    }
+    *details = QStringLiteral("found=%1 refined=%2 focal35=%3 size=%4x%5 paper=%6 white=%7")
+            .arg(found ? 1 : 0).arg(refined ? 1 : 0).arg(focal35).arg(scan.width()).arg(scan.height())
+            .arg(paperShare, 0, 'f', 2).arg(whitened ? 1 : 0);
     // Written beside the photo with its EXIF, then moved over it.
     const QString part = path + QStringLiteral(".document");
     QImageWriter writer(part, "jpeg");
@@ -3110,12 +3242,13 @@ void DeclarativeCameraExtensions::cropDocument(const QString &path, const QVaria
                             : QStringLiteral("document failed %1: %2").arg(jpegPath, error));
         emit documentCropped(jpegPath, error);
     });
-    watcher->setFuture(QtConcurrent::run(&m_heicPool, [jpegPath, shown, valid, quality]() {
+    const bool whitePaper = m_documentWhitePaper;
+    watcher->setFuture(QtConcurrent::run(&m_heicPool, [jpegPath, shown, valid, quality, whitePaper]() {
         setpriority(PRIO_PROCESS, pid_t(syscall(SYS_gettid)), 5);
         QElapsedTimer timer;
         timer.start();
         QString details;
-        const QString error = valid ? cropDocumentFile(jpegPath, shown, quality, &details)
+        const QString error = valid ? cropDocumentFile(jpegPath, shown, quality, whitePaper, &details)
                                     : QStringLiteral("No document corners");
         return QStringList{ error, details, QString::number(timer.elapsed()) };
     }));
