@@ -62,6 +62,19 @@ for (const name of ['applyAdvancedMode', 'applySimpleModeSettings', 'normalizeCa
 context.applyAdvancedMode();
 assert.strictEqual(context.modeSettings.rawCaptureScene, 'hdr');
 assert.strictEqual(context.modeSettings.rawCaptureSize, '3264x2448');
+// Normal mode focuses continuously where the camera can; "auto" (one scan per
+// photo) only without it, and a device profile may still choose.
+assert.strictEqual(context.modeSettings.rawCaptureFocusMode, 'auto');
+choices.camera2FocusModeModel = ['auto', 'continuous', 'manual'];
+context.normalizeCamera2Settings();
+assert.strictEqual(context.modeSettings.rawCaptureFocusMode, 'continuous');
+overrides = {focus_mode: 'auto'};
+context.normalizeCamera2Settings();
+assert.strictEqual(context.modeSettings.rawCaptureFocusMode, 'auto');
+overrides = {};
+choices.camera2FocusModeModel = ['auto', 'manual'];
+context.normalizeCamera2Settings();
+assert.strictEqual(context.modeSettings.rawCaptureFocusMode, 'auto');
 overrides = {capture_format: 'jpeg', scene: 'manual', capture_size: '4096x3072',
     exposure_multiplier: 1, iso: 200, shutter_ns: 10000000, progressive_jpeg: true};
 context.normalizeCamera2Settings();

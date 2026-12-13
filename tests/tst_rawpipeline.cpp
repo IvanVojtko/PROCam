@@ -2179,6 +2179,234 @@ private slots:
         for (int c = 0; c < 3; ++c) QVERIFY(std::abs(ball[c] - ballTruth[c]) / n < 8);
     }
 
+    void burstNoiseSpectrum()
+    {
+        // What a burst shows of its own noise: here stronger in the dark half
+        // and blotchy (a 3x3 box over white noise), on a scene with a
+        // brightness ramp, a clipped strip and a part full of detail that
+        // the alternates see half a pixel off.
+        const int width = 512, height = 384, count = 4;
+        auto level = [&](int x) { return 0.15 + 0.7 * x / (width - 1); };
+        auto sigma = [&](double l) { return 0.03 * (1.2 - l); };
+        auto makeFrame = [&](unsigned seed, bool blotchy, double shift) {
+            std::mt19937 rng(seed);
+            std::normal_distribution<float> gauss(0.0f, 1.0f);
+            Planes planes;
+            planes.width = width;
+            planes.height = height;
+            std::vector<float> white(std::size_t(width + 2) * (height + 2));
+            for (int p = 0; p < 4; ++p) {
+                for (float &v : white) v = gauss(rng);
+                planes.phase[p].resize(std::size_t(width) * height);
+                for (int y = 0; y < height; ++y)
+                    for (int x = 0; x < width; ++x) {
+                        double noise = 0;
+                        if (blotchy) {
+                            for (int j = 0; j < 3; ++j)
+                                for (int i = 0; i < 3; ++i) noise += white[std::size_t(y + j) * (width + 2) + x + i];
+                            noise /= 3; // unit variance
+                        } else {
+                            noise = white[std::size_t(y + 1) * (width + 2) + x + 1];
+                        }
+                        double value = level(x) + sigma(level(x)) * noise;
+                        // Detail: fine stripes, far above the noise.
+                        if (y >= 256) value = level(x) + 0.12 * std::sin(1.9 * (x + shift) + 0.7 * y) + sigma(level(x)) * noise;
+                        // Clipped: no noise at all.
+                        if (y < 48 && x >= 448) value = 0.97;
+                        planes.phase[p][std::size_t(y) * width + x] = float(value);
+                    }
+            }
+            return planes;
+        };
+        Alignment still;
+        still.tilesX = mergeTileCount(width);
+        still.tilesY = mergeTileCount(height);
+        still.offsets.assign(std::size_t(still.tilesX) * still.tilesY, TileOffset());
+        const std::vector<Alignment> alignments(count - 1, still);
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool blotchy = pass == 1;
+            std::vector<Planes> frames;
+            for (int i = 0; i < count; ++i) frames.push_back(makeFrame(700 + 10 * pass + i, blotchy, i ? 0.5 : 0.0));
+            std::vector<const Planes *> pointers;
+            for (const Planes &f : frames) pointers.push_back(&f);
+            const std::vector<float> levels = tileLevels(grayImage(frames[0]), width, height);
+            QCOMPARE(int(levels.size()), still.tilesX * still.tilesY);
+            const NoiseSpectrum spectrum = measureNoiseSpectrum(pointers, alignments, levels);
+            QVERIFY(spectrum.valid);
+            // A 3x3 box of unit variance has 9x the power at DC, 7.7x in the
+            // lowest band (a little less as measured: the tile's edges
+            // spread it) and next to nothing in the highest; white noise has
+            // the same in all.
+            for (double l : {0.3, 0.5, 0.7}) {
+                const double variance = sigma(l) * sigma(l);
+                for (int p = 0; p < 4; ++p) {
+                    const double low = spectrum.at(p, float(l), 0), high = spectrum.at(p, float(l), NoiseSpectrum::Bands - 1);
+                    const double expectedLow = blotchy ? 7.7 * variance : variance;
+                    QVERIFY2(low > 0.7 * expectedLow && low < 1.2 * expectedLow,
+                             qPrintable(QStringLiteral("pass %1 level %2 phase %3: low band %4 vs %5")
+                                        .arg(pass).arg(l).arg(p).arg(low).arg(expectedLow)));
+                    if (blotchy)
+                        QVERIFY2(high < 0.03 * low, qPrintable(QStringLiteral("high band %1 vs %2").arg(high).arg(low)));
+                    else
+                        QVERIFY2(high > 0.8 * variance && high < 1.25 * variance,
+                                 qPrintable(QStringLiteral("level %1 phase %2: high band %3 vs %4")
+                                            .arg(l).arg(p).arg(high).arg(variance)));
+                }
+                if (!blotchy) {
+                    const double total = spectrum.variance(l);
+                    QVERIFY2(total > 0.85 * variance && total < 1.2 * variance,
+                             qPrintable(QStringLiteral("level %1: %2 vs %3").arg(l).arg(total).arg(variance)));
+                }
+            }
+            // The clipped strip does not pull its level's noise to nothing.
+            QVERIFY(spectrum.at(0, 0.95f, 5) > 0.5 * spectrum.at(0, 0.8f, 5));
+
+            // The merge takes it in place of the model: four frames of
+            // nothing but noise average to about half of one frame's.
+            NoiseModel model;
+            MergeOptions options;
+            options.spatialStrength = 0;
+            options.spectrum = &spectrum;
+            options.tileLevel = &levels;
+            MergeStats stats;
+            const Planes merged = merge(pointers, alignments, model, options, &stats);
+            double single2 = 0, merged2 = 0;
+            for (int y = 64; y < 240; ++y)
+                for (int x = 16; x < 432; ++x) {
+                    const std::size_t i = std::size_t(y) * width + x;
+                    single2 += std::pow(frames[0].phase[0][i] - level(x), 2.0);
+                    merged2 += std::pow(merged.phase[0][i] - level(x), 2.0);
+                }
+            qInfo("%s noise: one frame %.4f, merged %.4f, rejection %.3f", blotchy ? "blotchy" : "white",
+                  std::sqrt(single2 / (176 * 416)), std::sqrt(merged2 / (176 * 416)), stats.rejection);
+            QVERIFY2(merged2 < 0.36 * single2, qPrintable(QStringLiteral("%1 vs %2").arg(merged2).arg(single2)));
+        }
+        // One frame, or a scene that is detail everywhere: no spectrum.
+        {
+            const Planes one = makeFrame(1, false, 0);
+            const std::vector<float> levels = tileLevels(grayImage(one), width, height);
+            QVERIFY(!measureNoiseSpectrum({&one}, {}, levels).valid);
+            std::vector<Planes> frames;
+            for (int i = 0; i < 3; ++i) {
+                Planes planes = makeFrame(40 + i, false, 0);
+                std::mt19937 rng(77); // the same in every frame: texture
+                std::normal_distribution<float> gauss(0.0f, 0.1f);
+                for (int p = 0; p < 4; ++p)
+                    for (float &v : planes.phase[p]) v += gauss(rng);
+                frames.push_back(planes);
+            }
+            const NoiseSpectrum spectrum = measureNoiseSpectrum({&frames[0], &frames[1], &frames[2]},
+                                                                {still, still}, levels);
+            QVERIFY(!spectrum.valid);
+        }
+    }
+
+    void yuvBurstRemovesBlotchyColourNoise()
+    {
+        // Ultrawide and front cameras deliver processed frames: their colour
+        // noise comes in blotches several pixels wide and grows towards the
+        // shadows. A plain wall must come out with far less of it than the
+        // average of the frames has.
+        const int width = 640, height = 480, count = 6;
+        const int cw = width / 2, ch = height / 2;
+        auto makeFrame = [&](unsigned seed, bool noisy) {
+            std::mt19937 rng(seed);
+            std::normal_distribution<float> gauss(0.0f, 1.0f);
+            YuvFrame frame;
+            frame.width = width;
+            frame.height = height;
+            frame.data.resize(std::size_t(width) * height + 2 * std::size_t(cw) * ch);
+            auto quantise = [](double v) { return uint8_t(std::max(0, std::min(255, int(std::lround(v * 255))))); };
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x) {
+                    const double luma = 0.3 + 0.3 * x / width;
+                    frame.data[std::size_t(y) * width + x] = quantise(luma + (noisy ? 0.03 * (1.0 - luma) * gauss(rng) : 0.0));
+                }
+            const int radius = 1, size = 2 * radius + 1;
+            std::vector<float> white(std::size_t(cw + size) * (ch + size));
+            for (int plane = 0; plane < 2; ++plane) {
+                for (float &v : white) v = gauss(rng);
+                for (int y = 0; y < ch; ++y)
+                    for (int x = 0; x < cw; ++x) {
+                        double noise = 0;
+                        for (int j = 0; j < size; ++j)
+                            for (int i = 0; i < size; ++i) noise += white[std::size_t(y + j) * (cw + size) + x + i];
+                        noise /= size; // unit variance, in blotches
+                        const double luma = 0.3 + 0.3 * (2 * x) / width;
+                        frame.data[std::size_t(width) * height + std::size_t(plane) * cw * ch + std::size_t(y) * cw + x]
+                                = quantise(0.5 + (plane ? 0.03 : -0.02) + (noisy ? 0.02 * (1.0 - luma) * noise : 0.0));
+                    }
+            }
+            return frame;
+        };
+        std::vector<YuvFrame> frames;
+        for (int k = 0; k < count; ++k) frames.push_back(makeFrame(300 + k, true));
+        std::vector<const YuvFrame *> pointers;
+        for (const YuvFrame &f : frames) pointers.push_back(&f);
+        YuvOptions options;
+        YuvStats stats;
+        const RgbImage merged = renderYuvBurst(pointers, options, &stats);
+        QCOMPARE(merged.width, width);
+        // The plain average of the frames' chroma, and the render's colour:
+        // how much 3x3 block means of them vary, block against the next
+        // (so the ramp does not count).
+        auto blotches = [&](const std::vector<double> &plane, int w, int h) {
+            const int block = 3, perRow = (w - 8) / block, rows = (h - 8) / block;
+            std::vector<double> means;
+            for (int j = 0; j < rows; ++j)
+                for (int i = 0; i < perRow; ++i) {
+                    double sum = 0;
+                    for (int y = 4 + j * block; y < 4 + (j + 1) * block; ++y)
+                        for (int x = 4 + i * block; x < 4 + (i + 1) * block; ++x) sum += plane[std::size_t(y) * w + x];
+                    means.push_back(sum / (block * block));
+                }
+            double sum2 = 0;
+            long n = 0;
+            for (int j = 0; j < rows; ++j)
+                for (int i = 0; i + 1 < perRow; ++i) {
+                    const double d = means[std::size_t(j) * perRow + i + 1] - means[std::size_t(j) * perRow + i];
+                    sum2 += d * d;
+                    ++n;
+                }
+            return std::sqrt(sum2 / std::max(1L, n) / 2);
+        };
+        std::vector<double> averageV(std::size_t(cw) * ch, 0.0), renderV(std::size_t(width) * height);
+        for (const YuvFrame &f : frames)
+            for (std::size_t i = 0; i < averageV.size(); ++i)
+                averageV[i] += f.data[std::size_t(width) * height + averageV.size() + i] / double(count);
+        for (std::size_t i = 0; i < renderV.size(); ++i) {
+            const uint8_t *p = &merged.rgb[i * 3];
+            renderV[i] = (p[0] - (0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2])) / 1.402;
+        }
+        // Like for like: the render's colour brought to chroma size.
+        std::vector<double> renderSmall(std::size_t(cw) * ch);
+        for (int y = 0; y < ch; ++y)
+            for (int x = 0; x < cw; ++x)
+                renderSmall[std::size_t(y) * cw + x] = 0.25 * (renderV[std::size_t(2 * y) * width + 2 * x]
+                        + renderV[std::size_t(2 * y) * width + 2 * x + 1] + renderV[std::size_t(2 * y + 1) * width + 2 * x]
+                        + renderV[std::size_t(2 * y + 1) * width + 2 * x + 1]);
+        const double before = blotches(averageV, cw, ch), after = blotches(renderSmall, cw, ch);
+        qInfo("blotchy colour noise: plain average %.2f, render %.2f (of 255); chroma noise %.4f luma noise %.4f severity %.2f",
+              before, after, stats.chromaNoise, stats.lumaNoise, stats.severity);
+        // One frame's chroma noise is 0.02 * 0.55 on average: measured, not
+        // the third of it that neighbouring pixels show.
+        QVERIFY2(stats.chromaNoise > 0.008 && stats.chromaNoise < 0.014, qPrintable(QString::number(stats.chromaNoise)));
+        QVERIFY2(after < 0.5 * before, qPrintable(QStringLiteral("%1 vs %2").arg(after).arg(before)));
+        // And the wall keeps its colour.
+        double mean[3] = {0, 0, 0}, truth[3] = {0, 0, 0};
+        const YuvFrame flat = makeFrame(1, false);
+        const RgbImage reference = renderYuvBurst({&flat}, options, nullptr);
+        for (std::size_t i = 0; i < std::size_t(width) * height; ++i)
+            for (int c = 0; c < 3; ++c) {
+                mean[c] += merged.rgb[i * 3 + c];
+                truth[c] += reference.rgb[i * 3 + c];
+            }
+        for (int c = 0; c < 3; ++c)
+            QVERIFY2(std::abs(mean[c] - truth[c]) / (width * height) < 4,
+                     qPrintable(QStringLiteral("channel %1: %2 vs %3").arg(c).arg(mean[c] / (width * height))
+                                .arg(truth[c] / (width * height))));
+    }
+
     void yuvBurstFromFiles()
     {
         // The bridge's I420 frames + sidecars through renderBurst(): YUV path,
@@ -2258,7 +2486,12 @@ private slots:
         }
         const QString target = dir.filePath("out.jpg");
         QString error;
-        QVERIFY2(renderBurst(target, sidecars, 95, RenderSettings(), &error), qPrintable(error));
+        // Without the tone refinements: the scene has no blacks, and its
+        // black point (which moves with how much noise is left: 0.343 to
+        // 0.347 with the measured noise) would darken the centre by 10 to 12.
+        RenderSettings settings;
+        settings.toneRefinements = false;
+        QVERIFY2(renderBurst(target, sidecars, 95, settings, &error), qPrintable(error));
         const QImage image(target);
         QCOMPARE(image.size(), QSize(width, height));
         // Colour survives the JPEG -> YUV -> RGB round trip.

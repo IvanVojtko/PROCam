@@ -168,11 +168,22 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   console.log('Video layout checks passed.');
 }
 
-// Warm captures lock continuous AF first (AF trigger), release after, and
-// record the per-frame focus state.
+// Warm captures (JPEG, RAW, burst) focus first: continuous AF is locked (AF
+// trigger) and released after, "auto" scans once at the shutter. Nothing else
+// moves the lens in "auto" without a tap, so Normal mode asks for continuous.
+// The per-frame focus state and the real focus mode go into the sidecar.
 {
-  const preview=read('sfos-camera2-bridge/android/preview.c');
-  assert.equal(preview.split('preview_lock_focus(\n').length - 1, 2);
+  const preview=read('sfos-camera2-bridge/android/preview.c'), settings=read('src/settings.qml');
+  assert.equal(preview.split('preview_lock_focus(\n').length - 1, 3);
+  const lock=preview.slice(preview.indexOf('static bool preview_lock_focus('), preview.indexOf('static void preview_unlock_focus('));
+  assert(lock.includes('context->focus_mode == SFOS_CAMERA2_FOCUS_AUTO') && lock.includes('preview_focus_once(context, session, preview_request);'));
+  assert(lock.indexOf('context->focus_x >= 0.0f') < lock.indexOf('preview_focus_once('), 'a tap keeps its own focus');
+  assert(preview.includes('.onCaptureCompleted = preview_focus_trigger_completed'));
+  assert.equal(preview.split('preview_clear_focus_regions(').length - 1, 5);
+  assert(!preview.includes('focus_mode_requested\\":\\"continuous'));
+  assert(preview.includes('preview_focus_mode_name(context->focus_mode),'));
+  assert(settings.includes('defaults.rawCaptureFocusMode = "continuous"'));
+  assert(settings.includes('"rawCaptureFocusMode": "continuous",'));
   assert(preview.includes('ACAMERA_CONTROL_AF_TRIGGER_START') && preview.includes('ACAMERA_CONTROL_AF_TRIGGER_CANCEL'));
   assert(preview.includes('\\"lens_focus_distance\\":%.6f'));
   console.log('Focus lock checks passed.');

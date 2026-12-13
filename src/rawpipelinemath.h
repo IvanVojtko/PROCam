@@ -71,6 +71,27 @@ struct NoiseModel {
     double meanVariance(double signal) const;
 };
 
+// The noise of one frame as a burst shows it: what differs between frames
+// where the scene holds still. Per brightness and per spatial frequency,
+// both of which a camera's own processing shapes: in YUV frames the noise is
+// strongest in the tones the tone curve lifts and blotchy in chroma, where a
+// model of white noise measured between neighbouring pixels sees a third of
+// it.
+struct NoiseSpectrum {
+    static constexpr int Levels = 8;
+    static constexpr int Bands = 12;
+    // [phase][level][band]: the variance per plane pixel that white noise
+    // of this band's power would have. Levels: the brightness of the tile
+    // over [0, 1] in equal steps. Bands: the distance from DC in a merge
+    // tile's spectrum, rounded (1, 2, ... 11, and everything beyond).
+    float power[4][Levels][Bands] = {};
+    bool valid = false;
+    // Between the levels' centres.
+    float at(int phase, float level, int band) const;
+    // Per pixel, all bands together; the mean of the phases.
+    double variance(double level) const;
+};
+
 struct TileOffset {
     int dx = 0, dy = 0;
     // Sub-pixel refinement in plane pixels, within (-1, 1); the merge uses
@@ -136,6 +157,11 @@ struct MergeOptions {
     // (mergeTileCount(width) x mergeTileCount(height), row major), e.g.
     // relativeTileNoise() of an earlier merge; null or a wrong size for 1.
     const std::vector<float> *tileNoise = nullptr;
+    // Optional measured noise in place of the model's: per brightness, taken
+    // from tileLevel (one value per tile, as tileNoise), and per frequency.
+    // Both or neither.
+    const NoiseSpectrum *spectrum = nullptr;
+    const std::vector<float> *tileLevel = nullptr;
     // Optional motion blur of each alternate frame beyond the reference's,
     // in plane pixels (one per alternate; e.g. from the gyroscope during
     // the exposure, shakeBlurExcess()). A shaken frame then counts less
@@ -190,6 +216,13 @@ std::vector<float> relativeTileNoise(const MergeStats &stats);
 // A per-tile map (as relativeTileNoise) per plane pixel, blended with the
 // merge's tile windows.
 std::vector<float> tileMapToPixels(const std::vector<float> &tiles, int width, int height);
+// Mean of a plane-sized image per merge tile (row major), e.g. the
+// brightness NoiseSpectrum goes by.
+std::vector<float> tileLevels(const std::vector<float> &image, int width, int height);
+// The noise spectrum of a burst (frames[0] is the reference, levels as
+// tileLevels gives them); not valid when too little of the scene held still.
+NoiseSpectrum measureNoiseSpectrum(const std::vector<const Planes *> &frames,
+                                   const std::vector<Alignment> &alignments, const std::vector<float> &levels);
 // frames[0] is the reference; alignments has one entry per other frame.
 Planes merge(const std::vector<const Planes *> &frames, const std::vector<Alignment> &alignments,
              const NoiseModel &noise, const MergeOptions &options, MergeStats *stats);

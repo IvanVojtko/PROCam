@@ -6,6 +6,7 @@
 #include "declarativecameraextensions.h"
 #include "previewsize.h"
 #include "exifutils.h"
+#include "photostage.h"
 #include "heicencode.h"
 #include "dnglensshading.h"
 #include "imageadjustments.h"
@@ -2964,7 +2965,7 @@ bool DeclarativeCameraExtensions::combineRawBracket(
             this, &DeclarativeCameraExtensions::finishBracketCombine);
     m_bracketCombineWatcher->setFuture(QtConcurrent::run([this]() {
         QString error;
-        if (!RawBracket::render(m_bracketCombineTargetPath,
+        if (!RawBracket::render(PhotoStage::stagedPath(m_bracketCombineTargetPath),
                                  m_bracketCombineSourcePaths,
                                  m_bracketCombineJpegQuality,
                                  &error)) {
@@ -3269,10 +3270,19 @@ void DeclarativeCameraExtensions::startNextBurstRender()
         // (Linux threads inherit their creator's nice value).
         setpriority(PRIO_PROCESS, pid_t(syscall(SYS_gettid)), 5);
         QString error;
-        if (!RawPipeline::renderBurst(job.target, job.sources, job.quality, job.settings, &error))
+        // Staged, then moved into place complete (PhotoStage): the photo
+        // details first, so whoever sees the photo finds them.
+        const QString staged = PhotoStage::stagedPath(job.target);
+        if (!RawPipeline::renderBurst(staged, job.sources, job.quality, job.settings, &error)) {
+            PhotoStage::discard(staged);
             return error.isEmpty() ? QStringLiteral("Burst merge failed") : error;
-        if (!ExifUtils::writeJpegExifFromJsonFile(job.target, jsonSidecarPath(job.target), &error))
+        }
+        if (!ExifUtils::writeJpegExifFromJsonFile(staged, jsonSidecarPath(staged), &error)
+                || !PhotoStage::publish(jsonSidecarPath(staged), jsonSidecarPath(job.target), &error)
+                || !PhotoStage::publish(staged, job.target, &error)) {
+            PhotoStage::discard(staged);
             return error.isEmpty() ? QStringLiteral("Could not write photo metadata") : error;
+        }
         return QString();
     }));
 }
@@ -3497,6 +3507,7 @@ void DeclarativeCameraExtensions::finishRawImageRender()
             emit camera2RawDamaged(cameraId);
             error = camera2RawDamageMessage(final, saved);
         }
+        PhotoStage::discard(PhotoStage::stagedPath(m_rawCaptureTargetPath));
         removeWarmRawFrame();
         clearRawImageCapture();
         emit rawImageCaptureFailed(error);
@@ -3509,8 +3520,12 @@ void DeclarativeCameraExtensions::finishRawImageRender()
     appendRawCaptureLog(QStringLiteral("timing raw-render render_ms=%1")
                         .arg(m_rawCaptureTimer.elapsed() - m_rawRenderStart));
     const QString targetPath = m_rawCaptureTargetPath;
+    // The renderers wrote the picture staged: it gets its EXIF block there
+    // and is moved into place complete (PhotoStage).
+    const QString staged = PhotoStage::stagedPath(targetPath);
     QString imageError;
-    if (!readableImageExists(targetPath, &imageError)) {
+    if (!readableImageExists(staged, &imageError)) {
+        PhotoStage::discard(staged);
         removeWarmRawFrame();
         clearRawImageCapture();
         emit rawImageCaptureFailed(imageError);
@@ -3521,15 +3536,18 @@ void DeclarativeCameraExtensions::finishRawImageRender()
         const QString error = m_rawCaptureErrors.isEmpty()
                 ? QStringLiteral("Could not save RAW metadata sidecar")
                 : m_rawCaptureErrors;
+        PhotoStage::discard(staged);
         removeWarmRawFrame();
         clearRawImageCapture();
         emit rawImageCaptureFailed(error);
         return;
     }
     QString exifError;
-    if (!ExifUtils::writeJpegExifFromJsonFile(targetPath,
+    if (!ExifUtils::writeJpegExifFromJsonFile(staged,
                                               jsonSidecarPath(targetPath),
-                                              &exifError)) {
+                                              &exifError)
+            || !PhotoStage::publish(staged, targetPath, &exifError)) {
+        PhotoStage::discard(staged);
         removeWarmRawFrame();
         clearRawImageCapture();
         emit rawImageCaptureFailed(exifError);
@@ -3555,13 +3573,15 @@ void DeclarativeCameraExtensions::finishBracketCombine()
     m_bracketCombineSourcePaths.clear();
     m_bracketCombineJpegQuality = 92;
 
+    // Rendered staged, moved into place complete (PhotoStage).
+    const QString staged = PhotoStage::stagedPath(targetPath);
     if (m_rawBracketCancelled) {
         m_rawBracketDirectory.reset();
-        QFile::remove(targetPath);
-        QFile::remove(jsonSidecarPath(targetPath));
+        PhotoStage::discard(staged);
         return;
     }
     if (!combineOk) {
+        PhotoStage::discard(staged);
         m_rawBracketDirectory.reset();
         const QString error = m_rawCaptureErrors.isEmpty()
                 ? QStringLiteral("Bracket combine failed")
@@ -3572,10 +3592,12 @@ void DeclarativeCameraExtensions::finishBracketCombine()
     }
 
     m_rawCaptureErrors.clear();
-    const QString sidecarPath = jsonSidecarPath(targetPath);
     m_rawBracketDirectory.reset();
     QString exifError;
-    if (!ExifUtils::writeJpegExifFromJsonFile(targetPath, sidecarPath, &exifError)) {
+    if (!ExifUtils::writeJpegExifFromJsonFile(staged, jsonSidecarPath(staged), &exifError)
+            || !PhotoStage::publish(jsonSidecarPath(staged), jsonSidecarPath(targetPath), &exifError)
+            || !PhotoStage::publish(staged, targetPath, &exifError)) {
+        PhotoStage::discard(staged);
         emit rawImageCaptureFailed(exifError);
         return;
     }
@@ -4205,6 +4227,8 @@ void copyFileTimes(const QString &sourcePath, const QString &targetPath)
 
 bool DeclarativeCameraExtensions::renderRawImage()
 {
+    // Written staged; finishRawImageRender() moves it into place (PhotoStage).
+    const QString stagedTarget = PhotoStage::stagedPath(m_rawCaptureTargetPath);
     QString error;
     RawRenderConfig config;
     if (!loadRawRenderConfig(m_rawCapturePrefix + QLatin1String(".json"),
@@ -4227,10 +4251,10 @@ bool DeclarativeCameraExtensions::renderRawImage()
     ImageAdjustments::apply(&image, 1.0, m_rawCaptureColorTemperature,
                             m_rawCaptureColorTint);
 
-    const QFileInfo targetInfo(m_rawCaptureTargetPath);
+    const QFileInfo targetInfo(stagedTarget);
     QDir().mkpath(targetInfo.absolutePath());
-    QFile::remove(m_rawCaptureTargetPath);
-    QImageWriter writer(m_rawCaptureTargetPath, "JPG");
+    QFile::remove(stagedTarget);
+    QImageWriter writer(stagedTarget, "JPG");
     writer.setQuality(m_rawCaptureJpegQuality);
     if (m_rawCaptureProgressiveJpeg) {
         writer.setProgressiveScanWrite(true);
@@ -4241,12 +4265,14 @@ bool DeclarativeCameraExtensions::renderRawImage()
                 : QStringLiteral("Could not save converted RAW image: %1").arg(writer.errorString());
         return false;
     }
-    copyFileTimes(config.rawPath, m_rawCaptureTargetPath);
+    copyFileTimes(config.rawPath, stagedTarget);
     return true;
 }
 
 bool DeclarativeCameraExtensions::renderRawImageEnhanced(const RawPipeline::RenderSettings &base)
 {
+    // Written staged; finishRawImageRender() moves it into place (PhotoStage).
+    const QString stagedTarget = PhotoStage::stagedPath(m_rawCaptureTargetPath);
     // Worker thread: everything else it needs is in the sidecar.
     RawPipeline::RenderSettings settings = base;
     bool exposureOk = false;
@@ -4274,10 +4300,10 @@ bool DeclarativeCameraExtensions::renderRawImageEnhanced(const RawPipeline::Rend
         m_rawCaptureErrors = error;
         return false;
     }
-    const QFileInfo targetInfo(m_rawCaptureTargetPath);
+    const QFileInfo targetInfo(stagedTarget);
     QDir().mkpath(targetInfo.absolutePath());
-    QFile::remove(m_rawCaptureTargetPath);
-    QImageWriter writer(m_rawCaptureTargetPath, "JPG");
+    QFile::remove(stagedTarget);
+    QImageWriter writer(stagedTarget, "JPG");
     writer.setQuality(m_rawCaptureJpegQuality);
     writer.setProgressiveScanWrite(m_rawCaptureProgressiveJpeg);
     if (!writer.write(image)) {
@@ -4287,12 +4313,14 @@ bool DeclarativeCameraExtensions::renderRawImageEnhanced(const RawPipeline::Rend
     }
     QString rawError;
     const QString rawPath = rawPathFromMetadata(metadataPath, &rawError);
-    if (rawError.isEmpty()) copyFileTimes(rawPath, m_rawCaptureTargetPath);
+    if (rawError.isEmpty()) copyFileTimes(rawPath, stagedTarget);
     return true;
 }
 
 bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
 {
+    // Written staged; finishRawImageRender() moves it into place (PhotoStage).
+    const QString stagedTarget = PhotoStage::stagedPath(m_rawCaptureTargetPath);
     const QString jpegConverter = rawFastJpegConverterPath();
     if (!executableExists(jpegConverter)) {
         m_rawCaptureErrors = QStringLiteral("RAW JPEG converter is not installed: %1")
@@ -4331,14 +4359,14 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
         return false;
     }
 
-    const QFileInfo targetInfo(m_rawCaptureTargetPath);
+    const QFileInfo targetInfo(stagedTarget);
     QDir().mkpath(targetInfo.absolutePath());
-    QFile::remove(m_rawCaptureTargetPath);
+    QFile::remove(stagedTarget);
 
     const bool helperHandlesRotation = (m_rawCaptureRotationDegrees % 90) == 0;
     QStringList arguments;
     arguments << metadataPath
-              << m_rawCaptureTargetPath
+              << stagedTarget
               << m_rawCaptureExposure
               << QString::number(m_rawCaptureJpegQuality)
               << (m_rawCaptureProgressiveJpeg ? QStringLiteral("1")
@@ -4358,7 +4386,7 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
                             .arg(jpegConverter)
                             .arg(metadataPath)
                             .arg(rawPath)
-                            .arg(m_rawCaptureTargetPath));
+                            .arg(stagedTarget));
         return false;
     }
     if (!process.waitForFinished(-1) ||
@@ -4372,7 +4400,7 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
                             .arg(m_rawCaptureErrors)
                             .arg(metadataPath)
                             .arg(rawPath)
-                            .arg(m_rawCaptureTargetPath));
+                            .arg(stagedTarget));
         return false;
     }
     const QString converterOutput = QString::fromLocal8Bit(
@@ -4381,12 +4409,12 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
         appendRawCaptureLog(converterOutput);
     }
 
-    if (!QFileInfo(m_rawCaptureTargetPath).isFile() ||
-            QFileInfo(m_rawCaptureTargetPath).size() <= 0) {
+    if (!QFileInfo(stagedTarget).isFile() ||
+            QFileInfo(stagedTarget).size() <= 0) {
         m_rawCaptureErrors = QStringLiteral("RAW JPEG converter did not create usable output");
         appendRawCaptureLog(QStringLiteral("%1 output=%2 metadata=%3 raw=%4")
                             .arg(m_rawCaptureErrors)
-                            .arg(m_rawCaptureTargetPath)
+                            .arg(stagedTarget)
                             .arg(metadataPath)
                             .arg(rawPath));
         return false;
@@ -4394,12 +4422,12 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
 
     if ((!helperHandlesRotation && m_rawCaptureRotationDegrees != 0) ||
             m_rawCaptureColorTint != 0) {
-        QImage image(m_rawCaptureTargetPath);
+        QImage image(stagedTarget);
         if (image.isNull()) {
             m_rawCaptureErrors = QStringLiteral("RAW JPEG converter output is not usable");
             appendRawCaptureLog(QStringLiteral("%1 output=%2 metadata=%3 raw=%4")
                                 .arg(m_rawCaptureErrors)
-                                .arg(m_rawCaptureTargetPath)
+                                .arg(stagedTarget)
                                 .arg(metadataPath)
                                 .arg(rawPath));
             return false;
@@ -4412,7 +4440,7 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
         }
         ImageAdjustments::apply(&image, 1.0, 5500, m_rawCaptureColorTint);
 
-        QImageWriter writer(m_rawCaptureTargetPath, "JPG");
+        QImageWriter writer(stagedTarget, "JPG");
         writer.setQuality(m_rawCaptureJpegQuality);
         if (m_rawCaptureProgressiveJpeg) {
             writer.setProgressiveScanWrite(true);
@@ -4425,7 +4453,7 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
         }
     }
 
-    copyFileTimes(rawPath, m_rawCaptureTargetPath);
+    copyFileTimes(rawPath, stagedTarget);
     return true;
 }
 

@@ -173,6 +173,7 @@ struct preview_context {
     float focus_hold_distance;
     atomic_int tap_focus_phase;   // enum preview_tap_focus
     atomic_int tap_focus_results; // locked results while pending
+    atomic_int focus_trigger_seen; // the shutter's AF scan request has its result
     atomic_int live_af_state;
     atomic_int live_ae_state;
     atomic_int live_focus_distance_micros;
@@ -370,6 +371,17 @@ static bool preview_parse_scene_mode(const char *text, int *mode)
         }
     }
     return false;
+}
+
+static const char *preview_focus_mode_name(int focus_mode)
+{
+    switch (focus_mode) {
+    case SFOS_CAMERA2_FOCUS_AUTO: return "auto";
+    case SFOS_CAMERA2_FOCUS_CONTINUOUS: return "continuous";
+    case SFOS_CAMERA2_FOCUS_MANUAL: return "manual";
+    case SFOS_CAMERA2_FOCUS_INFINITY: return "infinity";
+    default: return "none";
+    }
 }
 
 static const char *preview_scene_mode_name(int scene_mode)
@@ -717,7 +729,103 @@ static void preview_configure_request(ACaptureRequest *request,
                                     context->face_detect_mode);
 }
 
-// Locks focus before a warm capture in continuous AF (Android's AF
+// A tap's focus and metering area must not outlive the tap: the requests
+// would keep their regions, and autofocus and exposure would stay on that
+// spot of the frame. All zeros is Android's "no region": the camera's own.
+static void preview_clear_focus_regions(ACaptureRequest *request,
+                                        const struct preview_context *context)
+{
+    if (!request) {
+        return;
+    }
+    int32_t none[5] = { 0, 0, 0, 0, 0 };
+    if (context->max_af_regions > 0) {
+        ACaptureRequest_setEntry_i32(request, ACAMERA_CONTROL_AF_REGIONS, 5, none);
+    }
+    if (context->max_ae_regions > 0) {
+        ACaptureRequest_setEntry_i32(request, ACAMERA_CONTROL_AE_REGIONS, 5, none);
+    }
+}
+
+static void preview_capture_completed(void *opaque,
+                                      ACameraCaptureSession *session,
+                                      ACaptureRequest *request,
+                                      const ACameraMetadata *result);
+
+// The result of the shutter's AF scan request (preview_focus_once): the
+// focus states from here on are that scan's. A lock in an earlier result is
+// the previous photo's.
+static void preview_focus_trigger_completed(void *opaque,
+                                            ACameraCaptureSession *session,
+                                            ACaptureRequest *request,
+                                            const ACameraMetadata *result)
+{
+    struct preview_context *context = opaque;
+    if (context) {
+        atomic_store_explicit(&context->tap_focus_results, 0, memory_order_release);
+        atomic_store_explicit(&context->tap_focus_phase, PREVIEW_TAP_FOCUS_PENDING,
+                              memory_order_release);
+        atomic_store_explicit(&context->focus_trigger_seen, 1, memory_order_release);
+    }
+    preview_capture_completed(opaque, session, request, result);
+}
+
+// "Auto" focus is one scan per photo. Android's AF_MODE_AUTO moves the lens
+// only on a trigger, so without one a photo is taken wherever the lens was
+// left: by the last tap, or since the camera opened. Scans at the shutter
+// and waits for the lock (as after a tap: preview_track_tap_focus); the lens
+// then stays there until the next photo or tap.
+static void preview_focus_once(struct preview_context *context,
+                               ACameraCaptureSession *session,
+                               ACaptureRequest *preview_request)
+{
+    const int64_t started = sfos_camera2_now_ms();
+    atomic_store_explicit(&context->focus_trigger_seen, 0, memory_order_release);
+    ACameraCaptureSession_captureCallbacks trigger_callbacks = {
+        .context = context,
+        .onCaptureStarted = NULL,
+        .onCaptureProgressed = NULL,
+        .onCaptureCompleted = preview_focus_trigger_completed,
+        .onCaptureFailed = NULL,
+        .onCaptureSequenceCompleted = NULL,
+        .onCaptureSequenceAborted = NULL,
+        .onCaptureBufferLost = NULL,
+    };
+    sfos_camera2_set_request_u8(preview_request, ACAMERA_CONTROL_AF_TRIGGER,
+                                ACAMERA_CONTROL_AF_TRIGGER_START);
+    ACaptureRequest *requests[] = { preview_request };
+    camera_status_t status = ACameraCaptureSession_capture(
+        session, &trigger_callbacks, 1, requests, NULL);
+    sfos_camera2_set_request_u8(preview_request, ACAMERA_CONTROL_AF_TRIGGER,
+                                ACAMERA_CONTROL_AF_TRIGGER_IDLE);
+    if (status != ACAMERA_OK) {
+        fprintf(stderr, "capture-focus scan not submitted (status %d)\n", status);
+        return;
+    }
+    bool locked = false;
+    while (sfos_camera2_now_ms() - started < PREVIEW_TAP_FOCUS_WAIT_MS) {
+        locked = atomic_load_explicit(&context->focus_trigger_seen,
+                                      memory_order_acquire) &&
+                 atomic_load_explicit(&context->tap_focus_phase,
+                                      memory_order_acquire) == PREVIEW_TAP_FOCUS_DONE;
+        if (locked) {
+            break;
+        }
+        sfos_camera2_sleep_10_ms();
+    }
+    // Taken as it is after a timeout; a later tap must not wait for this scan.
+    atomic_store_explicit(&context->tap_focus_phase, PREVIEW_TAP_FOCUS_DONE,
+                          memory_order_release);
+    fprintf(stderr, "capture-focus scan af_state=%d waited_ms=%lld distance=%.4f%s\n",
+            atomic_load_explicit(&context->live_af_state, memory_order_acquire),
+            (long long)(sfos_camera2_now_ms() - started),
+            atomic_load_explicit(&context->live_focus_distance_micros,
+                                 memory_order_acquire) / 1000000.0,
+            locked ? "" : " timeout");
+}
+
+// Focus for a warm capture, unless a tap or a hold has set it. "Auto"
+// scans once (preview_focus_once). Continuous AF is locked (Android's AF
 // trigger): a passive scan could otherwise move the lens during a burst,
 // whose darker exposure changes the contrast continuous AF watches. Returns
 // true when a lock was requested; preview_unlock_focus() resumes scanning.
@@ -728,8 +836,17 @@ static bool preview_lock_focus(struct preview_context *context,
                                ACameraCaptureSession_captureCallbacks *callbacks)
 {
     if (context->focus_hold_active ||
-            context->focus_mode != SFOS_CAMERA2_FOCUS_CONTINUOUS ||
-            context->focus_x >= 0.0f || // tap focus: the AUTO scan already holds
+            context->focus_x >= 0.0f) { // tap focus: the AUTO scan already holds
+        return false;
+    }
+    if (context->focus_mode == SFOS_CAMERA2_FOCUS_AUTO) {
+        if (sfos_camera2_metadata_has_u8(metadata, ACAMERA_CONTROL_AF_AVAILABLE_MODES,
+                                         ACAMERA_CONTROL_AF_MODE_AUTO)) {
+            preview_focus_once(context, session, preview_request);
+        }
+        return false;
+    }
+    if (context->focus_mode != SFOS_CAMERA2_FOCUS_CONTINUOUS ||
             !sfos_camera2_metadata_has_u8(metadata, ACAMERA_CONTROL_AF_AVAILABLE_MODES,
                                           ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
         return false;
@@ -1960,7 +2077,7 @@ static bool preview_write_raw_metadata(const char *camera_id,
             "\n  \"black_level_pattern\":[%d,%d,%d,%d],"
             "\n  \"active_array\":[%d,%d,%d,%d],"
             "\n  \"focal_length_mm\":%.9g,"
-            "\n  \"focus_mode_requested\":\"continuous\","
+            "\n  \"focus_mode_requested\":\"%s\","
             "\n  \"scene_mode_requested_original\":\"%s\","
             "\n  \"scene_mode_requested\":\"%s\","
             "\n  \"scene_mode_supported\":%s,"
@@ -1999,6 +2116,7 @@ static bool preview_write_raw_metadata(const char *camera_id,
             static_data->active_array[0], static_data->active_array[1],
             static_data->active_array[2], static_data->active_array[3],
             static_data->focal_length,
+            preview_focus_mode_name(context->focus_mode),
             preview_scene_mode_name(context->original_scene_mode),
             preview_scene_mode_name(context->scene_mode),
             context->scene_mode_supported ? "true" : "false",
@@ -3104,6 +3222,7 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
     atomic_init(&context.capture_started_generation, -1);
     atomic_init(&context.live_nr_mode, -1);
     atomic_init(&context.live_edge_mode, -1);
+    atomic_init(&context.focus_trigger_seen, 0);
     context.started_ms = sfos_camera2_now_ms();
     context.repeat_sequence = -1;
     context.width = width;
@@ -3789,6 +3908,12 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                     preview_configure_request(raw_request, &context,
                                               characteristics, 1);
                 }
+                if (context.focus_x < 0.0f || context.focus_y < 0.0f) {
+                    preview_clear_focus_regions(request, &context);
+                    preview_clear_focus_regions(focus_request, &context);
+                    preview_clear_focus_regions(jpeg_request, &context);
+                    preview_clear_focus_regions(raw_request, &context);
+                }
                 ACaptureRequest *requests[] = { request };
                 ACameraCaptureSession_setRepeatingRequest(
                     session, &preview_callbacks, 1, requests, &context.repeat_sequence);
@@ -3954,8 +4079,13 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                     .onCaptureBufferLost = NULL,
                 };
                 ACaptureRequest *jpeg_requests[] = { jpeg_request };
+                const bool focus_locked = preview_lock_focus(
+                    &context, session, request, characteristics, &preview_callbacks);
                 camera_status_t jpeg_status = ACameraCaptureSession_capture(
                     session, &jpeg_callbacks, 1, jpeg_requests, NULL);
+                if (focus_locked) {
+                    preview_unlock_focus(session, request, &preview_callbacks);
+                }
                 atomic_store_explicit(&context.status.last_camera_status,
                                       jpeg_status, memory_order_release);
                 if (jpeg_status == ACAMERA_OK) {

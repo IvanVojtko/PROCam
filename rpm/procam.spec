@@ -6,7 +6,7 @@
 
 Name:       procam
 Summary:    Computational photography camera for the Jolla Phone 2
-Version:    1.4.0
+Version:    1.4.1
 Release:    1
 License:    BSD-3-Clause AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-3.0-or-later
 URL:        https://github.com/IvanVojtko/PROCam
@@ -140,6 +140,15 @@ fi
 %{_datadir}/localsearch3/extract-rules/10-procam-heif.rule
 
 %changelog
+* Sun Dec 13 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.4.1-1
+- First stable release of ProCam 1.4 (updates the 1.4.0 betas).
+- Normal mode focuses continuously (the viewfinder used to focus only after
+  a tap); Pro "AF" without a tap scans once at the shutter; a released tap
+  clears its focus and exposure regions.
+- YUV bursts (ultrawide): noise measured from the burst per
+  brightness and frequency band, so grain and colour blotches are removed.
+- Photos are rendered under a hidden name and renamed into place complete,
+  so uploaders (Immich) no longer copy half-written files.
 * Sun Dec 06 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.4.0.beta.9-1
 - Faster start: launched through a sandboxed booster kept ready in the user
   session; the camera helper's frame pipe is 1 MB. About 1.3 s to the first

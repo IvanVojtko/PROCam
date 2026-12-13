@@ -184,14 +184,23 @@ struct TileTables {
     float window[MergeTileSize];
     // Radial frequency in [0, 1] for spatial noise shaping (0 at DC).
     float radius[MergeTileSize * MergeTileSize];
+    // NoiseSpectrum band per coefficient (DC with the first), and how many
+    // coefficients each band has.
+    uint8_t band[MergeTileSize * MergeTileSize];
+    int bandSize[NoiseSpectrum::Bands];
     TileTables()
     {
+        std::fill(bandSize, bandSize + NoiseSpectrum::Bands, 0);
         for (int i = 0; i < MergeTileSize; ++i)
             window[i] = float(0.5 - 0.5 * std::cos(2 * Pi * (i + 0.5) / MergeTileSize));
         for (int ky = 0; ky < MergeTileSize; ++ky) {
             for (int kx = 0; kx < MergeTileSize; ++kx) {
                 const double fx = std::min(kx, MergeTileSize - kx), fy = std::min(ky, MergeTileSize - ky);
                 radius[ky * MergeTileSize + kx] = float(std::sqrt(fx * fx + fy * fy) / (8 * std::sqrt(2.0)));
+                const int b = std::max(0, std::min(NoiseSpectrum::Bands - 1,
+                                                   int(std::sqrt(fx * fx + fy * fy) + 0.5) - 1));
+                band[ky * MergeTileSize + kx] = uint8_t(b);
+                if (kx || ky) ++bandSize[b];
             }
         }
     }
@@ -270,6 +279,26 @@ double NoiseModel::meanVariance(double signal) const
     double sum = 0;
     for (int p = 0; p < 4; ++p) sum += variance(p, signal);
     return sum / 4;
+}
+
+float NoiseSpectrum::at(int phase, float level, int band) const
+{
+    const float x = std::max(0.0f, std::min(float(Levels - 1), level * Levels - 0.5f));
+    const int l = std::min(Levels - 2, int(x));
+    const float t = x - l;
+    return power[phase][l][band] + t * (power[phase][l + 1][band] - power[phase][l][band]);
+}
+
+double NoiseSpectrum::variance(double level) const
+{
+    const TileTables &tables = tileTables();
+    double sum = 0;
+    int coefficients = 0;
+    for (int b = 0; b < Bands; ++b) {
+        coefficients += tables.bandSize[b];
+        for (int p = 0; p < 4; ++p) sum += 0.25 * tables.bandSize[b] * at(p, float(level), b);
+    }
+    return sum / std::max(1, coefficients);
 }
 
 void fft16x16(float *re, float *im, bool inverse)
@@ -786,6 +815,8 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
     const float pilot = float(std::max(0.0, options.spatialPilot));
     const float *tileNoise = options.tileNoise && options.tileNoise->size() == std::size_t(tilesX) * tilesY
             ? options.tileNoise->data() : nullptr;
+    const NoiseSpectrum *spectrum = options.spectrum && options.spectrum->valid && options.tileLevel
+            && options.tileLevel->size() == std::size_t(tilesX) * tilesY ? options.spectrum : nullptr;
     std::vector<double> rowRejection(tilesY, 0.0);
     std::vector<double> rowFrames(tilesY, 0.0);
     std::vector<float> tileFrames(std::size_t(tilesX) * tilesY, float(frameCount));
@@ -829,13 +860,26 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                 const int ox = tx * MergeTileStride - MergeTileStride;
                 const int oy = ty * MergeTileStride - MergeTileStride;
                 load(0, ox, oy, tile);
-                float sigma2[4];
+                // Variance of an unnormalised 256-point DFT coefficient, and
+                // what an alternate may differ by.
+                float sigma2[4][256], threshold[4][256];
                 for (int p = 0; p < 4; ++p) {
-                    double mean = 0;
-                    for (int i = 0; i < 256; ++i) mean += tile[p][i];
-                    // Variance of an unnormalised 256-point DFT coefficient.
-                    sigma2[p] = float(noise.variance(p, mean / 256) * 256.0);
-                    if (tileNoise) sigma2[p] *= tileNoise[ty * tilesX + tx];
+                    if (spectrum) {
+                        const float level = (*options.tileLevel)[ty * tilesX + tx];
+                        float bandNoise[NoiseSpectrum::Bands];
+                        for (int b = 0; b < NoiseSpectrum::Bands; ++b) {
+                            bandNoise[b] = std::max(1e-12f, spectrum->at(p, level, b)) * 256.0f;
+                            if (tileNoise) bandNoise[b] *= tileNoise[ty * tilesX + tx];
+                        }
+                        for (int i = 0; i < 256; ++i) sigma2[p][i] = bandNoise[tables.band[i]];
+                    } else {
+                        double mean = 0;
+                        for (int i = 0; i < 256; ++i) mean += tile[p][i];
+                        float whole = float(noise.variance(p, mean / 256) * 256.0);
+                        if (tileNoise) whole *= tileNoise[ty * tilesX + tx];
+                        std::fill(sigma2[p], sigma2[p] + 256, whole);
+                    }
+                    for (int i = 0; i < 256; ++i) threshold[p][i] = temporal * sigma2[p][i];
                 }
                 forwardPair(tile[0], tile[1], rr[0], ri[0], rr[1], ri[1]);
                 forwardPair(tile[2], tile[3], rr[2], ri[2], rr[3], ri[3]);
@@ -870,12 +914,11 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                     forwardPair(tile[2], tile[3], ar[2], ai[2], ar[3], ai[3]);
                     const float *frameWeights = weighted ? &weights[std::size_t(z - 1) * 256] : nullptr;
                     for (int p = 0; p < 4; ++p) {
-                        const float threshold = temporal * sigma2[p];
                         double weightSum = 0;
                         for (int i = 0; i < 256; ++i) {
                             const float dr = rr[p][i] - ar[p][i], di = ri[p][i] - ai[p][i];
                             const float d2 = dr * dr + di * di;
-                            const float a = d2 / (d2 + threshold + 1e-30f);
+                            const float a = d2 / (d2 + threshold[p][i] + 1e-30f);
                             const float re = ar[p][i] + a * dr, im = ai[p][i] + a * di;
                             mr[p][i] += re;
                             mi[p][i] += im;
@@ -902,9 +945,8 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                 const float inverseCount = 1.0f / frameCount;
                 double tileVariance = 0, tileWeightVariance = 0;
                 for (int p = 0; p < 4; ++p) {
-                    const float evenMerged2 = sigma2[p] / frameCount;
                     for (int i = 0; i < 256; ++i) {
-                        float merged2 = evenMerged2;
+                        float merged2 = sigma2[p][i] / frameCount;
                         float re = mr[p][i] * inverseCount, im = mi[p][i] * inverseCount;
                         if (weighted) {
                             // Between the plain average and the weighted
@@ -917,13 +959,13 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                             const float scale = 1.0f / weightNorm[i];
                             // (Noise alone leaves 1 / N of a frame's
                             // power in the average, and often twice that.)
-                            const float signal = std::max(0.0f, (re * re + im * im) / (sigma2[p] + 1e-30f)
+                            const float signal = std::max(0.0f, (re * re + im * im) / (sigma2[p][i] + 1e-30f)
                                                           - 2.0f * inverseCount);
                             const float q = signal / (signal + MergeBlurDetail);
                             re += q * (wr[p][i] * scale - re);
                             im += q * (wi[p][i] * scale - im);
                             const float weightVariance = (1.0f - q) * inverseCount + q * weightSquares[i] * scale * scale;
-                            merged2 = sigma2[p] * weightVariance;
+                            merged2 = sigma2[p][i] * weightVariance;
                             tileWeightVariance += weightVariance;
                             tileVariance += (1.0f - q) * (pulled[p][i] * pulled[p][i] + kept2[p][i]) * inverseCount * inverseCount
                                     + q * (wpulled[p][i] * wpulled[p][i] + wkept2[p][i]) * scale * scale;
@@ -988,7 +1030,198 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
     return out;
 }
 
+// NoiseSpectrum of a burst, over any frame storage (load as for mergeFrames).
+//
+// Every other tile each way, the reference against up to three alternates:
+// per band the mean power of the difference, which is twice the noise where
+// the scene is the same in both. Where it is not (detail the whole-pixel
+// alignment leaves half a pixel off, something moving) the sum of the two
+// frames has far more power than their difference; noise alone gives both
+// the same. Such bands of a tile are left out: first by the tile's own
+// difference, then, with that first estimate, by the noise itself (which
+// does not favour the tiles whose difference happens to be large).
+template <typename Load>
+NoiseSpectrum measureSpectrum(int width, int height, int frameCount, Load load,
+                              const std::vector<Alignment> &alignments, const std::vector<float> &levels)
+{
+    const int Levels = NoiseSpectrum::Levels, Bands = NoiseSpectrum::Bands;
+    NoiseSpectrum spectrum;
+    const int tilesX = mergeTileCount(width), tilesY = mergeTileCount(height);
+    const int alternates = std::min(3, std::min(frameCount - 1, int(alignments.size())));
+    if (alternates < 1 || levels.size() != std::size_t(tilesX) * tilesY) return spectrum;
+    for (int z = 0; z < alternates; ++z)
+        if (alignments[z].tilesX != tilesX || alignments[z].tilesY != tilesY) return spectrum;
+
+    const TileTables &tables = tileTables();
+    struct Sample {
+        // Of the difference and of the sum, as noise variance per pixel.
+        float power[4][NoiseSpectrum::Bands], sum[4][NoiseSpectrum::Bands];
+        float total[4]; // all bands
+        int level;
+    };
+    // The first and last tiles reach past the frame.
+    const int rows = std::max(0, (tilesY - 2) / 2);
+    std::vector<std::vector<Sample>> perRow(rows);
+    parallelFor(0, rows, [&](int index) {
+        const int ty = 1 + 2 * index;
+        float tile[4][256], rr[4][256], ri[4][256], ar[4][256], ai[4][256];
+        for (int tx = 1; tx + 1 < tilesX; tx += 2) {
+            const int ox = tx * MergeTileStride - MergeTileStride;
+            const int oy = ty * MergeTileStride - MergeTileStride;
+            load(0, ox, oy, tile);
+            forwardPair(tile[0], tile[1], rr[0], ri[0], rr[1], ri[1]);
+            forwardPair(tile[2], tile[3], rr[2], ri[2], rr[3], ri[3]);
+            double difference[4][NoiseSpectrum::Bands] = {}, sum[4][NoiseSpectrum::Bands] = {};
+            for (int z = 1; z <= alternates; ++z) {
+                const TileOffset offset = alignments[z - 1].at(tx, ty);
+                load(z, ox + offset.dx, oy + offset.dy, tile);
+                forwardPair(tile[0], tile[1], ar[0], ai[0], ar[1], ai[1]);
+                forwardPair(tile[2], tile[3], ar[2], ai[2], ar[3], ai[3]);
+                for (int p = 0; p < 4; ++p) {
+                    for (int i = 1; i < 256; ++i) {
+                        const float dr = rr[p][i] - ar[p][i], di = ri[p][i] - ai[p][i];
+                        const float sr = rr[p][i] + ar[p][i], si = ri[p][i] + ai[p][i];
+                        difference[p][tables.band[i]] += dr * dr + di * di;
+                        sum[p][tables.band[i]] += sr * sr + si * si;
+                    }
+                }
+            }
+            Sample sample;
+            sample.level = std::max(0, std::min(Levels - 1, int(levels[std::size_t(ty) * tilesX + tx] * Levels)));
+            for (int p = 0; p < 4; ++p) {
+                sample.total[p] = 0;
+                for (int b = 0; b < Bands; ++b) {
+                    sample.total[p] += float(difference[p][b]);
+                    const double scale = 1.0 / (2.0 * 256.0 * alternates * tables.bandSize[b]);
+                    sample.power[p][b] = float(difference[p][b] * scale);
+                    sample.sum[p][b] = float(sum[p][b] * scale);
+                }
+            }
+            perRow[index].push_back(sample);
+        }
+    });
+
+    // Per level and band: the mean of the tiles left in, without the top
+    // twentieth. Clipped tiles do not count:
+    // they have no noise, and are told apart by that (next to none of what
+    // the level's other tiles differ by).
+    const std::size_t enough = 24;
+    const float stillFactor = 1.5f;
+    std::vector<float> values;
+    auto estimate = [&](const NoiseSpectrum *first, NoiseSpectrum *result) {
+        bool known[4][NoiseSpectrum::Levels][NoiseSpectrum::Bands] = {};
+        int knownCount = 0;
+        NoiseSpectrum &spectrum = *result;
+        for (int p = 0; p < 4; ++p) {
+            for (int l = 0; l < Levels; ++l) {
+                values.clear();
+                for (const std::vector<Sample> &row : perRow)
+                    for (const Sample &sample : row)
+                        if (sample.level == l) values.push_back(sample.total[p]);
+                if (values.size() < enough) continue;
+                std::nth_element(values.begin(), values.begin() + values.size() * 3 / 4, values.end());
+                const float clipped = 0.05f * values[values.size() * 3 / 4];
+                for (int b = 0; b < Bands; ++b) {
+                    values.clear();
+                    for (const std::vector<Sample> &row : perRow)
+                        for (const Sample &sample : row)
+                            if (sample.level == l && sample.total[p] >= clipped
+                                    && sample.sum[p][b] <= stillFactor * (first ? first->power[p][l][b] : sample.power[p][b]))
+                                values.push_back(sample.power[p][b]);
+                    if (values.size() < enough) continue;
+                    std::sort(values.begin(), values.end());
+                    const std::size_t kept = values.size() - values.size() / 20;
+                    double total = 0;
+                    for (std::size_t i = 0; i < kept; ++i) total += values[i];
+                    spectrum.power[p][l][b] = float(total / kept);
+                    known[p][l][b] = true;
+                    ++knownCount;
+                }
+            }
+        }
+        // Too little held still to tell.
+        if (knownCount < 4 * Bands) return false;
+
+        // The gaps (a brightness the scene has little of, a band its detail
+        // fills): from the nearest level that has the band, scaled by the bands
+        // both have; a band no level has, from the next one that is there.
+        for (int p = 0; p < 4; ++p) {
+            bool filled[NoiseSpectrum::Levels][NoiseSpectrum::Bands] = {};
+            for (int l = 0; l < Levels; ++l) {
+                for (int b = 0; b < Bands; ++b) {
+                    if (known[p][l][b]) continue;
+                    for (int distance = 1; distance < Levels && !filled[l][b]; ++distance) {
+                        for (int side = -1; side <= 1 && !filled[l][b]; side += 2) {
+                            const int other = l + side * distance;
+                            if (other < 0 || other >= Levels || !known[p][other][b]) continue;
+                            double mine = 0, theirs = 0;
+                            for (int k = 0; k < Bands; ++k) {
+                                if (!known[p][l][k] || !known[p][other][k]) continue;
+                                mine += spectrum.power[p][l][k];
+                                theirs += spectrum.power[p][other][k];
+                            }
+                            const double scale = theirs > 0 && mine > 0 ? mine / theirs : 1.0;
+                            spectrum.power[p][l][b] = float(spectrum.power[p][other][b] * scale);
+                            filled[l][b] = true;
+                        }
+                    }
+                }
+            }
+            for (int l = 0; l < Levels; ++l) {
+                for (int b = 0; b < Bands; ++b) {
+                    if (known[p][l][b] || filled[l][b]) continue;
+                    for (int distance = 1; distance < Bands; ++distance) {
+                        const int above = b + distance, below = b - distance;
+                        const int other = above < Bands && (known[p][l][above] || filled[l][above]) ? above
+                                : below >= 0 && (known[p][l][below] || filled[l][below]) ? below : -1;
+                        if (other < 0) continue;
+                        spectrum.power[p][l][b] = spectrum.power[p][l][other];
+                        break;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+    NoiseSpectrum first;
+    if (!estimate(nullptr, &first) || !estimate(&first, &spectrum)) return NoiseSpectrum();
+    spectrum.valid = true;
+    return spectrum;
+}
+
 } // namespace
+
+std::vector<float> tileLevels(const std::vector<float> &image, int width, int height)
+{
+    const int tilesX = mergeTileCount(width), tilesY = mergeTileCount(height);
+    std::vector<float> levels(std::size_t(tilesX) * tilesY, 0.0f);
+    if (image.size() < std::size_t(width) * height) return levels;
+    parallelFor(0, tilesY, [&](int ty) {
+        for (int tx = 0; tx < tilesX; ++tx) {
+            double sum = 0;
+            for (int y = 0; y < MergeTileSize; ++y) {
+                const float *row = &image[std::size_t(reflect(ty * MergeTileStride - MergeTileStride + y, height)) * width];
+                for (int x = 0; x < MergeTileSize; ++x)
+                    sum += row[reflect(tx * MergeTileStride - MergeTileStride + x, width)];
+            }
+            levels[std::size_t(ty) * tilesX + tx] = float(sum / (MergeTileSize * MergeTileSize));
+        }
+    });
+    return levels;
+}
+
+NoiseSpectrum measureNoiseSpectrum(const std::vector<const Planes *> &frames,
+                                   const std::vector<Alignment> &alignments, const std::vector<float> &levels)
+{
+    if (frames.empty() || !frames[0]) return NoiseSpectrum();
+    const int width = frames[0]->width, height = frames[0]->height;
+    for (const Planes *frame : frames)
+        if (!frame || frame->width != width || frame->height != height) return NoiseSpectrum();
+    auto load = [&](int z, int originX, int originY, float (*tiles)[256]) {
+        for (int p = 0; p < 4; ++p) loadTile(frames[z]->phase[p], width, height, originX, originY, tiles[p]);
+    };
+    return measureSpectrum(width, height, int(frames.size()), load, alignments, levels);
+}
 
 std::vector<float> shakeBlurExcess(const std::vector<double> &blurPx)
 {
@@ -3327,11 +3560,26 @@ RgbImage renderYuvBurst(const std::vector<const YuvFrame *> &frames, const YuvOp
         if (!(lumaNoise.meanVariance(0.2) > 0)) lumaNoise = flatNoise(planes);
     }
     const NoiseModel chromaNoise = flatNoise(planesOf(reference, false));
+    // A burst shows its own noise, which those two estimates get wrong for
+    // processed frames (NoiseSpectrum): in an ultrawide burst the luma noise
+    // of the mid-tones was 1.7x the fit and the chroma noise 3x the
+    // estimate, most of it in blotches several pixels wide, so the picture
+    // came out as grainy as a plain average of the frames. Chroma noise
+    // goes by the luma's brightness too.
+    const std::vector<float> levels = tileLevels(referenceGray, hw, hh);
+    NoiseSpectrum lumaSpectrum, chromaSpectrum;
+    if (count > 1) {
+        lumaSpectrum = measureSpectrum(hw, hh, count, loader(true), alignments, levels);
+        chromaSpectrum = measureSpectrum(hw, hh, count, loader(false), alignments, levels);
+    }
+    auto lumaVariance = [&](double level) {
+        return lumaSpectrum.valid ? lumaSpectrum.variance(level) : lumaNoise.meanVariance(level);
+    };
     // Judged after the expected merge (some frames are rejected for motion)
     // and after the shadow lift of an underexposed burst (gamma domain).
     const double brightness = std::isfinite(options.brightness) ? std::max(1.0, std::min(4.0, options.brightness)) : 1.0;
     const double effectiveFrames = 1.0 + (count - 1) * 0.6;
-    const double shadowSigma = std::sqrt(lumaNoise.meanVariance(0.15) / effectiveFrames)
+    const double shadowSigma = std::sqrt(lumaVariance(0.15) / effectiveFrames)
             * std::pow(brightness, 1 / 2.2);
     const double severity = std::max(0.0, std::min(1.0, (shadowSigma - 0.003) / 0.012));
     MergeOptions lumaOptions;
@@ -3343,6 +3591,14 @@ RgbImage renderYuvBurst(const std::vector<const YuvFrame *> &frames, const YuvOp
     chromaOptions.spatialStrength = 3.0 * std::max(0.0, options.spatialDenoise);
     chromaOptions.spatialFloor = 0.6;
     chromaOptions.spatialPilot = 2.5;
+    if (lumaSpectrum.valid) {
+        lumaOptions.spectrum = &lumaSpectrum;
+        lumaOptions.tileLevel = &levels;
+    }
+    if (chromaSpectrum.valid) {
+        chromaOptions.spectrum = &chromaSpectrum;
+        chromaOptions.tileLevel = &levels;
+    }
     MergeStats mergeStats;
     const Planes mergedLuma = mergeFrames(hw, hh, 1.0f, count, loader(true), alignments, lumaNoise,
                                           lumaOptions, &mergeStats);
@@ -3516,8 +3772,12 @@ RgbImage renderYuvBurst(const std::vector<const YuvFrame *> &frames, const YuvOp
         vFull = Raisr::resize(crop(vFull.data.data()), outWidth, outHeight);
     }
 
-    const double mergedSigma = std::sqrt(lumaNoise.meanVariance(0.3) / (1.0 + (count - 1) * (1.0 - mergeStats.rejection)));
-    const double liftedSigma = mergedSigma * std::pow(brightness, 1 / 2.2);
+    const double mergedSigma = std::sqrt(lumaVariance(0.3) / (1.0 + (count - 1) * (1.0 - mergeStats.rejection)));
+    // What clarity and sharpening below have to stay clear of. With the
+    // measured noise the spatial step has taken most of it out: a fifth was
+    // left on a plain wall of the ultrawide burst, more inside detail. (The
+    // fitted estimate stays as it is: it was that much too low.)
+    const double liftedSigma = mergedSigma * std::pow(brightness, 1 / 2.2) * (lumaSpectrum.valid ? 0.35 : 1.0);
 
     // Tone refinements, as for RAW: black and white points on the luma,
     // colour kept in proportion where shadows darken, a little more
@@ -3678,8 +3938,9 @@ RgbImage renderYuvBurst(const std::vector<const YuvFrame *> &frames, const YuvOp
     lap(2);
     if (stats) {
         stats->rejection = mergeStats.rejection;
-        stats->lumaNoise = std::sqrt(lumaNoise.meanVariance(0.3));
-        stats->chromaNoise = std::sqrt(chromaNoise.meanVariance(0.5));
+        stats->lumaNoise = std::sqrt(lumaVariance(0.3));
+        stats->chromaNoise = std::sqrt(chromaSpectrum.valid ? chromaSpectrum.variance(0.3)
+                                                            : chromaNoise.meanVariance(0.5));
         stats->severity = severity;
     }
     return output;

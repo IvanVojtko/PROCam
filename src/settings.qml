@@ -47,7 +47,7 @@ SettingsBase {
                                                  "camera2CaptureFormat": "jpeg",
                                                  "rawCaptureSpeedMode": "balanced",
                                                  "rawCaptureSize": "4096x3072",
-                                                 "rawCaptureFocusMode": "auto",
+                                                 "rawCaptureFocusMode": "continuous",
                                                  "rawCaptureFocusDistance": "0",
                                                  "rawCaptureTimeout": 30,
                                                  "rawCaptureFocusTimeout": 3,
@@ -223,7 +223,7 @@ SettingsBase {
         property int advancedRawCaptureAperture: 0
         property string advancedRawCaptureFocusFailure: "capture"
         property string advancedRawCaptureSpeedMode: "balanced"
-        property string advancedRawCaptureFocusMode: "auto"
+        property string advancedRawCaptureFocusMode: "continuous"
         property string advancedRawCaptureFocusDistance: "0"
         property int advancedRawCaptureTimeout: 30
         property int advancedRawCaptureFocusTimeout: 3
@@ -284,7 +284,7 @@ SettingsBase {
             property string camera2CaptureFormat: "jpeg"
             property string rawCaptureSpeedMode: "balanced"
             property string rawCaptureSize: "4096x3072"
-            property string rawCaptureFocusMode: "auto"
+            property string rawCaptureFocusMode: "continuous"
             property string rawCaptureFocusDistance: "0"
             property int rawCaptureTimeout: 30
             property int rawCaptureFocusTimeout: 3
@@ -377,6 +377,10 @@ SettingsBase {
         var defaults = {}
         for (var property in settingsDefaults) defaults[property] = settingsDefaults[property]
         defaults.rawCaptureScene = "hdr"
+        // Normal mode focuses by itself, all the time (a tap picks the
+        // spot). "auto" is one scan per photo, Pro's choice; a camera
+        // without continuous autofocus falls back to it below.
+        defaults.rawCaptureFocusMode = "continuous"
         // Normal mode renders every photo with ProCam's own pipeline: HDR
         // merges a burst, HDR off renders one RAW frame. A device profile can
         // still ask for the HAL's JPEG.
