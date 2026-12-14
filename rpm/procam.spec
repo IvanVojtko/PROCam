@@ -113,6 +113,7 @@ fi
 %license licenses/quirc-ISC.txt
 %{_datadir}/applications/procam.desktop
 %{_datadir}/icons/hicolor/500x500/apps/procam-sfos.png
+%{_datadir}/icons/hicolor/172x172/apps/procam-sfos.png
 %dir %{_datadir}/procam
 %{_datadir}/procam/camera.qml
 %{_datadir}/procam/pages

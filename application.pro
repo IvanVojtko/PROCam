@@ -20,7 +20,7 @@ OTHER_FILES += \
         pages/*.qml \
         pages/gallery/*.qml \
         icons/procam-sfos.png \
-        icons/procam-sfos-172.png \
+        icons/172x172/procam-sfos.png \
         dconf/00-procam.txt
 
 target.path = $$TARGETPATH
@@ -33,7 +33,7 @@ icons500.path = /usr/share/icons/hicolor/500x500/apps
 icons500.files = icons/procam-sfos.png
 
 icons172.path = /usr/share/icons/hicolor/172x172/apps
-icons172.files = icons/procam-sfos-172.png
+icons172.files = icons/172x172/procam-sfos.png
 
 DEPLOYMENT_PATH = /usr/share/$$TARGET
 DEFINES *= DEPLOYMENT_PATH=\"\\\"\"$${DEPLOYMENT_PATH}/\"\\\"\"
