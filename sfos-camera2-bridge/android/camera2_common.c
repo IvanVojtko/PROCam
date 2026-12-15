@@ -13,6 +13,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -593,4 +594,55 @@ void sfos_camera2_active_physical_id(const ACameraMetadata *metadata, char *out,
     const size_t count = entry.count < capacity ? entry.count : capacity - 1;
     memcpy(out, entry.data.u8, count);
     out[count] = '\0';
+}
+
+/* MediaTek slow motion (SMVR): the modes a camera lists, as int32
+ * quadruples of width, height, frames per second and batch size. */
+#define MTK_SMVR_AVAILABLE_SMVR_MODES ((uint32_t)0x800f0001)
+#define MTK_SLOW_MOTION_SUPPORT_PROPERTY "ro.vendor.mtk_slow_motion_support"
+/* The camera service enters its slow-motion pipeline for sessions that
+ * carry MTK_SMVR_FEATURE_SMVR_MODE (0x800f0000) with two values, but it then
+ * wants requests in batches, as a constrained high-speed session sends
+ * them: a plain repeating request stalled after a frame or two on the Jolla
+ * Phone 2. With this property it runs the same pipeline frame by frame, at
+ * the rate of the AE target range (60 and 120 fps measured there). */
+#define MTK_SMVR_BATCH_ENABLE_PROPERTY "vendor.debug.smvrb.enable"
+
+int sfos_camera2_high_speed_video_fps(const ACameraMetadata *metadata, int width, int height)
+{
+    char supported[PROP_VALUE_MAX] = "";
+    ACameraMetadata_const_entry entry;
+    if (!metadata || __system_property_get(MTK_SLOW_MOTION_SUPPORT_PROPERTY, supported) <= 0 ||
+            strcmp(supported, "1") != 0 ||
+            ACameraMetadata_getConstEntry(metadata, MTK_SMVR_AVAILABLE_SMVR_MODES,
+                                          &entry) != ACAMERA_OK ||
+            entry.type != ACAMERA_TYPE_INT32 || entry.count < 4 || entry.count % 4 != 0) {
+        return 0;
+    }
+    int fps = 0;
+    for (uint32_t index = 0; index + 3 < entry.count; index += 4) {
+        const int32_t rate = entry.data.i32[index + 2];
+        if (entry.data.i32[index] == width && entry.data.i32[index + 1] == height &&
+                rate > fps && rate <= 960) {
+            fps = rate;
+        }
+    }
+    return fps;
+}
+
+bool sfos_camera2_high_speed_video_begin(void)
+{
+    char value[PROP_VALUE_MAX] = "";
+    __system_property_set(MTK_SMVR_BATCH_ENABLE_PROPERTY, "1");
+    __system_property_get(MTK_SMVR_BATCH_ENABLE_PROPERTY, value);
+    return strcmp(value, "1") == 0;
+}
+
+void sfos_camera2_high_speed_video_end(void)
+{
+    char value[PROP_VALUE_MAX] = "";
+    if (__system_property_get(MTK_SMVR_BATCH_ENABLE_PROPERTY, value) > 0 &&
+            strcmp(value, "0") != 0) {
+        __system_property_set(MTK_SMVR_BATCH_ENABLE_PROPERTY, "");
+    }
 }

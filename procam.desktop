@@ -14,4 +14,4 @@ Comment=ProCam
 ApplicationName=procam
 OrganizationName=com.procam
 DataDirectory=procam
-Permissions=Camera;Audio;Microphone;Pictures;Videos;MediaIndexing;Location;Privileged;Ambience;RemovableMedia
+Permissions=Camera;Audio;Microphone;Pictures;Videos;MediaIndexing;Location;Privileged;Ambience;RemovableMedia;Connman

@@ -534,6 +534,23 @@ static void append_video_capabilities(struct json_writer *writer,
                          entry.data.i32[index + 4]);
         }
     }
+    /* Vendor slow-motion modes (MediaTek SMVR), which the bridge's video
+     * sessions can use for 60 fps and slow motion: width, height and the
+     * highest frame rate. */
+    json_appendf(writer, "],\"vendor_high_speed\":[");
+    {
+        static const int sizes[][2] = { { 1280, 720 }, { 1920, 1080 }, { 2560, 1440 },
+                                        { 3840, 2160 } };
+        bool first_mode = true;
+        for (size_t index = 0; index < sizeof(sizes) / sizeof(sizes[0]); ++index) {
+            const int fps = sfos_camera2_high_speed_video_fps(metadata, sizes[index][0],
+                                                              sizes[index][1]);
+            if (fps <= 30) continue;
+            json_appendf(writer, "%s{\"width\":%d,\"height\":%d,\"fps\":%d}",
+                         first_mode ? "" : ",", sizes[index][0], sizes[index][1], fps);
+            first_mode = false;
+        }
+    }
     json_appendf(writer, "],\"max_fps\":[");
     bool first = true;
     if (ACameraMetadata_getConstEntry(

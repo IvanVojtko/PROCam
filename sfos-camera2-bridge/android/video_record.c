@@ -131,12 +131,45 @@ SFOS_CAMERA2_EXPORT void sfos_camera2_record_set_vendor(const int32_t *tags,
     g_force_fps = force_fps;
 }
 
+/* Slow motion: the playback rate of the files (recorder_config). Set
+ * before the recording or the viewfinder session starts; 0 for none. */
+static int g_playback_fps;
+
+SFOS_CAMERA2_EXPORT void sfos_camera2_record_set_playback_fps(int fps)
+{
+    g_playback_fps = fps > 0 ? fps : 0;
+}
+
+int sfos_camera2_video_playback_fps(void)
+{
+    return g_playback_fps;
+}
+
 int sfos_camera2_vendor_video_settings(const int32_t **tags, const int32_t **values,
                                        bool *force_fps)
 {
     *tags = g_vendor_tags;
     *values = g_vendor_values;
     *force_fps = g_force_fps != 0;
+    return g_vendor_count;
+}
+
+int sfos_camera2_apply_vendor_video_settings(ACaptureRequest *request, bool log)
+{
+    /* A tag given several times in a row is one setting with that many
+     * values (MediaTek's slow-motion switch is a pair). */
+    for (int i = 0; request && i < g_vendor_count;) {
+        int count = 1;
+        while (i + count < g_vendor_count && g_vendor_tags[i + count] == g_vendor_tags[i]) ++count;
+        const camera_status_t set = ACaptureRequest_setEntry_i32(
+            request, (uint32_t)g_vendor_tags[i], (uint32_t)count, &g_vendor_values[i]);
+        if (log) {
+            fprintf(stderr, "vendor setting 0x%08x=%d (%d value%s) status=%d\n",
+                    (uint32_t)g_vendor_tags[i], g_vendor_values[i], count, count > 1 ? "s" : "",
+                    set);
+        }
+        i += count;
+    }
     return g_vendor_count;
 }
 
@@ -230,10 +263,12 @@ int sfos_camera2_record_video(const char *camera_id, int width, int height,
     ACaptureSessionOutputContainer *container = NULL;
     ACaptureRequest *request = NULL;
     ACameraCaptureSession *session = NULL;
+    bool high_speed = false, high_speed_switch = false;
     const struct recorder_config config = {
         .width = width,
         .height = height,
         .fps = fps,
+        .playback_fps = g_playback_fps,
         .bitrate = bitrate,
         .hevc = hevc,
         .audio_sample_rate = audio_sample_rate,
@@ -259,8 +294,14 @@ int sfos_camera2_record_video(const char *camera_id, int width, int height,
         stage = "video_size";
         goto cleanup;
     }
+    sfos_camera2_high_speed_video_end();
     if (!sfos_camera2_video_fps_range(characteristics, fps, fps_range)) {
-        if (!g_force_fps) {
+        /* Above the standard ranges: the camera's slow-motion pipeline. */
+        high_speed = (sfos_camera2_high_speed_video_fps(characteristics, width, height) >= fps ||
+                      g_force_fps) && sfos_camera2_high_speed_video_begin();
+        high_speed_switch = high_speed;
+        if (!high_speed) sfos_camera2_high_speed_video_end();
+        if (!high_speed && !g_force_fps) {
             result_code = VIDEO_INVALID_ARGUMENT;
             stage = "fps_range";
             goto cleanup;
@@ -314,12 +355,7 @@ int sfos_camera2_record_video(const char *camera_id, int width, int height,
         sfos_camera2_set_request_u8(request, ACAMERA_CONTROL_AF_MODE,
                                     ACAMERA_CONTROL_AF_MODE_CONTINUOUS_VIDEO);
     }
-    for (int i = 0; i < g_vendor_count; ++i) {
-        const camera_status_t set = ACaptureRequest_setEntry_i32(
-            request, (uint32_t)g_vendor_tags[i], 1, &g_vendor_values[i]);
-        fprintf(stderr, "vendor setting 0x%08x=%d status=%d\n", (uint32_t)g_vendor_tags[i],
-                g_vendor_values[i], set);
-    }
+    sfos_camera2_apply_vendor_video_settings(request, true);
     ACameraCaptureSession_stateCallbacks session_callbacks = {
         .context = &context,
         .onClosed = NULL,
@@ -383,6 +419,11 @@ int sfos_camera2_record_video(const char *camera_id, int width, int height,
         const int64_t deadline = sfos_camera2_now_ms() + duration_ms;
         while (code == 0 && sfos_camera2_now_ms() < deadline &&
                 atomic_load(&context.status.device_error) == 0) {
+            /* The camera service reads the switch until the first frame. */
+            if (high_speed_switch && atomic_load(&context.camera_frames) > 0) {
+                sfos_camera2_high_speed_video_end();
+                high_speed_switch = false;
+            }
             code = recorder_poll(recorder, &stage);
             sfos_camera2_sleep_10_ms();
         }
@@ -415,6 +456,7 @@ int sfos_camera2_record_video(const char *camera_id, int width, int height,
     }
 
 cleanup:
+    if (high_speed_switch) sfos_camera2_high_speed_video_end();
     if (session) {
         ACameraCaptureSession_stopRepeating(session);
         ACameraCaptureSession_close(session);
@@ -440,12 +482,13 @@ cleanup:
             - atomic_load(&context.first_timestamp_ns);
     int used = snprintf(out, out_size,
              "{\"status\":\"%s\",\"stage\":\"%s\",\"code\":%d,\"media_status\":%d,"
-             "\"fps_range\":[%d,%d],\"stabilization_requested\":%s,"
+             "\"fps_range\":[%d,%d],\"high_speed\":%s,\"stabilization_requested\":%s,"
              "\"stabilization_supported\":%s,\"stabilization_result\":%d,"
              "\"camera_frames\":%d,\"camera_fps\":%.2f,\"last_exposure_ns\":%lld,"
              "\"last_iso\":%d,\"session_ms\":%lld,\"files\":[",
              result_code == 0 ? "ok" : "error", stage, result_code, media_status,
-             fps_range[0], fps_range[1], stabilization ? "true" : "false",
+             fps_range[0], fps_range[1], high_speed ? "true" : "false",
+             stabilization ? "true" : "false",
              stabilization_supported ? "true" : "false",
              atomic_load(&context.stabilization_result), camera_frames,
              span_ns > 0 && camera_frames > 1 ? (camera_frames - 1) * 1e9 / span_ns : 0.0,

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 // SceneScan on rendered scenes: a QR code seen at an angle in uneven light,
+// the same code drawn the way Samsung's "share Wi-Fi" screen draws codes
+// (round finder patterns, dots, a logo in the middle),
 // a page on a textured desk, a printed box that must not count as a page,
 // and a page photographed through a pinhole camera turned back into a flat
 // A4 rectangle.
@@ -162,6 +164,67 @@ static void qrCode()
     CHECK(SceneScan::findQrCodes(view(empty)).empty());
 }
 
+// Round finder patterns and dots instead of squares, with a round logo in
+// the middle: quirc cannot orient round patterns on its own.
+static void roundQrCode()
+{
+    const int modules = int(sizeof(QrModules) / sizeof(QrModules[0]));
+    const int unit = 16;
+    QImage code((modules + 8) * unit, (modules + 8) * unit, QImage::Format_RGB32);
+    code.fill(qRgb(240, 236, 240));
+    {
+        QPainter painter(&code);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(25, 25, 25));
+        auto inFinder = [&](int x, int y) {
+            return (x < 7 && y < 7) || (x >= modules - 7 && y < 7) || (x < 7 && y >= modules - 7);
+        };
+        for (int y = 0; y < modules; ++y)
+            for (int x = 0; x < modules; ++x)
+                if (QrModules[y][x] == '#' && !inFinder(x, y))
+                    painter.drawEllipse(QPointF((x + 4.5) * unit, (y + 4.5) * unit), 0.36 * unit, 0.36 * unit);
+        const QPointF finders[3] = {{7.5, 7.5}, {modules + 0.5, 7.5}, {7.5, modules + 0.5}};
+        for (const QPointF &f : finders) {
+            const QPointF centre = f * unit;
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(QColor(25, 25, 25), 0.8 * unit));
+            painter.drawEllipse(centre, 3.1 * unit, 3.1 * unit);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(25, 25, 25));
+            painter.drawEllipse(centre, 1.4 * unit, 1.4 * unit);
+        }
+        painter.setBrush(QColor(40, 110, 230));
+        painter.drawEllipse(QPointF((modules + 8) * unit / 2.0, (modules + 8) * unit / 2.0), 1.6 * unit, 1.6 * unit);
+    }
+    for (int variant = 0; variant < 4; ++variant) {
+        QImage scene = desk(1440, 1080, 60, 30 + variant);
+        QPainter painter(&scene);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        // Turned, and seen a little from one side (a screen held in front).
+        const double side = 260 + 160 * variant, cx = 720, cy = 540;
+        const double angle = (-35 + 30 * variant) * 3.14159265 / 180;
+        SceneScan::Quad quad;
+        const double half[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+        for (int i = 0; i < 4; ++i) {
+            const double shrink = i == 1 || i == 2 ? 0.95 : 1.0;
+            const double x = half[i][0] * side / 2, y = half[i][1] * side / 2 * shrink;
+            quad[i] = QPointF(cx + x * std::cos(angle) - y * std::sin(angle),
+                              cy + x * std::sin(angle) + y * std::cos(angle));
+        }
+        painter.setTransform(rectToQuad(QRectF(0, 0, code.width(), code.height()), quad));
+        painter.drawImage(0, 0, code);
+        painter.end();
+        const QImage gray = scene.convertToFormat(QImage::Format_Grayscale8);
+        const std::vector<SceneScan::QrCode> codes = SceneScan::findQrCodes(view(gray));
+        CHECK(codes.size() == 1);
+        if (codes.size() == 1)
+            CHECK(codes[0].text == QStringLiteral("https://example.org/menu?table=12"));
+        else
+            std::fprintf(stderr, "round QR variant %d: %d codes\n", variant, int(codes.size()));
+    }
+}
+
 static void documentOnDesk()
 {
     const QSizeF page(210, 297);
@@ -308,7 +371,7 @@ static void paperWhitened()
         }
     }
     CHECK(worstTint <= 6);
-    CHECK(lowest >= 238 && highest <= 253);
+    CHECK(lowest >= 250); // pure white, or as good as
     // Print and the dark picture keep their weight.
     CHECK(qGray(white.pixel(int(0.1 * width), int(0.055 * height))) < 110);
     CHECK(qGray(white.pixel(200, 1000)) < 130);
@@ -330,6 +393,138 @@ static void paperWhitened()
     const QImage untouched = SceneScan::whitenedPaper(photo, &share);
     CHECK(share < SceneScan::PaperShare);
     CHECK(untouched == photo);
+}
+
+// A page as a phone photographs it by a window: blue light that the
+// camera's tone curve bends differently in each channel, the other side's
+// print showing through, a blue stamp and a picture on it. As a scanner
+// shows it: white paper, black print without a tint, no show-through, the
+// stamp still blue, the picture with its tones.
+static QImage photographedPage(bool blueLight, bool blueInkOnly, QPoint *picture)
+{
+    const int width = 1200, height = 1700, scale = 2;
+    QImage large(width * scale, height * scale, QImage::Format_RGB32);
+    large.fill(qRgb(236, 236, 236));
+    {
+        QPainter painter(&large);
+        painter.scale(scale, scale);
+        painter.setPen(Qt::NoPen);
+        // Show-through: broad bands and lines a little darker than the paper.
+        painter.setBrush(QColor(222, 224, 226));
+        for (int y = 150; y < 1500; y += 300)
+            painter.drawRect(QRectF(60, y, 1080, 40));
+        painter.setBrush(QColor(216, 219, 222));
+        for (int y = 230; y < 1500; y += 37)
+            painter.drawRect(QRectF(140.3, y + 0.4, 700, 4.3));
+        // Print: lines of "text" (thin bars) and a heavy heading.
+        const QColor ink = blueInkOnly ? QColor(35, 55, 150) : QColor(38, 38, 38);
+        painter.setBrush(ink);
+        for (int y = 200; y < 1150; y += 31) {
+            for (int x = 100; x < 1050; x += 23)
+                painter.drawRect(QRectF(x + 0.3, y + 0.6, 13.5, 6.4));
+        }
+        painter.drawRect(QRectF(100.5, 90.5, 500, 34));
+        // A stamp in blue ink, lighter than the print.
+        painter.setBrush(QColor(70, 120, 215));
+        for (int i = 0; i < 12; ++i)
+            painter.drawRect(QRectF(700.4 + i * 21, 60.7, 12.2, 60));
+        // A picture: every tone from dark to nearly paper white, in colour.
+        const QRect frame(820, 1250, 300, 300);
+        if (picture) *picture = frame.topLeft();
+        for (int x = 0; x < frame.width(); ++x) {
+            const int tone = 20 + x * 210 / frame.width();
+            painter.fillRect(QRect(frame.left() + x, frame.top(), 1, frame.height()),
+                             QColor(tone, qMin(255, tone * 9 / 10 + 10), tone * 7 / 10));
+        }
+    }
+    // The lens: every edge a few pixels wide.
+    QImage page = large.scaled(width / 2, height / 2, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+            .scaled(width, height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+            .convertToFormat(QImage::Format_RGB32);
+    // The light (linear), then the camera: its contrast curve on the encoded
+    // values, the brightest channel into the clip.
+    const double light[3] = { blueLight ? 0.26 : 0.8, blueLight ? 0.55 : 0.82, blueLight ? 1.25 : 0.8 };
+    std::mt19937 random(7);
+    std::normal_distribution<double> noise(0, 1.2);
+    for (int y = 0; y < height; ++y) {
+        QRgb *line = reinterpret_cast<QRgb *>(page.scanLine(y));
+        for (int x = 0; x < width; ++x) {
+            const double fall = 1.0 - 0.25 * y / height;
+            int out[3];
+            const int in[3] = { qRed(line[x]), qGreen(line[x]), qBlue(line[x]) };
+            for (int k = 0; k < 3; ++k) {
+                const double linear = std::pow(in[k] / 255.0, 2.2) * light[k] * fall;
+                double v = std::pow(std::min(1.0, linear), 1 / 2.2);
+                v += 0.6 * (v * v * (3 - 2 * v) - v); // more contrast in the middle
+                out[k] = qBound(0, int(std::lround(v * 255 + noise(random))), 255);
+            }
+            line[x] = qRgb(out[0], out[1], out[2]);
+        }
+    }
+    return page;
+}
+
+static void pageCleaned()
+{
+    QPoint picture;
+    const QImage photo = photographedPage(true, false, &picture);
+    double share = 0, white = 0, black = 0;
+    const QImage clean = SceneScan::whitenedPaper(photo, &share, &white, &black);
+    CHECK(share > 0.6);
+    CHECK(white > 0.71 && white < 0.91 && black > 0.019 && black < 0.121);
+    if (qgetenv("SCENESCAN_VERBOSE") == "1") {
+        photo.save(QStringLiteral("/tmp/scenescan-page-photo.png"));
+        clean.save(QStringLiteral("/tmp/scenescan-page-clean.png"));
+        std::printf("page: share %.2f white %.2f black %.2f\n", share, white, black);
+    }
+    auto tint = [](QRgb c) { return std::max(std::abs(qRed(c) - qGreen(c)), std::abs(qBlue(c) - qGreen(c))); };
+    // Paper, a show-through band and a show-through line: all white.
+    for (const QPoint &at : {QPoint(600, 40), QPoint(1100, 170), QPoint(950, 470), QPoint(900, 232), QPoint(500, 1420)})
+        CHECK(qGray(clean.pixel(at)) >= 250);
+    // The heading: black, and without a tint.
+    const QRgb heading = clean.pixel(350, 107);
+    CHECK(qGray(heading) < 50);
+    CHECK(tint(heading) <= 20);
+    // Along the print's soft edges no tint either: the worst of the
+    // half-dark pixels around the heading and in the lines of text.
+    int worst = 0, halfDark = 0;
+    for (int y = 80; y < 400; ++y) {
+        for (int x = 90; x < 620; ++x) {
+            const QRgb c = clean.pixel(x, y);
+            if (qGray(c) > 70 && qGray(c) < 190) {
+                worst = std::max(worst, tint(c));
+                ++halfDark;
+            }
+        }
+    }
+    if (qgetenv("SCENESCAN_VERBOSE") == "1")
+        std::printf("page: edge pixels %d worst tint %d (photo heading %d %d %d)\n", halfDark, worst,
+                    qRed(photo.pixel(350, 107)), qGreen(photo.pixel(350, 107)), qBlue(photo.pixel(350, 107)));
+    CHECK(halfDark > 500);
+    CHECK(worst <= 40);
+    // The stamp is still blue and there.
+    const QRgb stamp = clean.pixel(706, 90);
+    CHECK(qBlue(stamp) - qRed(stamp) > 60);
+    CHECK(qGray(stamp) < 200);
+    // The picture keeps its tones: its light end is not paper, its dark end
+    // not black, and it rises steadily between them.
+    int last = -1;
+    bool rising = true;
+    for (int x = 20; x <= 280; x += 26) {
+        const int tone = qGray(clean.pixel(picture.x() + x, picture.y() + 150));
+        rising = rising && tone > last;
+        last = tone;
+    }
+    CHECK(rising);
+    CHECK(qGray(clean.pixel(picture.x() + 280, picture.y() + 150)) < 245);
+    CHECK(qGray(clean.pixel(picture.x() + 20, picture.y() + 150)) > 12);
+
+    // In neutral light, a page written in blue ink only stays blue.
+    const QImage blue = SceneScan::whitenedPaper(photographedPage(false, true, nullptr), &share);
+    CHECK(share > 0.6);
+    const QRgb written = blue.pixel(350, 107);
+    CHECK(qBlue(written) - qRed(written) > 60);
+    CHECK(qGray(blue.pixel(600, 40)) >= 250);
 }
 
 // Autofocus on a document goes to its print, not to the blank middle.
@@ -372,8 +567,10 @@ static void focusOnPrint()
 int main()
 {
     paperWhitened();
+    pageCleaned();
     focusOnPrint();
     qrCode();
+    roundQrCode();
     documentOnDesk();
     notADocument();
     pageFromPhoto();

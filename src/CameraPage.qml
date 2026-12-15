@@ -219,7 +219,10 @@ Page {
     }
 
     DisplayBlanking {
+        // ProCam's own (Camera2) recorder is not the QtMultimedia one: its
+        // state comes from the viewfinder.
         preventBlanking: (galleryLoader.item && galleryLoader.item.playing)
                          || captureView.camera.videoRecorder.recorderState == CameraRecorder.RecordingState
+                         || captureView._camera2Recording
     }
 }

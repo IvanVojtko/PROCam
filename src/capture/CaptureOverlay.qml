@@ -17,6 +17,7 @@ import Nemo.Ngf 1.0
 import com.procam.camera 1.0
 
 import "../settings"
+import "WifiQr.js" as WifiQr
 
 SettingsOverlay {
     id: settingsOverlay
@@ -262,9 +263,10 @@ SettingsOverlay {
         }
     }
 
-    // Video only: its taps set brightness, so focus is locked by long-press.
+    // Long-press locks focus (photo and video): it stays until the "AF
+    // locked" chip, the next tap or a camera change.
     onFocusLockRequested: {
-        if (captureView._captureOnFocus || !captureView._camera2VideoActive) return
+        if (captureView._captureOnFocus || !captureView._camera2PreviewActive) return
         var point = focusArea.mapFromItem(settingsOverlay, mouse.x, mouse.y)
         point.x = point.x / focusArea.width
         point.y = point.y / focusArea.height
@@ -326,11 +328,9 @@ SettingsOverlay {
             }
 
             if (focusPoint.x >= 0.0 && focusPoint.x <= 1.0 && focusPoint.y >= 0.0 && focusPoint.y <= 1.0) {
-                // ProCam's photo viewfinder: a tap locks focus there.
-                if (captureView._camera2ViewfinderActive)
-                    captureView.lockFocus(focusPoint)
-                else
-                    captureView.setFocusPoint(focusPoint)
+                // A tap focuses and meters there, then continuous focus takes
+                // over again (focusTimer); a long-press locks.
+                captureView.setFocusPoint(focusPoint)
             }
         } else if (camera.captureMode == Camera.CaptureVideo && !captureView.recording) {
             tapBrightness.videoPoint = Qt.point(mouse.x, mouse.y)
@@ -341,8 +341,11 @@ SettingsOverlay {
     shutter: CameraButton {
         id: captureButton
 
-        property bool canStopVideo: startRecordTimer.running
-                                    || camera.videoRecorder.recorderState == CameraRecorder.RecordingState
+        // Either recorder: ProCam's own (Camera2) one is not the
+        // QtMultimedia recorder, so its state comes from the viewfinder.
+        // Watching only the latter left the red "record" dot on the button
+        // for the whole recording.
+        property bool canStopVideo: startRecordTimer.running || captureView.recording
 
         z: settingsOverlay.inButtonLayout ? 1 : 0
         size: Theme.iconSizeMedium
@@ -386,6 +389,25 @@ SettingsOverlay {
                     : (camera.captureMode == Camera.CaptureVideo
                        ? "image://theme/icon-camera-video-shutter-on"
                        : "image://theme/icon-camera-shutter")
+        }
+
+        // Recording: a red ring pulses around the stop button, in step with
+        // the dot next to the elapsed time.
+        Rectangle {
+            anchors.centerIn: captureButton.icon
+            width: captureButton.icon.width + 2 * Theme.paddingMedium
+            height: width
+            radius: width / 2
+            color: "transparent"
+            border.width: Math.max(4, Math.round(Theme.paddingSmall * 0.75))
+            border.color: "#ff3b30"
+            visible: captureView.recording
+            SequentialAnimation on opacity {
+                running: captureView.recording
+                loops: Animation.Infinite
+                NumberAnimation { to: 0.3; duration: 600 }
+                NumberAnimation { to: 1.0; duration: 600 }
+            }
         }
 
         Label {
@@ -801,8 +823,8 @@ SettingsOverlay {
     }
 
     // A QR code in the viewfinder: its link (or text) in a chip under it.
-    // A tap opens a web link in the browser and shows anything else (with
-    // Copy); nothing opens without that tap.
+    // A tap opens a web link in the browser, a Wi-Fi code's page (Connect)
+    // or shows anything else (with Copy); nothing opens without that tap.
     MouseArea {
         id: qrChip
 
@@ -810,6 +832,8 @@ SettingsOverlay {
                                           ? captureView.camera2Viewfinder : null
         readonly property string code: viewfinder ? viewfinder.qrCode : ""
         readonly property bool webLink: /^https?:\/\/[^\s]+$/i.test(code)
+        // A Wi-Fi network code of the shown text (kept while fading out).
+        readonly property var wifi: WifiQr.parse(shownCode)
         // The code's place in this item.
         readonly property rect codeRect: {
             if (!viewfinder || code === "") return Qt.rect(0, 0, 0, 0)
@@ -825,6 +849,8 @@ SettingsOverlay {
         onCodeChanged: if (code !== "") shownCode = code
 
         function label(text) {
+            if (wifi)
+                return wifi.ssid
             if (/^https?:\/\//i.test(text))
                 return text.replace(/^https?:\/\/(www\.)?/i, "").replace(/\/$/, "")
             return text.split("\n")[0]
@@ -851,9 +877,14 @@ SettingsOverlay {
         Behavior on opacity { FadeAnimation { duration: 150 } }
 
         onClicked: {
-            extensions.logCaptureEvent("qr opened link=" + webLink)
+            extensions.logCaptureEvent("qr opened link=" + webLink + " wifi=" + (wifi ? wifi.kind : "no"))
             if (webLink)
                 Qt.openUrlExternally(shownCode)
+            else if (wifi)
+                pageStack.push(Qt.resolvedUrl("../settings/WifiQrPage.qml"), {
+                    network: wifi,
+                    log: function(text) { extensions.logCaptureEvent(text) }
+                })
             else
                 pageStack.push(Qt.resolvedUrl("../settings/QrPage.qml"), { text: shownCode })
         }
@@ -878,7 +909,7 @@ SettingsOverlay {
                 width: Theme.iconSizeSmall
                 height: width
                 sourceSize: Qt.size(width, height)
-                source: "image://theme/icon-camera-qr"
+                source: qrChip.wifi ? "image://theme/icon-m-wlan" : "image://theme/icon-camera-qr"
             }
             Label {
                 anchors.verticalCenter: parent.verticalCenter

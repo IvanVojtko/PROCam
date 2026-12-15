@@ -6,7 +6,7 @@
 
 Name:       procam
 Summary:    Computational photography camera for the Jolla Phone 2
-Version:    1.4.1
+Version:    1.5.0
 Release:    1
 License:    BSD-3-Clause AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-3.0-or-later
 URL:        https://github.com/IvanVojtko/PROCam
@@ -20,6 +20,7 @@ Source0:    %{name}-%{version}.tar.bz2
 %global __requires_exclude ^(libandroid\.so.*|libcamera2ndk\.so.*|libmediandk\.so.*|libnativewindow\.so.*|liblog\.so.*|libdl_android\.so.*)$
 
 BuildRequires:  pkgconfig(Qt5Core)
+BuildRequires:  pkgconfig(Qt5DBus)
 BuildRequires:  pkgconfig(Qt5Gui)
 BuildRequires:  pkgconfig(Qt5Qml)
 BuildRequires:  pkgconfig(Qt5Quick)
@@ -49,6 +50,7 @@ Requires:  qt5-qtdeclarative-import-sensors
 Requires:  qt5-qtmultimedia-plugin-mediaservice-gstcamerabin >= 5.6.2+git25
 Requires:  qt5-qtmultimedia-plugin-mediaservice-gstmediaplayer
 Requires:  declarative-transferengine-qt5 >= 0.0.49
+Requires:  connman-qt5-declarative
 Requires:  nemo-qml-plugin-thumbnailer-qt5
 Requires:  nemo-qml-plugin-dbus-qt5
 Requires:  nemo-qml-plugin-policy-qt5
@@ -144,6 +146,23 @@ fi
 %{_datadir}/translations/source/procam.ts
 
 %changelog
+* Tue Dec 15 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.5.0-1
+- Video at 60 fps and in slow motion (120 fps played at 30) where the camera
+  has them; ProCam raises the brightness of dark fast clips itself; the
+  stabilization chip shows that these modes are not stabilized; slow-motion
+  bitrate held to the target; the viewfinder comes back after a fast clip.
+- Recording: the shutter shows stop with a pulsing ring, the screen no longer
+  blanks, and the flip button is there on new installs.
+- "Full" viewfinder photos are cropped to what the viewfinder shows; the
+  viewfinder chip goes Full, 4:3, 16:9.
+- A tap focuses for a few seconds, a long-press locks focus.
+- Closing ProCam right after a photo finishes the photo before quitting.
+- Wi-Fi QR codes can be joined (Connect); QR codes with round finder
+  patterns are read.
+- Document scans: white paper, neutral print, no show-through, edges
+  trimmed; the page appears in the gallery already cut out.
+- Less front-camera viewfinder lag; gallery thumbnail and app cover show the
+  latest capture; launcher icon fix and Czech translation (MiPal666).
 * Sun Dec 13 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.4.1-1
 - First stable release of ProCam 1.4 (updates the 1.4.0 betas).
 - Normal mode focuses continuously (the viewfinder used to focus only after

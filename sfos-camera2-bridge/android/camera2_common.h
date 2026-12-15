@@ -286,10 +286,43 @@ bool sfos_camera2_set_zoom_ratio(const ACameraMetadata *metadata,
  *
  * @return false when no range reaches fps.
  */
+/**
+ * @brief Highest frame rate of the camera's vendor slow-motion modes for a
+ * video size (MediaTek SMVR), for example 120 for 1920x1080.
+ *
+ * These modes run above the standard AE target ranges. They need
+ * sfos_camera2_high_speed_video_begin() around the session's creation.
+ *
+ * @return 0 when the platform or the camera has none for that size.
+ */
+int sfos_camera2_high_speed_video_fps(const ACameraMetadata *metadata, int width, int height);
+
+/**
+ * @brief Switches the camera service to its slow-motion pipeline for the
+ * session about to be created.
+ *
+ * The switch is a system property that the camera service reads while it
+ * sets a session up, any app's session, until that session's first frame:
+ * call sfos_camera2_high_speed_video_end() once the first frame has come.
+ *
+ * @return false when the property could not be set (frame rates then stay
+ * at the standard ones).
+ */
+bool sfos_camera2_high_speed_video_begin(void);
+
+/** @brief Switches the slow-motion pipeline off for later sessions. Also
+ * clears a switch left behind by a run that died. */
+void sfos_camera2_high_speed_video_end(void);
+
+/* Slow motion: the playback rate set with
+ * sfos_camera2_record_set_playback_fps(); 0 for none. */
+int sfos_camera2_video_playback_fps(void);
+
 /* The diagnostic vendor video settings (sfos_camera2_record_set_vendor):
  * returns their count; force_fps allows a rate the standard ranges lack. */
 int sfos_camera2_vendor_video_settings(const int32_t **tags, const int32_t **values,
                                        bool *force_fps);
+int sfos_camera2_apply_vendor_video_settings(ACaptureRequest *request, bool log);
 bool sfos_camera2_video_fps_range(const ACameraMetadata *metadata, int fps,
                                   int32_t range[2]);
 

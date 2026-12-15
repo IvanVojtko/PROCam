@@ -10,6 +10,10 @@
  * is held in memory until the audio format is known (the muxer needs every
  * track before it starts), and audio from before the first frame or after
  * the stop is dropped.
+ *
+ * Slow motion (recorder_config.playback_fps below fps): the frames are
+ * written with their times stretched from the first one, so a player shows
+ * them at the playback rate, and there is no audio track.
  */
 
 #include "recorder.h"
@@ -25,6 +29,7 @@
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -139,11 +144,23 @@ struct recorder {
     int stale_frames;
     /* Configured with constant bitrate and the High/Main profile. */
     bool tuned;
+    /* The bitrate guard (recorder_rate_step): what the encoder is asked
+     * for now, the window being measured (frame times) and how often the
+     * request was changed. */
+    int rate_requested;
+    int64_t rate_window_us;
+    int64_t rate_window_bytes;
+    int rate_corrections;
     int audio_skipped;
     int audio_late;
     int output_errno;
     char path[4096];
 };
+
+static bool recorder_slow_motion(const struct recorder_config *config)
+{
+    return config->playback_fps > 0 && config->playback_fps < config->fps;
+}
 
 static void *media_symbol(const char *name)
 {
@@ -230,7 +247,7 @@ struct recorder *recorder_prepare(const struct recorder_config *config,
     }
     recorder->video.started = true;
 
-    if (config->audio_channels > 0) {
+    if (config->audio_channels > 0 && !recorder_slow_motion(config)) {
         AMediaFormat *format = AMediaFormat_new();
         AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, "audio/mp4a-latm");
         AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_SAMPLE_RATE, config->audio_sample_rate);
@@ -332,6 +349,48 @@ static int recorder_start_muxer(struct recorder *recorder)
 
 /* One encoded sample: decides the audio clock at the first frame, then
  * writes it or holds it until the muxer starts. */
+/* Keeps the video at its bitrate. The hardware encoders of the Jolla Phone 2
+ * (c2.mtk.avc/hevc.encoder) spend twice the bitrate in about one 120 fps
+ * recording in four, from the first second to the last, as if their rate
+ * control counted 60 frames a second ("operating-rate" does not change
+ * that). So what comes out is measured a second at a time, and the encoder
+ * is asked for as much less (or, later, more again) as brings the output to
+ * the target; never for more than the target. */
+#define RECORDER_RATE_WINDOW_US 1000000
+
+static void recorder_rate_step(struct recorder *recorder, const AMediaCodecBufferInfo *info)
+{
+    typedef media_status_t (*set_parameters_fn)(AMediaCodec *, const AMediaFormat *);
+    const int target = recorder->config.bitrate;
+    if (target <= 0 || !recorder->video.codec) return;
+    if (!recorder->rate_requested) {
+        recorder->rate_requested = target;
+        recorder->rate_window_us = info->presentationTimeUs;
+        recorder->rate_window_bytes = 0;
+        return;
+    }
+    recorder->rate_window_bytes += info->size;
+    const int64_t span_us = info->presentationTimeUs - recorder->rate_window_us;
+    if (span_us < RECORDER_RATE_WINDOW_US) return;
+    const double ratio = recorder->rate_window_bytes * 8e6 / (double)span_us / target;
+    recorder->rate_window_us = info->presentationTimeUs;
+    recorder->rate_window_bytes = 0;
+    double wanted = recorder->rate_requested;
+    if (ratio > 1.1 || (ratio < 0.8 && recorder->rate_requested < target)) wanted /= ratio;
+    if (wanted > target) wanted = target;
+    if (wanted < target / 4) wanted = target / 4;
+    if (fabs(wanted - recorder->rate_requested) < target * 0.05) return;
+    set_parameters_fn set_parameters = (set_parameters_fn)media_symbol("AMediaCodec_setParameters");
+    if (!set_parameters) return;
+    AMediaFormat *parameters = AMediaFormat_new();
+    AMediaFormat_setInt32(parameters, "video-bitrate", (int32_t)wanted);
+    if (set_parameters(recorder->video.codec, parameters) == AMEDIA_OK) {
+        recorder->rate_requested = (int)wanted;
+        ++recorder->rate_corrections;
+    }
+    AMediaFormat_delete(parameters);
+}
+
 static int recorder_sample(struct recorder *recorder, struct track *track,
                            const uint8_t *data, const AMediaCodecBufferInfo *info)
 {
@@ -353,6 +412,15 @@ static int recorder_sample(struct recorder *recorder, struct track *track,
     ++track->frames;
     if (info->flags & RECORDER_BUFFER_FLAG_KEY_FRAME) ++track->keyframes;
     track->bytes += info->size;
+    if (track == &recorder->video) recorder_rate_step(recorder, info);
+    AMediaCodecBufferInfo stretched;
+    if (track == &recorder->video && recorder_slow_motion(&recorder->config)) {
+        stretched = *info;
+        stretched.presentationTimeUs = track->first_us
+                + (info->presentationTimeUs - track->first_us) * recorder->config.fps
+                  / recorder->config.playback_fps;
+        info = &stretched;
+    }
     if (recorder->muxer_started) return recorder_write(recorder, track, data, info);
     if (track->pending_count >= RECORDER_PENDING_MAX) return -1;
     if (!track->pending) {
@@ -550,7 +618,8 @@ int recorder_finish(struct recorder *recorder, char *json, size_t json_size)
                  "\"output_error\":\"%s\",\"codec\":\"%s\",\"width\":%d,\"height\":%d,"
                  "\"frames\":%d,\"keyframes\":%d,\"seconds\":%.3f,\"fps\":%.2f,"
                  "\"bytes\":%lld,\"bitrate\":%.0f,\"target_bitrate\":%d,\"tuned\":%s,"
-                 "\"stale_frames\":%d,"
+                 "\"rate_corrections\":%d,\"rate_requested\":%d,"
+                 "\"stale_frames\":%d,\"playback_fps\":%d,"
                  "\"audio\":{\"requested\":%s,\"written\":%s,\"aac_frames\":%d,\"seconds\":%.3f,"
                  "\"chunks_pushed\":%d,\"chunks_dropped\":%d,\"chunks_before_video\":%d,"
                  "\"chunks_after_stop\":%d,\"start_offset_ms\":%.1f,\"end_offset_ms\":%.1f},"
@@ -561,7 +630,10 @@ int recorder_finish(struct recorder *recorder, char *json, size_t json_size)
                  recorder->config.height, video->frames, video->keyframes, seconds,
                  seconds > 0 ? (video->frames - 1) / seconds : 0.0, video->bytes,
                  seconds > 0 ? video->bytes * 8.0 / seconds : 0.0, recorder->config.bitrate,
-                 recorder->tuned ? "true" : "false", recorder->stale_frames,
+                 recorder->tuned ? "true" : "false", recorder->rate_corrections,
+                 recorder->rate_requested, recorder->stale_frames,
+                 recorder_slow_motion(&recorder->config) ? recorder->config.playback_fps
+                                                         : recorder->config.fps,
                  recorder->config.audio_channels > 0 ? "true" : "false",
                  audio_written ? "true" : "false", audio->frames, audio_seconds,
                  atomic_load(&g_audio_pushed), atomic_load(&g_audio_dropped),

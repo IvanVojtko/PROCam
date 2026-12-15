@@ -20,6 +20,10 @@ struct recorder_config {
     int width;
     int height;
     int fps;
+    /* Slow motion: the file plays at this rate when it is below fps (120
+     * recorded, 30 played: four times slower), without sound. 0: as
+     * recorded. */
+    int playback_fps;
     int bitrate;
     int hevc;
     /* 0 channels: video only. */

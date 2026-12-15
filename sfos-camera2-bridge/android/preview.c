@@ -191,6 +191,20 @@ struct preview_context {
     int color_tint;
     int32_t sensor_sensitivity;
     int64_t exposure_time_ns;
+    // The end of the preview: viewfinder frame callbacks return at once
+    // (closing) and the reader is deleted only when none is running
+    // (image_callbacks); see preview_image_available.
+    atomic_int closing;
+    atomic_int image_callbacks;
+    // High-speed video: the exposure the bridge has taken over from the
+    // camera (preview_gain_step), 0 while the camera's own is in charge.
+    int32_t gain_sensitivity;
+    int64_t gain_exposure_time_ns;
+    // The latest viewfinder frame's brightness (the meter's luminance), its
+    // time and a count of the frames measured; under output_lock.
+    double gain_luminance;
+    int64_t gain_luminance_ms;
+    unsigned gain_luminance_count;
     atomic_int live_sensor_sensitivity;
     atomic_llong live_exposure_time_ns;
     int aperture;
@@ -246,6 +260,17 @@ struct preview_context {
     int64_t raw_meter_command_ms;
     // Video mode: requests use the record template and video autofocus.
     int video;
+    // High-speed video (60 fps and more): the viewfinder and the results
+    // sent to the app keep to about 30 a second; the shortest gap between
+    // two of them by the sensor's clock, 0 for every frame.
+    int64_t viewfinder_gap_ns;
+    int64_t viewfinder_last_ns;
+    int64_t result_last_ns;
+    // Capture results of the session so far, and the count and time at the
+    // last latency log (for the camera's frame rate in that line).
+    atomic_int results_seen;
+    int results_logged;
+    int64_t results_logged_ms;
     // preview_ppm entry, for the start-up timing lines.
     int64_t started_ms;
     // Viewfinder latency, sensor timestamp to the frame written to the
@@ -264,6 +289,31 @@ struct preview_context {
     // whose captures have all completed (-1: none yet).
     int repeat_sequence;
     atomic_int ended_sequence;
+    // Viewfinder frame rate while it lags (preview_rate_step). The latest
+    // one-second average of the latency and the count of such seconds,
+    // from the image callback thread, which alone uses the window fields.
+    atomic_int rate_latency_ms;
+    atomic_int rate_windows;
+    int64_t rate_window_started_ms;
+    int64_t rate_window_sum_ms;
+    int rate_window_frames;
+    // The rest belongs to the command loop. The viewfinder's own range
+    // and the low one (maximum 0: none), and whether the low one is on.
+    int32_t normal_fps_range[2];
+    int32_t low_fps_range[2];
+    int rate_low;
+    int rate_disabled;
+    int rate_seen_windows;
+    int rate_slow_windows;
+    int rate_low_windows;
+    int rate_bright_windows;
+    int rate_entry_latency_ms;
+    // Exposure time x sensitivity when the low range went on, and the
+    // share of it at which the full rate comes back.
+    double rate_entry_light;
+    double rate_leave_ratio;
+    int64_t rate_left_ms;
+    int64_t rate_quiet_until_ms;
 };
 
 static bool preview_hal_exposure_suspect(int64_t hal_exposure_time_ns,
@@ -622,9 +672,16 @@ static void preview_configure_request(ACaptureRequest *request,
     sfos_camera2_set_request_i32(request, ACAMERA_CONTROL_AE_EXPOSURE_COMPENSATION,
         sfos_camera2_clamp_i32(context->exposure_compensation, ev_range[0], ev_range[1]));
     sfos_camera2_set_scene_mode(request, context->scene_mode);
-    sfos_camera2_set_manual_sensor(metadata, request,
-                                   context->sensor_sensitivity,
-                                   context->exposure_time_ns);
+    // The app's manual exposure, else the bridge's own in high-speed video
+    // (viewfinder and recording requests only), else the camera's.
+    int32_t sensor_sensitivity = context->sensor_sensitivity;
+    int64_t exposure_time_ns = context->exposure_time_ns;
+    if (!still && sensor_sensitivity == 0 && exposure_time_ns == 0 &&
+            context->gain_sensitivity > 0 && context->gain_exposure_time_ns > 0) {
+        sensor_sensitivity = context->gain_sensitivity;
+        exposure_time_ns = context->gain_exposure_time_ns;
+    }
+    sfos_camera2_set_manual_sensor(metadata, request, sensor_sensitivity, exposure_time_ns);
     // Auto flash: the preview's AE then reports FLASH_REQUIRED, which the app
     // reads from the meter lines. Stills fire the flash per photo instead.
     // Torch: the flash stays lit (video, and a photo burst under the flash);
@@ -640,22 +697,30 @@ static void preview_configure_request(ACaptureRequest *request,
                                     ? ACAMERA_FLASH_MODE_TORCH : ACAMERA_FLASH_MODE_OFF);
     }
     if (!still && context->flash_mode == PREVIEW_FLASH_AUTO &&
-            context->sensor_sensitivity == 0 && context->exposure_time_ns == 0 &&
+            sensor_sensitivity == 0 && exposure_time_ns == 0 &&
             metadata && sfos_camera2_metadata_has_u8(metadata, ACAMERA_CONTROL_AE_AVAILABLE_MODES,
                                                      ACAMERA_CONTROL_AE_MODE_ON_AUTO_FLASH)) {
         sfos_camera2_set_request_u8(request, ACAMERA_CONTROL_AE_MODE,
                                     ACAMERA_CONTROL_AE_MODE_ON_AUTO_FLASH);
     }
-    if (context->sensor_sensitivity == 0 && context->exposure_time_ns == 0) {
+    if (sensor_sensitivity == 0 && exposure_time_ns == 0) {
         sfos_camera2_set_request_u8(request, ACAMERA_CONTROL_CAPTURE_INTENT,
             still ? ACAMERA_CONTROL_CAPTURE_INTENT_STILL_CAPTURE
             : context->video ? ACAMERA_CONTROL_CAPTURE_INTENT_VIDEO_RECORD
             : ACAMERA_CONTROL_CAPTURE_INTENT_PREVIEW);
     }
     sfos_camera2_set_aperture(metadata, request, context->aperture);
-    if (!context->video && context->photo_fps_range[1] > 0) {
-        ACaptureRequest_setEntry_i32(request, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2,
-                                     context->photo_fps_range);
+    if (!context->video) {
+        // The viewfinder alone drops to the low range while it lags
+        // (preview_rate_step) and gets its own range back afterwards;
+        // photo requests are left as they were.
+        const int32_t *fps_range = !still && context->rate_low ? context->low_fps_range
+            : context->photo_fps_range[1] > 0 ? context->photo_fps_range
+            : !still ? context->normal_fps_range : NULL;
+        if (fps_range && fps_range[1] > 0) {
+            ACaptureRequest_setEntry_i32(request, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2,
+                                         fps_range);
+        }
     }
     // Video keeps the record template's noise reduction: the camera's own
     // video tuning (the bridge default, 0, would switch it off).
@@ -852,6 +917,12 @@ static bool preview_lock_focus(struct preview_context *context,
         return false;
     }
     const int64_t started = sfos_camera2_now_ms();
+    // Already in focus: the trigger locks the lens where it is at once
+    // (PASSIVE_FOCUSED -> FOCUSED_LOCKED without a scan), and the capture
+    // requests queued after it get the locked lens. Waiting for the locked
+    // state to come back in a result only cost about 0.25 s of shutter lag.
+    const int before = atomic_load_explicit(&context->live_af_state, memory_order_acquire);
+    const bool already_focused = before == ACAMERA_CONTROL_AF_STATE_PASSIVE_FOCUSED;
     atomic_store_explicit(&context->live_af_state, -1, memory_order_release);
     sfos_camera2_set_request_u8(preview_request, ACAMERA_CONTROL_AF_TRIGGER,
                                 ACAMERA_CONTROL_AF_TRIGGER_START);
@@ -863,6 +934,13 @@ static bool preview_lock_focus(struct preview_context *context,
     if (status != ACAMERA_OK) {
         fprintf(stderr, "capture-focus lock not submitted (status %d)\n", status);
         return false;
+    }
+    if (already_focused) {
+        fprintf(stderr, "capture-focus lock af_state=%d waited_ms=0 distance=%.4f focused\n",
+                before,
+                atomic_load_explicit(&context->live_focus_distance_micros,
+                                     memory_order_acquire) / 1000000.0);
+        return true;
     }
     int state = -1;
     while (sfos_camera2_now_ms() - started < 1000) {
@@ -1438,6 +1516,9 @@ static int preview_write_rgb_frame(struct preview_context *context,
         sample->luminance = count > 0 ? sum / count : 0;
         sample->clipped = total ? (double)clipped / total : 1;
         sample->have_image = 1;
+        context->gain_luminance = sample->luminance;
+        context->gain_luminance_ms = sfos_camera2_now_ms();
+        ++context->gain_luminance_count;
         meter_emit(context, sample);
         pthread_mutex_unlock(&context->output_lock);
     }
@@ -1712,9 +1793,49 @@ static void preview_device_error(void *opaque, ACameraDevice *device,
                           error > 0 ? error : -1, memory_order_release);
 }
 
+// One-second averages of the viewfinder latency for preview_rate_step.
+static void preview_rate_sample(struct preview_context *context, int64_t wall_ms,
+                                int64_t latency_ms)
+{
+    // A gap (the viewfinder was paused): start again.
+    if (context->rate_window_frames > 0 && wall_ms - context->rate_window_started_ms > 2000) {
+        context->rate_window_frames = 0;
+    }
+    if (context->rate_window_frames == 0) {
+        context->rate_window_started_ms = wall_ms;
+        context->rate_window_sum_ms = 0;
+    }
+    context->rate_window_sum_ms += latency_ms;
+    ++context->rate_window_frames;
+    if (wall_ms - context->rate_window_started_ms >= 1000 && context->rate_window_frames >= 5) {
+        atomic_store_explicit(&context->rate_latency_ms,
+                              (int)(context->rate_window_sum_ms / context->rate_window_frames),
+                              memory_order_release);
+        atomic_fetch_add_explicit(&context->rate_windows, 1, memory_order_release);
+        context->rate_window_frames = 0;
+    }
+}
+
+static void preview_image_frame(struct preview_context *context, AImageReader *reader);
+
+// AImageReader_delete() takes the reader's lock and waits for this
+// callback's thread; a callback that is then about to acquire an image
+// waits for the same lock, and the preview never ends (seen about every
+// fourth time a 120 fps session was closed while its frames still came).
+// So no callback touches the reader once the preview is closing, and the
+// cleanup waits for the ones already in here.
 static void preview_image_available(void *opaque, AImageReader *reader)
 {
     struct preview_context *context = opaque;
+    atomic_fetch_add_explicit(&context->image_callbacks, 1, memory_order_acq_rel);
+    if (!atomic_load_explicit(&context->closing, memory_order_acquire)) {
+        preview_image_frame(context, reader);
+    }
+    atomic_fetch_sub_explicit(&context->image_callbacks, 1, memory_order_acq_rel);
+}
+
+static void preview_image_frame(struct preview_context *context, AImageReader *reader)
+{
     if (atomic_load_explicit(&context->frames_written,
                              memory_order_acquire) >= context->frame_count ||
             atomic_load_explicit(&context->status.image_status,
@@ -1735,6 +1856,14 @@ static void preview_image_available(void *opaque, AImageReader *reader)
     }
     int64_t sensor_ns = 0;
     AImage_getTimestamp(image, &sensor_ns);
+    if (context->viewfinder_gap_ns > 0 && sensor_ns > 0) {
+        if (sensor_ns >= context->viewfinder_last_ns &&
+                sensor_ns - context->viewfinder_last_ns < context->viewfinder_gap_ns) {
+            AImage_delete(image);
+            return;
+        }
+        context->viewfinder_last_ns = sensor_ns;
+    }
     const int64_t write_started_ms = sfos_camera2_now_ms();
     if (preview_write_rgb_frame(context, image) == 0) {
         const int64_t write_ms = sfos_camera2_now_ms() - write_started_ms;
@@ -1752,12 +1881,25 @@ static void preview_image_available(void *opaque, AImageReader *reader)
             ++context->latency_frames;
         }
         const int64_t wall_ms = sfos_camera2_now_ms();
+        if (sensor_ns > 0 && latency_ms >= 0 && latency_ms < 10000) {
+            preview_rate_sample(context, wall_ms, latency_ms);
+        }
         if (context->latency_frames > 0 && wall_ms - context->latency_logged_ms >= 15000) {
+            // The camera's own rate (results a second since the last line):
+            // above the viewfinder's in high-speed video.
+            const int results = atomic_load_explicit(&context->results_seen, memory_order_acquire);
+            const double camera_fps = context->results_logged_ms > 0 &&
+                    wall_ms > context->results_logged_ms
+                ? (results - context->results_logged) * 1000.0 / (wall_ms - context->results_logged_ms)
+                : 0.0;
+            context->results_logged = results;
+            context->results_logged_ms = wall_ms;
             fprintf(stderr, "timing preview-latency camera=%s avg_ms=%lld max_ms=%lld frames=%d "
+                            "camera_fps=%.1f "
                             "exposure_ms=%.1f iso=%d nr=%d edge=%d write_avg_ms=%lld write_max_ms=%lld\n",
                     context->camera_id,
                     (long long)(context->latency_sum_ms / context->latency_frames),
-                    (long long)context->latency_max_ms, context->latency_frames,
+                    (long long)context->latency_max_ms, context->latency_frames, camera_fps,
                     atomic_load_explicit(&context->live_exposure_time_ns,
                                          memory_order_acquire) / 1e6,
                     atomic_load_explicit(&context->live_sensor_sensitivity, memory_order_acquire),
@@ -1847,7 +1989,15 @@ static void preview_capture_completed(void *opaque,
         return;
     }
 
+    atomic_fetch_add_explicit(&context->results_seen, 1, memory_order_acq_rel);
     int64_t timestamp = sfos_camera2_first_i64(result, ACAMERA_SENSOR_TIMESTAMP, 0);
+    if (context->viewfinder_gap_ns > 0 && timestamp > 0) {
+        if (timestamp >= context->result_last_ns &&
+                timestamp - context->result_last_ns < context->viewfinder_gap_ns) {
+            return;
+        }
+        context->result_last_ns = timestamp;
+    }
     if (timestamp > 0) {
         pthread_mutex_lock(&context->output_lock);
         struct meter_sample *sample = meter_slot(context, timestamp);
@@ -2869,6 +3019,15 @@ struct preview_video {
     struct recorder_config config;
     int stabilization_supported;
     int32_t fps_range[2];
+    // The frame rate needs the camera's slow-motion pipeline
+    // (sfos_camera2_high_speed_video_begin). Its switch stays on from before
+    // the session is created until the first frame has come, or this time.
+    bool high_speed;
+    bool high_speed_switch;
+    int64_t high_speed_switch_deadline_ms;
+    // A high-speed session has stopped recording: it takes no more requests
+    // and the preview ends once the file is finished (preview_video_stop).
+    bool session_spent;
     ANativeWindow *surface;
     ACameraOutputTarget *target;
     ACaptureSessionOutput *output;
@@ -3056,19 +3215,32 @@ failed:
 
 // Takes the encoder off the requests; the file is finished once the
 // frames already on their way have reached it (preview_video_step).
+//
+// A high-speed session ends with its recording instead. The camera's
+// slow-motion pipeline does not survive requests without the encoder after
+// requests with it: on the Jolla Phone 2 the viewfinder froze at once (the
+// feature pipe ran out of its own buffers) and closing that session then
+// hung the camera service for up to a minute. So the requests just stop,
+// the file is finished, and the preview ends (the app starts a new one), as
+// a recording made with sfos_camera2_record_video() ends.
 static void preview_video_stop(struct preview_video *video, struct preview_context *context,
                                ACameraCaptureSession *session,
                                ACameraCaptureSession_captureCallbacks *callbacks,
                                ACaptureRequest *request, ACaptureRequest *focus_request)
 {
     if (video->state != PREVIEW_VIDEO_RECORDING) return;
-    ACaptureRequest_removeTarget(request, video->target);
-    ACaptureRequest_removeTarget(focus_request, video->target);
     video->stop_sequence = context->repeat_sequence;
-    if (session) {
-        ACaptureRequest *requests[] = { request };
-        ACameraCaptureSession_setRepeatingRequest(session, callbacks, 1, requests,
-                                                  &context->repeat_sequence);
+    if (video->high_speed) {
+        video->session_spent = true;
+        if (session) ACameraCaptureSession_stopRepeating(session);
+    } else {
+        ACaptureRequest_removeTarget(request, video->target);
+        ACaptureRequest_removeTarget(focus_request, video->target);
+        if (session) {
+            ACaptureRequest *requests[] = { request };
+            ACameraCaptureSession_setRepeatingRequest(session, callbacks, 1, requests,
+                                                      &context->repeat_sequence);
+        }
     }
     video->state = PREVIEW_VIDEO_STOPPING;
     video->stop_deadline_ms = sfos_camera2_now_ms() + PREVIEW_VIDEO_SETTLE_MS;
@@ -3078,16 +3250,21 @@ static void preview_video_stop(struct preview_video *video, struct preview_conte
 static void preview_video_finish(struct preview_video *video, struct preview_context *context)
 {
     char json[4096];
+    const int64_t finish_started_ms = sfos_camera2_now_ms();
     int code = recorder_finish(video->recorder, json, sizeof(json));
     recorder_destroy(video->recorder);
     video->recorder = NULL;
+    // From the stop to the camera's last frame, and the file's end after it.
+    fprintf(stderr, "timing bridge record-finish drain_ms=%lld finish_ms=%lld\n",
+            (long long)(finish_started_ms - (video->stop_deadline_ms - PREVIEW_VIDEO_SETTLE_MS)),
+            (long long)(sfos_camera2_now_ms() - finish_started_ms));
     if (code == 0 && video->error) code = video->error;
     fprintf(stderr, "record-result %s\n", json);
     if (code == RECORDER_NO_FRAMES) unlink(video->path);
     preview_write_record_status(context, code == 0 ? "ok" : "error", code, video->path);
     video->state = PREVIEW_VIDEO_IDLE;
     // The next recording's encoder, ready before it is asked for.
-    if (!video->closing) preview_video_prepare(video);
+    if (!video->closing && !video->session_spent) preview_video_prepare(video);
 }
 
 // Every loop pass: encoded data into the file, and the end of a stopping
@@ -3118,6 +3295,186 @@ static void preview_video_step(struct preview_video *video, struct preview_conte
             now >= video->stop_deadline_ms) {
         preview_video_finish(video, context);
     }
+}
+
+// Exposure for high-speed video (60 fps, slow motion).
+//
+// The camera's own exposure control keeps running in these sessions but has
+// next to no gain to give: on the Jolla Phone 2 it stops at 8.5 ms and ISO
+// 117 at 120 frames a second and at 10 ms and ISO 1129 at 60, where 30 fps
+// video goes to 20 ms and ISO 4499. Indoors that is a picture some three
+// (60) to six (120) stops too dark. Manual exposure is honoured, though. So
+// when the viewfinder stays dark although the camera's exposure has stopped
+// moving, the bridge takes the exposure over: the shutter stays as long as
+// the frame rate (and the camera's own choice, 10 ms at 60 fps under 50 Hz
+// lights) allows, and the ISO follows the viewfinder's brightness, the same
+// measure as the meter lines. Once the scene needs far less than the camera
+// could give itself, the camera gets its exposure back. Manual exposure set
+// in the app always wins.
+#define PREVIEW_GAIN_TARGET 0.14     // linearised viewfinder brightness aimed at
+#define PREVIEW_GAIN_DARK 0.6        // of the target: the camera's picture is too dark
+#define PREVIEW_GAIN_DARK_MS 800     // ...for this long, its exposure not moving
+#define PREVIEW_GAIN_ISO_MAX 6400
+#define PREVIEW_GAIN_RELEASE 4.0     // camera's again at this much less exposure than taken over
+#define PREVIEW_GAIN_RELEASE_HOLD_MS 1500
+
+struct preview_gain {
+    bool active;                 // a high-speed session with a viewfinder
+    int fps;
+    int32_t iso_min, iso_max;
+    double ev_step;              // one exposure compensation step, in EV
+    int64_t shutter_max_ns;
+    double product_taken;        // ISO x ns the camera stood at when taken over
+    int64_t dark_since_ms;
+    int32_t dark_iso;
+    int64_t dark_shutter_ns;
+    int64_t changed_ms;          // the last request with a new exposure
+    int64_t applied_ms;          // the first result that had it
+    int64_t hold_until_ms;
+    unsigned luminance_count;    // the viewfinder frame last acted on
+};
+
+static void preview_gain_init(struct preview_gain *gain, const ACameraMetadata *metadata, int fps)
+{
+    memset(gain, 0, sizeof(*gain));
+    int32_t range[2] = { 100, PREVIEW_GAIN_ISO_MAX };
+    if (sfos_camera2_copy_i32_array(metadata, ACAMERA_SENSOR_INFO_SENSITIVITY_RANGE, range, 2) < 2 ||
+            range[0] <= 0 || range[1] <= range[0] ||
+            !sfos_camera2_metadata_has_u8(metadata, ACAMERA_REQUEST_AVAILABLE_CAPABILITIES,
+                ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)) {
+        return;
+    }
+    gain->iso_min = range[0];
+    gain->iso_max = range[1] < PREVIEW_GAIN_ISO_MAX ? range[1] : PREVIEW_GAIN_ISO_MAX;
+    gain->ev_step = 0.0;
+    ACameraMetadata_const_entry step;
+    if (ACameraMetadata_getConstEntry(metadata, ACAMERA_CONTROL_AE_COMPENSATION_STEP, &step) == ACAMERA_OK &&
+            step.count >= 1 && step.data.r[0].denominator != 0) {
+        gain->ev_step = (double)step.data.r[0].numerator / step.data.r[0].denominator;
+    }
+    gain->fps = fps;
+    gain->active = fps > 30;
+}
+
+static bool preview_gain_near(double value, double wanted)
+{
+    return wanted > 0 && fabs(value - wanted) <= wanted * 0.06;
+}
+
+static void preview_gain_submit(struct preview_context *context, ACameraCaptureSession *session,
+                                ACameraCaptureSession_captureCallbacks *callbacks,
+                                ACaptureRequest *request, ACaptureRequest *focus_request,
+                                const ACameraMetadata *metadata)
+{
+    preview_configure_request(request, context, metadata, 0);
+    preview_configure_request(focus_request, context, metadata, 0);
+    ACaptureRequest *requests[] = { request };
+    ACameraCaptureSession_setRepeatingRequest(session, callbacks, 1, requests,
+                                              &context->repeat_sequence);
+}
+
+// Every loop pass. recording: smaller steps, so the file's brightness does
+// not jump; spent: the session takes no more requests.
+static void preview_gain_step(struct preview_gain *gain, struct preview_context *context,
+                              ACameraCaptureSession *session,
+                              ACameraCaptureSession_captureCallbacks *callbacks,
+                              ACaptureRequest *request, ACaptureRequest *focus_request,
+                              const ACameraMetadata *metadata, bool recording, bool spent)
+{
+    if (!gain->active || !session || spent) return;
+    const int64_t now = sfos_camera2_now_ms();
+    if (context->sensor_sensitivity != 0 || context->exposure_time_ns != 0) {
+        // The app's manual exposure: its command has set the requests.
+        context->gain_sensitivity = 0;
+        context->gain_exposure_time_ns = 0;
+        gain->dark_since_ms = 0;
+        return;
+    }
+    if (atomic_load_explicit(&context->paused, memory_order_acquire)) {
+        gain->dark_since_ms = 0;
+        return;
+    }
+    pthread_mutex_lock(&context->output_lock);
+    const double luminance = context->gain_luminance;
+    const unsigned count = context->gain_luminance_count;
+    const int64_t measured_ms = context->gain_luminance_ms;
+    pthread_mutex_unlock(&context->output_lock);
+    const int32_t live_iso = atomic_load_explicit(&context->live_sensor_sensitivity, memory_order_acquire);
+    const int64_t live_shutter_ns = atomic_load_explicit(&context->live_exposure_time_ns, memory_order_acquire);
+    if (count == gain->luminance_count || now - measured_ms > 500 || live_iso <= 0 ||
+            live_shutter_ns <= 0) {
+        return;
+    }
+    double target = PREVIEW_GAIN_TARGET * pow(2.0, context->exposure_compensation * gain->ev_step);
+    if (target < 0.02) target = 0.02;
+    if (target > 0.5) target = 0.5;
+    const bool manual = context->gain_sensitivity > 0;
+    double product;
+    if (!manual) {
+        gain->luminance_count = count;
+        if (now < gain->hold_until_ms || luminance >= target * PREVIEW_GAIN_DARK) {
+            gain->dark_since_ms = 0;
+            return;
+        }
+        if (!gain->dark_since_ms || live_iso != gain->dark_iso ||
+                !preview_gain_near((double)live_shutter_ns, (double)gain->dark_shutter_ns)) {
+            // Dark, but the camera may still be on its way up.
+            gain->dark_since_ms = now;
+            gain->dark_iso = live_iso;
+            gain->dark_shutter_ns = live_shutter_ns;
+            return;
+        }
+        if (now - gain->dark_since_ms < PREVIEW_GAIN_DARK_MS) return;
+        const int64_t period_ns = 1000000000LL / gain->fps;
+        gain->shutter_max_ns = live_shutter_ns > period_ns / 2 ? live_shutter_ns : period_ns / 2;
+        if (gain->shutter_max_ns > period_ns - 300000) gain->shutter_max_ns = period_ns - 300000;
+        gain->product_taken = (double)live_iso * (double)live_shutter_ns;
+        product = gain->product_taken;
+    } else {
+        // Only frames exposed with the last request count; the viewfinder's
+        // trail the results a little.
+        const bool applied = preview_gain_near(live_iso, context->gain_sensitivity) &&
+            preview_gain_near((double)live_shutter_ns, (double)context->gain_exposure_time_ns);
+        if (applied && !gain->applied_ms) gain->applied_ms = now;
+        if (!gain->applied_ms && now - gain->changed_ms < 700) return;
+        if (now - (gain->applied_ms ? gain->applied_ms : gain->changed_ms + 700) < 150) return;
+        gain->luminance_count = count;
+        product = (double)context->gain_sensitivity * (double)context->gain_exposure_time_ns;
+    }
+    const double ratio = target / (luminance > 0.002 ? luminance : 0.002);
+    if (manual && ratio > 0.85 && ratio < 1.2) return;
+    // The brightness measure is only roughly linear in exposure: part of
+    // the way each time, and never more than a stop (half while recording).
+    double factor = pow(ratio, 0.8);
+    const double most = recording ? 1.41 : 2.0;
+    if (factor > most) factor = most;
+    if (factor < 1.0 / most) factor = 1.0 / most;
+    product *= factor;
+    if (manual && product < gain->product_taken / PREVIEW_GAIN_RELEASE) {
+        context->gain_sensitivity = 0;
+        context->gain_exposure_time_ns = 0;
+        gain->dark_since_ms = 0;
+        gain->hold_until_ms = now + PREVIEW_GAIN_RELEASE_HOLD_MS;
+        fprintf(stderr, "timing bridge high-speed-exposure camera luminance=%.3f\n", luminance);
+        preview_gain_submit(context, session, callbacks, request, focus_request, metadata);
+        return;
+    }
+    double wanted_iso = product / (double)gain->shutter_max_ns;
+    if (wanted_iso < gain->iso_min) wanted_iso = gain->iso_min;
+    if (wanted_iso > gain->iso_max) wanted_iso = gain->iso_max;
+    const int32_t iso = (int32_t)lround(wanted_iso);
+    if (manual && preview_gain_near(iso, context->gain_sensitivity)) return;   // at a limit
+    if (!manual) {
+        fprintf(stderr, "timing bridge high-speed-exposure own luminance=%.3f camera_iso=%d "
+                        "camera_shutter_us=%lld shutter_us=%lld\n",
+                luminance, live_iso, (long long)(live_shutter_ns / 1000),
+                (long long)(gain->shutter_max_ns / 1000));
+    }
+    context->gain_sensitivity = iso;
+    context->gain_exposure_time_ns = gain->shutter_max_ns;
+    gain->changed_ms = now;
+    gain->applied_ms = 0;
+    preview_gain_submit(context, session, callbacks, request, focus_request, metadata);
 }
 
 static void preview_status_json(char *out, size_t out_size, bool success,
@@ -3162,6 +3519,109 @@ static void preview_status_json(char *out, size_t out_size, bool success,
  * writes framed RGB preview buffers and listens for focus/settings/capture
  * commands on a control file descriptor.
  */
+// A viewfinder this far behind the scene (sensor to app, one-second
+// average) has frames queueing in the camera.
+#define PREVIEW_RATE_SLOW_MS 250
+
+// The viewfinder trails the hand when the camera turns out frames faster
+// than its pipeline finishes them: they queue up. Seen on a MediaTek front
+// camera in room light: its full-size YUV photo stream makes the HAL run
+// the viewfinder pipeline at photo size, denoising included, which manages
+// some 19 frames a second while the sensor delivers 20 to 25, and the
+// picture arrives 0.45 s late. A lower frame rate empties the queue (0.19 s
+// at 15 fps there), so the viewfinder asks for one while it lags, and for
+// its own range again once the scene is clearly brighter than it was then.
+// Photo requests keep their range.
+static void preview_rate_step(struct preview_context *context, ACameraCaptureSession *session,
+                              ACameraCaptureSession_captureCallbacks *callbacks,
+                              ACaptureRequest *request, ACaptureRequest *focus_request,
+                              const ACameraMetadata *characteristics)
+{
+    const int windows = atomic_load_explicit(&context->rate_windows, memory_order_acquire);
+    if (windows == context->rate_seen_windows) {
+        return;
+    }
+    context->rate_seen_windows = windows;
+    const int64_t now_ms = sfos_camera2_now_ms();
+    // A capture loads the same pipeline: its seconds, and the two after
+    // it, say nothing about the viewfinder alone.
+    bool busy = atomic_load_explicit(&context->paused, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&context->raw_meter_state, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&context->raw_status, memory_order_acquire) == 0 ||
+        atomic_load_explicit(&context->jpeg_status, memory_order_acquire) == 0;
+    for (int index = 0; index < context->raw_bracket_count && !busy; ++index) {
+        busy = atomic_load_explicit(&context->raw_bracket_status[index], memory_order_acquire) == 0;
+    }
+    if (busy) {
+        context->rate_quiet_until_ms = now_ms + 2000;
+    }
+    // Automatic exposure only: a manual one sets the frame rate itself.
+    if (context->video || context->low_fps_range[1] <= 0 || context->rate_disabled ||
+            context->exposure_time_ns != 0 || context->sensor_sensitivity != 0 ||
+            now_ms < context->rate_quiet_until_ms) {
+        context->rate_slow_windows = 0;
+        context->rate_bright_windows = 0;
+        return;
+    }
+    const int latency_ms = atomic_load_explicit(&context->rate_latency_ms, memory_order_acquire);
+    const long long exposure_ns =
+        atomic_load_explicit(&context->live_exposure_time_ns, memory_order_acquire);
+    const int sensitivity =
+        atomic_load_explicit(&context->live_sensor_sensitivity, memory_order_acquire);
+    const double light = exposure_ns > 0 && sensitivity > 0
+        ? (double)exposure_ns * sensitivity : 0.0;
+    const char *state;
+    if (!context->rate_low) {
+        context->rate_slow_windows = latency_ms > PREVIEW_RATE_SLOW_MS
+            ? context->rate_slow_windows + 1 : 0;
+        if (context->rate_slow_windows < 2) {
+            return;
+        }
+        // Behind again right after the full rate returned: it returned
+        // too early, so the scene has to brighten more next time.
+        if (context->rate_left_ms > 0 && now_ms - context->rate_left_ms < 10000 &&
+                context->rate_leave_ratio > 0.1) {
+            context->rate_leave_ratio /= 2.0;
+        }
+        context->rate_low = 1;
+        context->rate_entry_latency_ms = latency_ms;
+        context->rate_entry_light = light;
+        state = "low";
+    } else {
+        ++context->rate_low_windows;
+        if (context->rate_low_windows == 3 &&
+                latency_ms * 4 > context->rate_entry_latency_ms * 3) {
+            // No gain: the delay has another cause. Full rate for good.
+            context->rate_low = 0;
+            context->rate_disabled = 1;
+            state = "normal no-gain";
+        } else {
+            const bool bright = context->rate_entry_light > 0.0 && light > 0.0 &&
+                light <= context->rate_entry_light * context->rate_leave_ratio;
+            context->rate_bright_windows = bright ? context->rate_bright_windows + 1 : 0;
+            if (context->rate_bright_windows < 2) {
+                return;
+            }
+            context->rate_low = 0;
+            context->rate_left_ms = now_ms;
+            state = "normal";
+        }
+    }
+    context->rate_slow_windows = 0;
+    context->rate_low_windows = 0;
+    context->rate_bright_windows = 0;
+    preview_configure_request(request, context, characteristics, 0);
+    preview_configure_request(focus_request, context, characteristics, 0);
+    ACaptureRequest *requests[] = { request };
+    const camera_status_t status = ACameraCaptureSession_setRepeatingRequest(
+        session, callbacks, 1, requests, &context->repeat_sequence);
+    const int32_t *range = context->rate_low ? context->low_fps_range : context->normal_fps_range;
+    fprintf(stderr, "timing viewfinder-rate %s camera=%s range=[%d,%d] latency_ms=%d "
+                    "exposure_ms=%.1f iso=%d leave_ratio=%.3f status=%d\n",
+            state, context->camera_id, range[0], range[1], latency_ms, exposure_ns / 1e6,
+            sensitivity, context->rate_leave_ratio, status);
+}
+
 SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
     const char *camera_id, int width, int height, int frame_count,
     int timeout_ms, int output_fd, int control_fd, int jpeg_width,
@@ -3198,6 +3658,8 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
     bool raw_fallback_tried = false;
     int requested_raw_width = raw_width, requested_raw_height = raw_height;
     struct preview_video video;
+    struct preview_gain gain;
+    memset(&gain, 0, sizeof(gain));
     memset(&video, 0, sizeof(video));
     const char *video_error = "none";
     bool quit = false;
@@ -3206,6 +3668,7 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
     memset(&context, 0, sizeof(context));
     sfos_camera2_status_init(&context.status);
     atomic_init(&context.frames_written, 0);
+    atomic_init(&context.results_seen, 0);
     atomic_init(&context.jpeg_status, -1);
     atomic_init(&context.raw_status, -1);
     atomic_init(&context.raw_bracket_generation, 0);
@@ -3216,6 +3679,8 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
         atomic_init(&context.raw_bracket_result_status[index], -1);
         context.raw_bracket_requests[index] = NULL;
     }
+    atomic_init(&context.closing, 0);
+    atomic_init(&context.image_callbacks, 0);
     atomic_init(&context.live_sensor_sensitivity, -1);
     atomic_init(&context.live_exposure_time_ns, -1);
     atomic_init(&context.ended_sequence, -1);
@@ -3337,6 +3802,9 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 context.photo_fps_range[0], context.photo_fps_range[1],
                 capped ? "" : " (no advertised range fits)");
     }
+    // A slow-motion switch left by a run that died would put this session,
+    // photo sessions too, on the binned slow-motion sensor mode.
+    sfos_camera2_high_speed_video_end();
     if (g_preview_video.width > 0 && g_preview_video.height > 0) {
         // Only the viewfinder and the encoder, the pair every camera records
         // with: no still streams next to them.
@@ -3357,11 +3825,36 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
         video.stabilization_supported = sfos_camera2_metadata_has_u8(
             characteristics, ACAMERA_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES,
             ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE_ON);
+        bool fps_listed = sfos_camera2_video_fps_range(characteristics, video.config.fps,
+                                                       video.fps_range);
+        if (!fps_listed && video.config.fps > 30) {
+            // Above the standard ranges: the camera's slow-motion pipeline
+            // where it lists the size at this rate, else 30 fps.
+            const int fastest = sfos_camera2_high_speed_video_fps(
+                characteristics, video.config.width, video.config.height);
+            video.high_speed = (fastest >= video.config.fps || vendor_force_fps) &&
+                    sfos_camera2_high_speed_video_begin();
+            video.high_speed_switch = video.high_speed;
+            fprintf(stderr, "timing bridge video-high-speed requested=%d listed=%d switched=%d\n",
+                    video.config.fps, fastest, video.high_speed ? 1 : 0);
+            if (video.high_speed) {
+                video.fps_range[0] = video.fps_range[1] = video.config.fps;
+                fps_listed = true;
+            } else if (!vendor_force_fps) {
+                sfos_camera2_high_speed_video_end();
+                video.config.bitrate = (int)((long long)video.config.bitrate * 30 /
+                                             video.config.fps);
+                video.config.fps = 30;
+                fps_listed = sfos_camera2_video_fps_range(characteristics, 30, video.fps_range);
+            }
+        }
+        // Slow motion only for frames recorded faster than they play.
+        video.config.playback_fps = sfos_camera2_video_playback_fps();
+        if (video.config.playback_fps >= video.config.fps) video.config.playback_fps = 0;
         if (!sfos_camera2_has_output_size(characteristics, AIMAGE_FORMAT_PRIVATE,
                                           video.config.width, video.config.height)) {
             video_error = "video_size";
-        } else if (!sfos_camera2_video_fps_range(characteristics, video.config.fps,
-                                                 video.fps_range) && !vendor_force_fps) {
+        } else if (!fps_listed && !vendor_force_fps) {
             video_error = "fps_range";
         } else if (!(video.surface = recorder_surface_create())) {
             video_error = "persistent_surface";
@@ -3580,12 +4073,9 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
     }
     preview_video_configure_request(request, &video);
     preview_video_configure_request(focus_request, &video);
-    for (int i = 0; context.video && i < vendor_count; ++i) {
-        const camera_status_t set = ACaptureRequest_setEntry_i32(
-            request, (uint32_t)vendor_tags[i], 1, &vendor_values[i]);
-        ACaptureRequest_setEntry_i32(focus_request, (uint32_t)vendor_tags[i], 1, &vendor_values[i]);
-        fprintf(stderr, "vendor setting 0x%08x=%d status=%d\n", (uint32_t)vendor_tags[i],
-                vendor_values[i], set);
+    if (context.video) {
+        sfos_camera2_apply_vendor_video_settings(request, true);
+        sfos_camera2_apply_vendor_video_settings(focus_request, false);
     }
     if (context.video) {
         fprintf(stderr, "video-template nr=%d edge=%d\n",
@@ -3736,6 +4226,18 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
         camera_status = ACameraDevice_createCaptureSession(
             device, container, &session_callbacks, &session);
     }
+    if (video.high_speed) {
+        // The camera service reads the switch until the session's first
+        // frame (switched off right after the session was created, the
+        // Jolla Phone 2 stayed at 30 fps): off in the main loop then, so
+        // another session (any app's) does not pick it up.
+        video.high_speed_switch_deadline_ms = sfos_camera2_now_ms() + 3000;
+        if (video.target) {
+            // Every fourth frame of 120 a second, every second one of 60.
+            context.viewfinder_gap_ns = 1000000000LL / 30 - 4000000;
+            preview_gain_init(&gain, characteristics, video.config.fps);
+        }
+    }
     atomic_store_explicit(&context.status.last_camera_status, camera_status,
                           memory_order_release);
     if (camera_status != ACAMERA_OK || !session) {
@@ -3752,13 +4254,40 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
     if (context.video) {
         char payload[192];
         int size = snprintf(payload, sizeof(payload),
-                            "video-stream=%d size=%dx%d fps=%d codec=%s stabilization=%d error=%s\n",
+                            "video-stream=%d size=%dx%d fps=%d playback=%d codec=%s "
+                            "stabilization=%d error=%s\n",
                             video.target ? 1 : 0, video.config.width, video.config.height,
-                            video.config.fps, video.config.hevc ? "hevc" : "avc",
+                            video.config.fps,
+                            video.config.playback_fps > 0 ? video.config.playback_fps
+                                                          : video.config.fps,
+                            video.config.hevc ? "hevc" : "avc",
                             video.stabilization_supported && g_preview_video.stabilization,
                             video_error);
         if (size > 0 && size < (int)sizeof(payload)) preview_write_message(&context, payload, size);
         fprintf(stderr, "%s", payload);
+    }
+
+    // The viewfinder's frame rate range as it stands (the template's, or
+    // the capped one) and the one for a lagging viewfinder: at most half
+    // of it, yet no slide show.
+    {
+        ACameraMetadata_const_entry fps_entry;
+        if (!context.video &&
+                ACaptureRequest_getConstEntry(request, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE,
+                                              &fps_entry) == ACAMERA_OK && fps_entry.count >= 2) {
+            context.normal_fps_range[0] = fps_entry.data.i32[0];
+            context.normal_fps_range[1] = fps_entry.data.i32[1];
+            if (!preview_capped_fps_range(characteristics, context.normal_fps_range[1] / 2,
+                                          context.low_fps_range) ||
+                    context.low_fps_range[1] < 12) {
+                context.low_fps_range[0] = context.low_fps_range[1] = 0;
+            }
+        }
+        context.rate_leave_ratio = 0.5;
+        context.rate_quiet_until_ms = sfos_camera2_now_ms() + 3000;
+        fprintf(stderr, "viewfinder-rate ranges normal=[%d,%d] low=[%d,%d]\n",
+                context.normal_fps_range[0], context.normal_fps_range[1],
+                context.low_fps_range[0], context.low_fps_range[1]);
     }
 
     ACaptureRequest *requests[] = { request };
@@ -3860,6 +4389,8 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 quit = true;
                 break;
             }
+            // No request may follow a high-speed recording's last one.
+            if (video.session_spent) continue;
             if (command.type == PREVIEW_COMMAND_RESUME) {
                 atomic_store_explicit(&context.paused, 0, memory_order_release);
                 fprintf(stderr, "timing bridge resumed ms=%lld\n",
@@ -4311,8 +4842,26 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 sfos_camera2_now_ms() - context.raw_meter_command_ms > 1500) {
             preview_raw_meter_failed(&context, "timeout");
         }
+        if (video.session_spent && video.state == PREVIEW_VIDEO_IDLE && !quit) {
+            fprintf(stderr, "timing bridge high-speed-session-end ms=%lld\n",
+                    (long long)(sfos_camera2_now_ms() - context.started_ms));
+            quit = true;
+        }
+        if (video.high_speed_switch &&
+                (atomic_load_explicit(&context.results_seen, memory_order_acquire) ||
+                 sfos_camera2_now_ms() >= video.high_speed_switch_deadline_ms)) {
+            sfos_camera2_high_speed_video_end();
+            video.high_speed_switch = false;
+            fprintf(stderr, "timing bridge high-speed-switch-off ms=%lld\n",
+                    (long long)(sfos_camera2_now_ms() - context.started_ms));
+        }
         preview_video_step(&video, &context, session, &preview_callbacks, request,
                            focus_request);
+        preview_rate_step(&context, session, &preview_callbacks, request, focus_request,
+                          characteristics);
+        preview_gain_step(&gain, &context, session, &preview_callbacks, request, focus_request,
+                          characteristics, video.state == PREVIEW_VIDEO_RECORDING,
+                          video.session_spent || quit);
         sfos_camera2_sleep_10_ms();
     }
     if (atomic_load_explicit(&context.status.image_status,
@@ -4329,6 +4878,7 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
     }
 
 cleanup:
+    if (video.high_speed_switch) sfos_camera2_high_speed_video_end();
     // A recording still running when the preview ends (quit, timeout, camera
     // error) is finished, not lost.
     video.closing = true;
@@ -4393,6 +4943,11 @@ cleanup:
         }
     }
     if (reader) {
+        atomic_store_explicit(&context.closing, 1, memory_order_release);
+        for (int waited = 0; waited < 300 &&
+                atomic_load_explicit(&context.image_callbacks, memory_order_acquire) > 0; ++waited) {
+            sfos_camera2_sleep_10_ms();
+        }
         AImageReader_setImageListener(reader, NULL);
         AImageReader_delete(reader);
     }

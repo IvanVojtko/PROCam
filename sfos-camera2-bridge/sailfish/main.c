@@ -67,6 +67,7 @@ typedef void (*preview_set_video_fn)(int width, int height, int fps,
                                      int audio_sample_rate,
                                      int audio_channels);
 typedef void (*preview_set_max_fps_fn)(int fps);
+typedef void (*record_set_playback_fps_fn)(int fps);
 typedef int (*probe_vendor_tags_fn)(char *out, size_t out_size);
 typedef void (*record_set_vendor_fn)(const int32_t *tags, const int32_t *values,
                                      int count, int force_fps);
@@ -380,7 +381,7 @@ static void usage(FILE *stream, const char *program)
             "     [--raw-size WIDTHxHEIGHT] [--raw-format raw16|yuv|jpeg]\n"
             "     [--preview-format rgb|yuv] [--focus-x X --focus-y Y]\n"
             "     [--start-paused] [--max-fps FPS]\n"
-            "     [--video-size WIDTHxHEIGHT [--video-fps N]\n"
+            "     [--video-size WIDTHxHEIGHT [--video-fps N] [--playback-fps N]\n"
             "      [--video-bitrate BPS] [--stabilization on|off]\n"
             "      [--codec avc|hevc] [--audio on|off] [--audio-channels 1|2]]\n"
             "  %s --vendor-tags   (vendor characteristics by id, diagnostics)\n"
@@ -389,7 +390,8 @@ static void usage(FILE *stream, const char *program)
             "     [--bitrate BPS] [--stabilization on|off] [--codec avc|hevc]\n"
             "     [--orientation DEGREES] [--audio on|off]\n"
             "     [--audio-channels 1|2] [--repeat N] [--force]\n"
-            "     [--vendor TAG=VALUE]... [--force-fps]\n"
+            "     [--playback-fps N] [--vendor TAG=VALUE]... [--force-fps]\n"
+            "     (--playback-fps below the frame rate: slow motion, no sound)\n"
             "  %s --capture-jpeg --output PATH [--camera ID]\n"
             "     [--size WIDTHxHEIGHT] [--timeout SECONDS]\n"
             "     [--quality N] [--orientation DEGREES]\n"
@@ -832,6 +834,7 @@ int main(int argc, char **argv)
         int preview_force_fps = 0;
         int preview_max_fps = 0;
         int video_fps = 30;
+        int video_playback_fps = 0;
         int video_bitrate = 20000000;
         int stabilization = 1;
         int hevc = 0;
@@ -961,6 +964,12 @@ int main(int argc, char **argv)
                     fprintf(stderr, "Invalid --video-fps value\n");
                     return 2;
                 }
+            } else if (!strcmp(argv[index], "--playback-fps") && index + 1 < argc) {
+                if (parse_positive_int(argv[++index], &video_playback_fps) != 0 ||
+                        video_playback_fps > 240) {
+                    fprintf(stderr, "Invalid --playback-fps value\n");
+                    return 2;
+                }
             } else if (!strcmp(argv[index], "--video-bitrate") && index + 1 < argc) {
                 if (parse_positive_int(argv[++index], &video_bitrate) != 0) {
                     fprintf(stderr, "Invalid --video-bitrate value\n");
@@ -1065,6 +1074,12 @@ int main(int argc, char **argv)
                 set_vendor(preview_vendor_tags, preview_vendor_values, preview_vendor_count,
                            preview_force_fps);
             }
+            record_set_playback_fps_fn set_playback_fps =
+                (record_set_playback_fps_fn)android_dlsym(
+                    bridge, "sfos_camera2_record_set_playback_fps");
+            if (set_playback_fps) set_playback_fps(video_playback_fps);
+            else if (video_playback_fps > 0)
+                fprintf(stderr, "bridge has no slow motion; --playback-fps ignored\n");
             preview_set_video(video_width, video_height, video_fps,
                               video_bitrate, stabilization, hevc,
                               relay.capture.sample_rate,
@@ -1389,6 +1404,7 @@ int main(int argc, char **argv)
         int32_t vendor_values[8];
         int vendor_count = 0;
         int force_fps = 0;
+        int playback_fps = 0;
 
         if (!record_video || !record_audio_push) {
             fprintf(stderr, "The installed bridge does not support video "
@@ -1477,6 +1493,11 @@ int main(int argc, char **argv)
                 force = 1;
             } else if (!strcmp(argv[index], "--force-fps")) {
                 force_fps = 1;
+            } else if (!strcmp(argv[index], "--playback-fps") && index + 1 < argc) {
+                if (parse_positive_int(argv[++index], &playback_fps) != 0 || playback_fps > 240) {
+                    fprintf(stderr, "Invalid --playback-fps value\n");
+                    return 2;
+                }
             } else if (!strcmp(argv[index], "--vendor") && index + 1 < argc) {
                 /* TAG=VALUE, both decimal or 0x hex: an int32 vendor setting
                  * for the session and every request (diagnostics). */
@@ -1536,6 +1557,13 @@ int main(int argc, char **argv)
         if (set_vendor) {
             set_vendor(vendor_tags, vendor_values, vendor_count, force_fps);
         }
+        record_set_playback_fps_fn set_playback_fps = (record_set_playback_fps_fn)android_dlsym(
+            bridge, "sfos_camera2_record_set_playback_fps");
+        if (playback_fps > 0 && !set_playback_fps) {
+            fprintf(stderr, "The installed bridge has no slow motion.\n");
+            return 14;
+        }
+        if (set_playback_fps) set_playback_fps(playback_fps);
         result = record_video(camera_id, width, height, fps, bitrate,
                               seconds * 1000, stabilization, hevc, orientation,
                               capture.sample_rate,

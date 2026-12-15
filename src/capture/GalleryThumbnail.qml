@@ -22,26 +22,22 @@ MouseArea {
     opacity: hasCapture || busy || pendingImage.visible ? 1.0 : 0.0
     Behavior on opacity { FadeAnimation {} }
 
-    ListView {
-        id: list
-
+    // The model's newest entry itself, not a list of them scrolled to its
+    // first row. The deck collapses for a moment when the mode changes to
+    // video (this item's size goes negative and comes back), and a ListView
+    // whose rows followed that size came back showing another capture.
+    Item {
         anchors.fill: parent
-        interactive: false
         clip: true
-        model: root.captureModel
-        // Only the first (newest) entry is ever in view. A ListView keeps
-        // the item it shows when rows are inserted before it, so a new photo
-        // (inserted at the top) would stay hidden behind the previous one.
-        cacheBuffer: 0
-        onCountChanged: positionViewAtBeginning()
-        onModelChanged: positionViewAtBeginning()
-        delegate: Thumbnail {
-            width: root.width
-            height: root.height
-            source: model.url
-            mimeType: model.mimeType
-            sourceSize.width: width
-            sourceSize.height: height
+        visible: root.hasCapture
+
+        Thumbnail {
+            anchors.fill: parent
+            mimeType: root.captureModel ? root.captureModel.newestMimeType : ""
+            source: root.captureModel ? root.captureModel.newestUrl : ""
+            // Not the item's size, which passes through those values too.
+            sourceSize.width: Theme.itemSizeMedium
+            sourceSize.height: Theme.itemSizeMedium
             fillMode: Thumbnail.PreserveAspectCrop
             smooth: true
         }

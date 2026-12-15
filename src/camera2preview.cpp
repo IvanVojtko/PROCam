@@ -2,6 +2,7 @@
 #include "gyrotrace.h"
 #include "exifutils.h"
 #include "imageadjustments.h"
+#include "photoaspect.h"
 #include "previewaids.h"
 #include "previewnode.h"
 
@@ -37,7 +38,6 @@
 #include <cmath>
 #include <thread>
 
-static QRectF photoAspectRect(const QSizeF &size, const QString &aspect);
 
 // Milliseconds since this process started (from /proc), for start-up timing.
 qint64 procamMsSinceProcessStart()
@@ -313,7 +313,7 @@ QString Camera2Preview::saveThumbnail(int captureRotation)
     QImage image = rgbFrame().transformed(QTransform().rotate(captureRotation));
     if (m_captureMirror)
         image = image.mirrored(true, false);
-    image = image.copy(photoAspectRect(image.size(), m_photoAspect).toRect());
+    image = image.copy(PhotoAspect::rect(image.size(), capturedAspect()).toRect());
     const qreal zoom = frameCropZoom();
     if (zoom > 1.01) {
         const QSize size(qMax(1, int(image.width() / zoom)), qMax(1, int(image.height() / zoom)));
@@ -426,6 +426,16 @@ void Camera2Preview::setVideoFrameRate(int videoFrameRate)
         restart();
 }
 
+void Camera2Preview::setVideoPlaybackFrameRate(int videoPlaybackFrameRate)
+{
+    if (m_videoPlaybackFrameRate == videoPlaybackFrameRate || videoPlaybackFrameRate < 0)
+        return;
+    m_videoPlaybackFrameRate = videoPlaybackFrameRate;
+    emit videoPlaybackFrameRateChanged();
+    if (!m_videoSize.isEmpty())
+        restart();
+}
+
 void Camera2Preview::setVideoBitrate(int videoBitrate)
 {
     if (m_videoBitrate == videoBitrate || videoBitrate <= 0)
@@ -511,11 +521,21 @@ void Camera2Preview::parseRecordStatus(const QByteArray &payload,
         return;
     if (status == QLatin1String("started")) {
         emit recordingStarted(path);
-    } else if (status == QLatin1String("ok")) {
+        return;
+    }
+    if (status == QLatin1String("ok")) {
         finishRecording(true, QString());
     } else {
         finishRecording(false, QStringLiteral("Recording failed (%1)")
                         .arg(fields.value(QStringLiteral("code"))));
+    }
+    // A high-speed session (60 fps, slow motion) ends with its recording:
+    // the helper stops sending requests and exits (the camera's slow-motion
+    // pipeline stalls if the viewfinder goes on alone). A new session, once
+    // this payload has been dealt with.
+    if (m_videoStreamFrameRate > 30) {
+        appendRawCaptureLog(QStringLiteral("high-speed video session ended with its recording; restarting"));
+        QTimer::singleShot(0, this, [this]() { restart(); });
     }
 }
 
@@ -620,6 +640,7 @@ void Camera2Preview::setFill(bool fill)
     }
     m_fill = fill;
     emit fillChanged();
+    emit capturedAspectChanged();
     emit contentRectChanged();
     update();
 }
@@ -636,26 +657,20 @@ void Camera2Preview::setPhotoAspect(const QString &aspect)
     }
     m_photoAspect = aspect;
     emit photoAspectChanged();
+    emit capturedAspectChanged();
     emit contentRectChanged();
     update();
 }
 
-// Centre part of a frame of `size` the photo keeps: "16:9" crops the short
-// side (as RawPipeline does before rotating), anything else keeps it all.
-static QRectF photoAspectRect(const QSizeF &size, const QString &aspect)
+QString Camera2Preview::capturedAspect() const
 {
-    QRectF rect(QPointF(0, 0), size);
-    if (aspect != QLatin1String("16:9")) {
-        return rect;
+    if (m_fill) {
+        const QString own = PhotoAspect::fromSize(width(), height());
+        if (!own.isEmpty()) {
+            return own;
+        }
     }
-    if (size.width() >= size.height()) {
-        const qreal height = qMin(size.height(), size.width() * 9 / 16);
-        rect = QRectF(0, (size.height() - height) / 2, size.width(), height);
-    } else {
-        const qreal width = qMin(size.width(), size.height() * 9 / 16);
-        rect = QRectF((size.width() - width) / 2, 0, width, size.height());
-    }
-    return rect;
+    return m_photoAspect;
 }
 
 qreal Camera2Preview::zoom() const
@@ -1019,7 +1034,7 @@ bool Camera2Preview::frameGeometry(const QSizeF &imageSize, QRectF *drawRect,
     }
     const QRectF target(0, 0, width(), height());
     const qreal zoom = frameCropZoom();
-    const QRectF photo = photoAspectRect(imageSize, m_photoAspect);
+    const QRectF photo = PhotoAspect::rect(imageSize, capturedAspect());
     const QSizeF sourceSize(photo.width() / zoom, photo.height() / zoom);
     *sourceRect = QRectF(photo.center().x() - sourceSize.width() / 2,
                          photo.center().y() - sourceSize.height() / 2,
@@ -1275,7 +1290,7 @@ QVariantList Camera2Preview::documentPhotoCorners(int captureRotation) const
     const QSizeF frame = frameSize();
     const QTransform rotation = QTransform().rotate(captureRotation);
     const QRectF rotated = rotation.mapRect(QRectF(QPointF(0, 0), frame));
-    const QRectF photo = photoAspectRect(rotated.size(), m_photoAspect);
+    const QRectF photo = PhotoAspect::rect(rotated.size(), capturedAspect());
     const qreal zoom = frameCropZoom();
     SceneScan::Quad corners;
     for (int i = 0; i < 4; ++i) {
@@ -1469,6 +1484,9 @@ void Camera2Preview::geometryChanged(const QRectF &newGeometry, const QRectF &ol
     QQuickItem::geometryChanged(newGeometry, oldGeometry);
     if (newGeometry.size() != oldGeometry.size()) {
         emit contentRectChanged();
+        if (m_fill) {
+            emit capturedAspectChanged();
+        }
     }
 }
 
@@ -2232,6 +2250,7 @@ void Camera2Preview::startPreview()
     m_statsFrames = 0;
     m_statsParseNs = 0;
     const bool videoMode = m_videoSize.isValid() && !m_videoSize.isEmpty();
+    m_videoStreamFrameRate = 0;
     if (m_videoReady) {
         m_videoReady = false;
         emit videoReadyChanged();
@@ -2257,6 +2276,10 @@ void Camera2Preview::startPreview()
                   << QStringLiteral("--stabilization")
                   << QLatin1String(m_videoStabilization ? "on" : "off")
                   << QStringLiteral("--codec") << m_videoCodec;
+        if (m_videoPlaybackFrameRate > 0 && m_videoPlaybackFrameRate < m_videoFrameRate) {
+            arguments << QStringLiteral("--playback-fps")
+                      << QString::number(m_videoPlaybackFrameRate);
+        }
     } else if (m_jpegCaptureEnabled) {
         arguments << QStringLiteral("--jpeg-size") << m_captureSize
                   << QStringLiteral("--quality") << QString::number(m_jpegQuality)
@@ -2946,6 +2969,7 @@ void Camera2Preview::parseMetadata(const QByteArray &payload)
     }
     if (parsedFields.contains(QStringLiteral("video-stream"))) {
         const bool ready = parsedFields.value(QStringLiteral("video-stream")) == QLatin1String("1");
+        m_videoStreamFrameRate = ready ? parsedFields.value(QStringLiteral("fps")).toInt() : 0;
         qDebug() << "video-stream" << QString::fromLatin1(payload).trimmed();
         if (m_videoReady != ready) {
             m_videoReady = ready;

@@ -47,6 +47,10 @@ class Camera2Preview : public QQuickItem
     // Photo shape ("4:3" sensor frame or "16:9" crop): the drawn frame and
     // the instant thumbnail show only what the photo will contain.
     Q_PROPERTY(QString photoAspect READ photoAspect WRITE setPhotoAspect NOTIFY photoAspectChanged)
+    // The shape photos are taken in (the renderer's photo_aspect): the
+    // viewfinder's own with fill ("Full" shows a crop of the frame, so the
+    // photo is cropped the same), photoAspect otherwise.
+    Q_PROPERTY(QString capturedAspect READ capturedAspect NOTIFY capturedAspectChanged)
     Q_PROPERTY(qreal zoom READ zoom WRITE setZoom NOTIFY zoomChanged)
     Q_PROPERTY(QString focusMode READ focusMode WRITE setFocusMode NOTIFY focusModeChanged)
     Q_PROPERTY(qreal focusDistance READ focusDistance WRITE setFocusDistance NOTIFY focusDistanceChanged)
@@ -87,6 +91,10 @@ class Camera2Preview : public QQuickItem
     // it without restarting the viewfinder.
     Q_PROPERTY(QSize videoSize READ videoSize WRITE setVideoSize NOTIFY videoSizeChanged)
     Q_PROPERTY(int videoFrameRate READ videoFrameRate WRITE setVideoFrameRate NOTIFY videoFrameRateChanged)
+    // Slow motion: the rate the recordings play at when it is below
+    // videoFrameRate (120 recorded, 30 played: four times slower, no
+    // sound). 0: as recorded.
+    Q_PROPERTY(int videoPlaybackFrameRate READ videoPlaybackFrameRate WRITE setVideoPlaybackFrameRate NOTIFY videoPlaybackFrameRateChanged)
     Q_PROPERTY(int videoBitrate READ videoBitrate WRITE setVideoBitrate NOTIFY videoBitrateChanged)
     Q_PROPERTY(bool videoStabilization READ videoStabilization WRITE setVideoStabilization NOTIFY videoStabilizationChanged)
     // "avc" (H.264) or "hevc"; the bridge falls back to avc without an HEVC encoder.
@@ -181,6 +189,7 @@ public:
     void setFill(bool fill);
     QString photoAspect() const;
     void setPhotoAspect(const QString &aspect);
+    QString capturedAspect() const;
 
     qreal zoom() const;
     void setZoom(qreal zoom);
@@ -236,6 +245,8 @@ public:
     void setVideoSize(const QSize &videoSize);
     int videoFrameRate() const { return m_videoFrameRate; }
     void setVideoFrameRate(int videoFrameRate);
+    int videoPlaybackFrameRate() const { return m_videoPlaybackFrameRate; }
+    void setVideoPlaybackFrameRate(int videoPlaybackFrameRate);
     int videoBitrate() const { return m_videoBitrate; }
     void setVideoBitrate(int videoBitrate);
     bool videoStabilization() const { return m_videoStabilization; }
@@ -368,6 +379,7 @@ signals:
     void mirrorChanged();
     void fillChanged();
     void photoAspectChanged();
+    void capturedAspectChanged();
     void zoomChanged();
     void focusModeChanged();
     void focusDistanceChanged();
@@ -404,6 +416,7 @@ signals:
     void videoSizeChanged();
     void captureMirrorChanged();
     void videoFrameRateChanged();
+    void videoPlaybackFrameRateChanged();
     void videoBitrateChanged();
     void videoStabilizationChanged();
     void videoCodecChanged();
@@ -569,6 +582,10 @@ private:
     QProcess *m_process = nullptr;
     QSize m_videoSize;
     int m_videoFrameRate = 30;
+    int m_videoPlaybackFrameRate = 0;
+    // The running session's video frame rate as the helper reports it
+    // (30 when it fell back from a higher one); 0 without a video stream.
+    int m_videoStreamFrameRate = 0;
     int m_videoBitrate = 20000000;
     bool m_videoStabilization = true;
     QString m_videoCodec = QStringLiteral("avc");

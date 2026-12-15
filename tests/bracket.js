@@ -161,7 +161,7 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   const overlay=read('src/settings/SettingsOverlay.qml');
   assert(overlay.includes('readonly property bool active: Settings.global.captureMode === "image" || video'));
   assert(overlay.includes('visible: opacity > 0.0 && !camera2BottomDeck.active\n'));
-  assert(overlay.includes('qtCamera: camera2BottomDeck.video'));
+  assert(overlay.includes('flipOnly: camera2BottomDeck.video'));
   assert(!overlay.includes('onClicked: Settings.global.captureMode = "video"'));
   assert(read('camera.qml').includes('fillMode: Settings.global.viewfinderFill ? VideoOutput.PreserveAspectCrop'));
   assert(read('src/capture/CaptureOverlay.qml').includes('captureView.showVideoBrightness()'));
@@ -201,7 +201,7 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   // RAW-metered night bursts do not clip what is lit: offered earlier, with
   // a hint under the top bar when the scene turns dark.
   assert(source.includes('readonly property bool _nightRawMetered: Settings.global.rawMetering'));
-  assert(overlay.includes('text: "Dark scene: try Night mode"') && overlay.includes('onClicked: Settings.nightMode = true'));
+  assert(overlay.includes('//% "Dark scene: try Night mode"') && overlay.includes('qsTrId("procam-night-hint-dark-scene")') && overlay.includes('onClicked: Settings.nightMode = true'));
   assert(overlay.includes('Date.now() - nightHint.lastShownMs > 60000'));
   assert(read('src/capture/CaptureOverlay.qml').includes('captureView.nightCaptureRunning'));
   assert(source.includes('onSceneDarkChanged: if (!sceneDark) Settings.nightMode = false'));
@@ -256,7 +256,24 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
     assert(source.includes('documentWhitePaper: Settings.global.documentWhitePaper'));
     assert(settings.includes('property bool documentWhitePaper: true'));
     assert(read('src/camera2preview.cpp').includes('result.documentFocus = SceneScan::documentFocusPoint(luma, result.document.corners);'));
-    assert(read('src/declarativecameraextensions.cpp').includes('const QImage white = SceneScan::whitenedPaper(scan, &paperShare);'));
+    assert(read('src/declarativecameraextensions.cpp').includes('const QImage white = SceneScan::whitenedPaper(scan, &paperShare, &whitePoint, &blackPoint);'));
+  }
+  // A scan is cut down to the document before the photo is moved into
+  // place: the gallery kept showing the whole photo it had seen first under
+  // that name. Every capture says whether it is one.
+  {
+    assert(source.includes('extensions.setDocumentCapture(captureView._camera2BracketBasePath,\n'
+                           + '                                              captureView._pendingDocumentCorners || [],'));
+    assert(source.includes('if (mimeType === "image/jpeg" && extensions.finishDocument(path))\n            return'));
+    assert(!source.includes('_documentCaptures'));
+    const extensions = read('src/declarativecameraextensions.cpp');
+    assert(!extensions.includes('::cropDocument('));
+    // The only moves of a photo into place that are not through publishPhoto
+    // are its own and those of the photo details (JSON).
+    const moves = extensions.split('PhotoStage::publish(').slice(1);
+    assert(moves.filter(move => !move.startsWith('jsonSidecarPath(staged)')).length === 1);
+    assert(extensions.includes('    return PhotoStage::publish(staged, target, error);'));
+    assert(extensions.split('!publishPhoto(staged, ').length - 1 === 3);
   }
   // A flash photo is a burst under the flash lit as a torch: lit at the
   // press, the burst planned once the exposure has settled, out when the
@@ -281,7 +298,11 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   assert(overlay.includes('case "rawSave": return rawSaveSettingComponent'));
   // 16:9 from the per-camera aspect ratio, cropped by the renderer and shown by the viewfinder.
   assert(settings.includes('aspectRatio === CameraConfigs.AspectRatio_16_9 ? "16:9" : "4:3"'));
-  assert(source.includes('metadata.photo_aspect = Settings.photoAspect'));
+  // "Full" viewfinder: the photo takes the viewfinder's own shape.
+  assert(source.includes('metadata.photo_aspect = camera2Viewfinder && camera2Viewfinder.capturedAspect'));
+  assert(read('src/camera2preview.cpp').includes('PhotoAspect::fromSize(width(), height())'));
+  // The top-bar chip goes Full -> 4:3 -> 16:9 for photos.
+  assert(overlay.includes('Settings.mode.aspectRatio = CameraConfigs.AspectRatio_4_3\n                        Settings.global.viewfinderFill = false'));
   // Photo mode uses the photo aspect; video recorded from the viewfinder is 16:9.
   assert(read('camera.qml').includes('photoAspect: videoMode ? "16:9" : Settings.photoAspect'));
   assert(read('src/rawpipeline.cpp').includes('cropToAspect(image, aspect);'));
@@ -408,4 +429,174 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   assert(math.includes('toneEnds(smoothLuma[i]) + (curved - smoothLuma[i])'));
   assert(math.includes('const float floor = deviation.empty() ? 0.0f : 1.5f * 1.4826f'));
   console.log('Tone noise checks passed.');
+}
+
+// The screen stays on while ProCam's own recorder runs; the cover shows the
+// newest capture (index 0 of the newest-first model), also after a new one.
+{
+  const page=read('src/CameraPage.qml');
+  assert(/preventBlanking:[^}]*captureView\._camera2Recording/.test(page));
+  const cover=read('cover/CameraCover.qml');
+  assert(cover.includes('property int coverIndex: galleryActive ? galleryIndex : 0'));
+  assert(!cover.includes('captureModel.count - 1'));
+  assert(/target: captureModel\s*\n\s*onCountChanged: repositionTimer\.restart\(\)/.test(cover));
+  console.log('Recording blanking and cover checks passed.');
+}
+
+// A photo tap focuses for a few seconds, then continuous focus again; a
+// long-press locks (photo and video). The timer never resets focus in the
+// middle of a capture.
+{
+  const overlay=read('src/capture/CaptureOverlay.qml'), view=read('src/capture/CaptureView.qml');
+  assert(overlay.includes('if (captureView._captureOnFocus || !captureView._camera2PreviewActive) return'));
+  assert(!overlay.includes('captureView.lockFocus(focusPoint)'));
+  assert(overlay.includes('                captureView.setFocusPoint(focusPoint)'));
+  assert(/else if \(captureView\.captureBusy\) \{[^}]*restart\(\)/.test(view));
+  console.log('Tap focus checks passed.');
+}
+
+// Continuous AF already in focus: the lock trigger is sent without waiting.
+{
+  const preview=read('sfos-camera2-bridge/android/preview.c');
+  const lock=preview.slice(preview.indexOf('static bool preview_lock_focus('), preview.indexOf('static void preview_unlock_focus('));
+  assert(lock.includes('before == ACAMERA_CONTROL_AF_STATE_PASSIVE_FOCUSED'));
+  assert(lock.indexOf('ACameraCaptureSession_capture(') < lock.indexOf('if (already_focused)'), 'the trigger is still sent');
+  assert(lock.indexOf('if (already_focused)') < lock.indexOf('while (sfos_camera2_now_ms() - started < 1000)'));
+  console.log('Focus wait checks passed.');
+}
+
+// The camera roll (and the cover) loads once the Camera2 viewfinder runs,
+// also when the overlay was ready first.
+{
+  const view=read('src/capture/CaptureView.qml');
+  assert(/on_Camera2PreviewActiveChanged: \{\s*if \(_camera2PreviewActive && captureOverlay\) loaded\(\)/.test(view));
+  console.log('Camera roll loading checks passed.');
+}
+
+// Closing ProCam while photos render: the process stays until they are saved.
+{
+  const main=read('camera.cpp'), ext=read('src/declarativecameraextensions.cpp');
+  assert(main.includes('app->setQuitOnLastWindowClosed(false);') && main.includes('finishPhotosBeforeQuit(app.data(), view.data());'));
+  assert(main.includes('property("procamBusyRenders")') && main.includes('property("camera2CaptureBusy")'));
+  assert(main.includes('unregisterService(QStringLiteral("com.procam.camera"))'));
+  assert(read('application.pro').includes('QT += qml quick dbus') && read('rpm/procam.spec').includes('pkgconfig(Qt5DBus)'));
+  // Every start and end of a render is reported.
+  assert.equal(ext.split('reportBusyRenders();').length - 1, 8);
+  console.log('Finish-before-quit checks passed.');
+}
+
+// Video mode keeps the front / rear flip on installs where Qt Multimedia's
+// front camera id was never stored (Camera2's id is the fallback), the swipe
+// uses the same flip, and the shutter shows "stop" with a pulsing ring for
+// either recorder.
+{
+  const buttons=read('src/settings/CameraSwitchButtons.qml'), overlay=read('src/settings/SettingsOverlay.qml');
+  const capture=read('src/capture/CaptureOverlay.qml');
+  assert(buttons.includes('var front = Settings.global.frontFacingDeviceId || found.front'));
+  assert(buttons.includes('onFrontFacingDeviceIdChanged: root.refresh()'));
+  assert(/function flipCamera\(\) \{[^}]*cameraSwitchButtons\.flip\(\)/.test(overlay));
+  assert(!overlay.includes('camera.hasCameraOnBothSides) return'));
+  assert(capture.includes('property bool canStopVideo: startRecordTimer.running || captureView.recording'));
+  assert(/border\.color: "#ff3b30"\s*\n\s*visible: captureView\.recording/.test(capture));
+  console.log('Video flip and recording shutter checks passed.');
+}
+
+// A lagging viewfinder asks for a lower frame rate; photo requests keep theirs.
+assert(bridge.includes('#define PREVIEW_RATE_SLOW_MS 250'));
+assert(bridge.includes('const int32_t *fps_range = !still && context->rate_low ? context->low_fps_range'));
+assert(/preview_rate_step\(&context, session, &preview_callbacks, request, focus_request,\s+characteristics\);\s+preview_gain_step\(&gain, &context, session, &preview_callbacks, request, focus_request,\s+characteristics, video\.state == PREVIEW_VIDEO_RECORDING,\s+video\.session_spent \|\| quit\);\s+sfos_camera2_sleep_10_ms\(\);/.test(bridge));
+assert(bridge.includes('latency_ms * 4 > context->rate_entry_latency_ms * 3'));
+assert(!bridge.includes('PROCAM_PREVIEW_USAGE') && !bridge.includes('PROCAM_STILL_USAGE'));
+console.log('Viewfinder frame rate checks passed.');
+
+// The gallery thumbnail shows the model's newest entry itself: no list
+// that can lose its place when the deck collapses on a mode change.
+{
+  const thumbnail=read('src/capture/GalleryThumbnail.qml');
+  const model=read('src/capturemodel.cpp');
+  assert(!/\bListView\s*\{/.test(thumbnail));
+  assert(thumbnail.includes('source: root.captureModel ? root.captureModel.newestUrl : ""'));
+  assert(thumbnail.includes('sourceSize.width: Theme.itemSizeMedium'));
+  assert(read('src/capturemodel.h').includes('Q_PROPERTY(QUrl newestUrl READ newestUrl NOTIFY newestChanged)'));
+  for (const signal of ['rowsInserted', 'rowsRemoved', 'modelReset']) {
+    assert(model.includes('connect(this, &QAbstractItemModel::' + signal + ', this, &CaptureModel::updateNewest);'));
+  }
+  assert(read('src/settings/SettingsOverlay.qml').includes('width: Math.max(0, Math.min(Theme.itemSizeMedium,'));
+  console.log('Gallery thumbnail checks passed.');
+}
+
+// 60 fps and slow-motion video: the bitrate follows the frame rate, the
+// camera service's slow-motion switch is never left on, and slow motion
+// stretches the frame times without a sound track.
+{
+  const settings=read('src/settings.qml');
+  const body=settings.match(/function camera2VideoBitrate\(resolution, codec, scale, frameRate\) \{([\s\S]*?)\n    \}/)[1];
+  const bitrate=new Function('resolution','codec','scale','frameRate',body);
+  assert.strictEqual(bitrate('1080p','avc',1,'30'),20000000);
+  assert.strictEqual(bitrate('1080p','avc',1,undefined),20000000);
+  assert.strictEqual(bitrate('1080p','avc',1,'60'),30000000);
+  assert.strictEqual(bitrate('1080p','hevc',1,'60'),21000000);
+  assert.strictEqual(bitrate('1080p','avc',1,'slow'),60000000);
+  assert.strictEqual(bitrate('1080p','hevc',0.5,'slow'),21000000);
+  assert.strictEqual(bitrate('2160p','avc',1,'60'),60000000);
+  const app=read('camera.qml');
+  assert(app.includes('videoFrameRate: videoFrameRateMode === "slow" ? 120 : videoFrameRateMode === "60" ? 60 : 30'));
+  assert(app.includes('videoPlaybackFrameRate: videoFrameRateMode === "slow" ? 30 : 0'));
+  const common=read('sfos-camera2-bridge/android/camera2_common.c');
+  assert(common.includes('#define MTK_SMVR_BATCH_ENABLE_PROPERTY "vendor.debug.smvrb.enable"'));
+  assert(common.includes('strcmp(supported, "1") != 0'));
+  const preview=read('sfos-camera2-bridge/android/preview.c');
+  // Cleared before every session, at the first frame, and on every way out.
+  assert(/sfos_camera2_high_speed_video_end\(\);\n    if \(g_preview_video\.width > 0/.test(preview));
+  assert(/if \(video\.high_speed_switch &&\s+\(atomic_load_explicit\(&context\.results_seen, memory_order_acquire\) \|\|/.test(preview));
+  assert(preview.includes('cleanup:\n    if (video.high_speed_switch) sfos_camera2_high_speed_video_end();'));
+  assert(preview.includes('context.viewfinder_gap_ns = 1000000000LL / 30 - 4000000;'));
+  const record=read('sfos-camera2-bridge/android/video_record.c');
+  assert(record.includes('cleanup:\n    if (high_speed_switch) sfos_camera2_high_speed_video_end();'));
+  const recorder=read('sfos-camera2-bridge/android/recorder.c');
+  assert(recorder.includes('if (config->audio_channels > 0 && !recorder_slow_motion(config)) {'));
+  assert(recorder.includes('+ (info->presentationTimeUs - track->first_us) * recorder->config.fps\n                  / recorder->config.playback_fps;'));
+  // A high-speed session never goes back to viewfinder-only requests after
+  // a recording (the camera's slow-motion pipe stalls): it stops, ends, and
+  // the app starts a new one.
+  const stop=preview.slice(preview.indexOf('static void preview_video_stop('), preview.indexOf('static void preview_video_finish('));
+  assert(/if \(video->high_speed\) \{\s+video->session_spent = true;\s+if \(session\) ACameraCaptureSession_stopRepeating\(session\);\s+\} else \{\s+ACaptureRequest_removeTarget/.test(stop));
+  assert(preview.includes('if (!video->closing && !video->session_spent) preview_video_prepare(video);'));
+  assert(/if \(video\.session_spent && video\.state == PREVIEW_VIDEO_IDLE && !quit\) \{[^}]*quit = true;/.test(preview));
+  assert(preview.includes('if (video.session_spent) continue;'));
+  const viewfinder=read('src/camera2preview.cpp');
+  assert(/if \(m_videoStreamFrameRate > 30\) \{[^}]*QTimer::singleShot\(0, this, \[this\]\(\) \{ restart\(\); \}\);/.test(viewfinder));
+  // The camera's own exposure has next to no gain in the high-speed modes:
+  // the bridge takes over when the viewfinder stays dark, with the app's
+  // manual exposure still first and photo requests left alone.
+  assert(/if \(!still && sensor_sensitivity == 0 && exposure_time_ns == 0 &&\s+context->gain_sensitivity > 0 && context->gain_exposure_time_ns > 0\) \{\s+sensor_sensitivity = context->gain_sensitivity;/.test(preview));
+  assert(preview.includes('sfos_camera2_set_manual_sensor(metadata, request, sensor_sensitivity, exposure_time_ns);'));
+  const gainStep=preview.slice(preview.indexOf('static void preview_gain_step('), preview.indexOf('static void preview_status_json('));
+  assert(/if \(!gain->active \|\| !session \|\| spent\) return;/.test(gainStep));
+  assert(/if \(context->sensor_sensitivity != 0 \|\| context->exposure_time_ns != 0\) \{[^}]*context->gain_sensitivity = 0;/.test(gainStep));
+  assert(gainStep.includes('if (now - gain->dark_since_ms < PREVIEW_GAIN_DARK_MS) return;'));
+  assert(gainStep.includes('if (manual && product < gain->product_taken / PREVIEW_GAIN_RELEASE) {'));
+  assert(gainStep.includes('const double most = recording ? 1.41 : 2.0;'));
+  assert(preview.includes('gain->iso_max = range[1] < PREVIEW_GAIN_ISO_MAX ? range[1] : PREVIEW_GAIN_ISO_MAX;'));
+  assert(preview.includes('preview_gain_init(&gain, characteristics, video.config.fps);'));
+  // The viewfinder reader is deleted only when no frame callback is in it
+  // (AImageReader_delete() waits for the callback thread with its lock held).
+  assert(/atomic_fetch_add_explicit\(&context->image_callbacks, 1, memory_order_acq_rel\);\s+if \(!atomic_load_explicit\(&context->closing, memory_order_acquire\)\) \{\s+preview_image_frame\(context, reader\);/.test(preview));
+  assert(/atomic_store_explicit\(&context\.closing, 1, memory_order_release\);\s+for \(int waited = 0; waited < 300 &&\s+atomic_load_explicit\(&context\.image_callbacks, memory_order_acquire\) > 0; \+\+waited\) \{\s+sfos_camera2_sleep_10_ms\(\);\s+\}\s+AImageReader_setImageListener\(reader, NULL\);\s+AImageReader_delete\(reader\);/.test(preview));
+  // The encoder is held to its bitrate: its output is measured a second at
+  // a time and the request lowered (never raised above the target).
+  const recorderSource=read('sfos-camera2-bridge/android/recorder.c');
+  const rateStep=recorderSource.slice(recorderSource.indexOf('static void recorder_rate_step('), recorderSource.indexOf('static int recorder_sample('));
+  assert(rateStep.includes('if (span_us < RECORDER_RATE_WINDOW_US) return;'));
+  assert(rateStep.includes('if (ratio > 1.1 || (ratio < 0.8 && recorder->rate_requested < target)) wanted /= ratio;'));
+  assert(/if \(wanted > target\) wanted = target;\s+if \(wanted < target \/ 4\) wanted = target \/ 4;/.test(rateStep));
+  assert(rateStep.includes('AMediaFormat_setInt32(parameters, "video-bitrate", (int32_t)wanted);'));
+  assert(recorderSource.includes('if (track == &recorder->video) recorder_rate_step(recorder, info);'));
+  // No stabilization in the slow-motion pipeline (60 fps, slow motion):
+  // the chip shows it off and says so; the setting is kept for 30 fps.
+  const overlayFps=read('src/settings/SettingsOverlay.qml');
+  assert(overlayFps.includes('captureView.camera2Viewfinder.videoFrameRateMode !== "30"'));
+  assert(overlayFps.includes('readonly property bool on: Settings.global.videoStabilization && !unavailable'));
+  assert(overlayFps.includes('videoNotice.show(overlay.videoStabilizationUnavailableText())'));
+  console.log('High frame rate video checks passed.');
 }

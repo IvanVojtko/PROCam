@@ -96,6 +96,29 @@ ApplicationWindow {
         filters: [ qrFilter ]
     }
 
+    // 60 fps and slow motion only exist at some sizes (1080p on the Jolla
+    // Phone 2): choosing such a rate at a larger size takes the size down to
+    // 1080p, and choosing a size without the rate takes the rate back to 30.
+    function camera2VideoRateAt(resolution, rate) {
+        return Settings.camera2VideoFrameRates(camera2Preview.cameraId, resolution).indexOf(rate) >= 0
+    }
+
+    Connections {
+        target: Settings.global
+        onCamera2VideoFrameRateChanged: {
+            var rate = Settings.global.camera2VideoFrameRate
+            if (rate !== "30" && !camera2VideoRateAt(Settings.global.camera2VideoResolution, rate)
+                    && camera2VideoRateAt("1080p", rate))
+                Settings.global.camera2VideoResolution = "1080p"
+        }
+        onCamera2VideoResolutionChanged: {
+            var rate = Settings.global.camera2VideoFrameRate
+            if (rate !== "30" && !camera2VideoRateAt(Settings.global.camera2VideoResolution, rate)
+                    && camera2VideoRateAt("", rate))
+                Settings.global.camera2VideoFrameRate = "30"
+        }
+    }
+
     Camera2Preview {
         id: camera2Preview
 
@@ -151,8 +174,19 @@ ApplicationWindow {
         videoSize: videoMode ? Settings.camera2VideoSize(videoResolution) : Qt.size(0, 0)
         videoStabilization: Settings.global.videoStabilization
         videoCodec: Settings.global.camera2VideoCodec
+        // "30", "60" or "slow" (120 frames a second played at 30): the
+        // setting where this camera has it at this size, else 30. The rate
+        // and the size follow each other, the last choice winning
+        // (the Connections above).
+        readonly property string videoFrameRateMode:
+            Settings.camera2VideoFrameRates(cameraId, videoResolution)
+                    .indexOf(Settings.global.camera2VideoFrameRate) >= 0
+            ? Settings.global.camera2VideoFrameRate : "30"
+        videoFrameRate: videoFrameRateMode === "slow" ? 120 : videoFrameRateMode === "60" ? 60 : 30
+        videoPlaybackFrameRate: videoFrameRateMode === "slow" ? 30 : 0
         videoBitrate: Settings.camera2VideoBitrate(videoResolution, videoCodec,
-                                                   Settings.global.camera2VideoBitrateScale)
+                                                   Settings.global.camera2VideoBitrateScale,
+                                                   videoFrameRateMode)
         // HDR merges RAW16 bursts whatever the capture format; JPEG mode then
         // streams RAW instead of JPEG.
         readonly property bool hdrCapture: Settings.global.hdrBurst || Settings.nightMode

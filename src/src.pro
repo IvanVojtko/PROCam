@@ -52,7 +52,7 @@ SOURCES += rawbracket.cpp \
         cameraconfigs.cpp
 
 HEADERS += rawbracket.h rawbracketmath.h \
-        rawpipeline.h rawpipelinemath.h rawframecheck.h raisr.h mldenoise.h \
+        rawpipeline.h rawpipelinemath.h rawframecheck.h raisr.h mldenoise.h photoaspect.h \
         previewsize.h previewaids.h videoencoderlimits.h storagefolders.h photostage.h \
         camera2preview.h gyrotrace.h \
         scenescan.h \

@@ -7,6 +7,7 @@
 #include "dnglensshading.h"
 #include "mldenoise.h"
 #include "imageadjustments.h"
+#include "photoaspect.h"
 
 #include <QDebug>
 #include <QDir>
@@ -373,11 +374,8 @@ bool renderYuvImage(const QStringList &metadataPaths, const RenderSettings &sett
         options.whitePoint = true;
         options.clarity = 0.4;
         options.saturation = 1.05;
-        if (m.value(QStringLiteral("photo_aspect")).toString() == QLatin1String("16:9")) {
-            const int longSide = std::max(frames[0].width, frames[0].height);
-            const int shortSide = std::min(frames[0].width, frames[0].height);
-            options.keptShortSide = std::min(1.0, longSide * 9.0 / 16.0 / shortSide);
-        }
+        options.keptShortSide = PhotoAspect::keptShortSide(
+                frames[0].width, frames[0].height, m.value(QStringLiteral("photo_aspect")).toString());
     }
     const double zoomRatio = settings.zoom > 0 ? settings.zoom : number(m, "zoom_ratio");
     options.zoom = zoomRegion(zoomRatio, frames[0].width & ~1, frames[0].height & ~1);
@@ -761,11 +759,8 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             options.whitePoint = true;
             options.clarity = 0.4;
             options.saturation *= 1.05;
-            if (m.value(QStringLiteral("photo_aspect")).toString() == QLatin1String("16:9")) {
-                const int longSide = std::max(shape.width, shape.height);
-                const int shortSide = std::min(shape.width, shape.height);
-                options.keptShortSide = std::min(1.0, longSide * 9.0 / 16.0 / shortSide);
-            }
+            options.keptShortSide = PhotoAspect::keptShortSide(
+                    shape.width, shape.height, m.value(QStringLiteral("photo_aspect")).toString());
         }
         // Noise relative to signal at metered mid grey, after merging.
         const double effectiveFrames = 1.0 + (mergedFrames - 1) * (1.0 - mergeStats.rejection);
@@ -918,19 +913,14 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
     }
 }
 
-// Centre crop of the short side for a wider photo aspect ("16:9"; "4:3" is
-// the sensor's own), before rotation, so portrait photos become 9:16.
+// Centre crop to the photo's shape (PhotoAspect: "16:9", or the "Full"
+// viewfinder's own such as "20:9"; "4:3" is the sensor's own), before
+// rotation, so portrait photos become 9:16.
 void cropToAspect(QImage *image, const QString &aspect)
 {
-    if (aspect != QLatin1String("16:9") || image->isNull()) return;
-    const bool landscape = image->width() >= image->height();
-    const int longSide = landscape ? image->width() : image->height();
-    const int shortSide = landscape ? image->height() : image->width();
-    const int wanted = (longSide * 9 / 16) & ~1;
-    if (wanted <= 0 || wanted >= shortSide) return;
-    const int offset = ((shortSide - wanted) / 2) & ~1;
-    *image = landscape ? image->copy(0, offset, image->width(), wanted)
-                       : image->copy(offset, 0, wanted, image->height());
+    if (image->isNull()) return;
+    const QRect kept = PhotoAspect::pixelRect(image->size(), aspect);
+    if (kept.size() != image->size()) *image = image->copy(kept);
 }
 
 } // namespace

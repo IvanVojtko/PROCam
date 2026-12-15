@@ -5,6 +5,9 @@
 
 #include "3rdparty/quirc/quirc.h"
 
+// src/quirc.c: grids from round finder patterns, after quirc_end().
+extern "C" int procam_quirc_group_round(struct quirc *q);
+
 #include <QLineF>
 #include <QTextCodec>
 
@@ -454,30 +457,38 @@ std::vector<QrCode> findQrCodes(const PreviewAnalysis::LumaView &luma)
         return codes;
     binarize(luma, quirc_begin(decoder.get(), nullptr, nullptr));
     quirc_end(decoder.get());
-    const int count = quirc_count(decoder.get());
     std::unique_ptr<quirc_code> code(new quirc_code);
     std::unique_ptr<quirc_data> data(new quirc_data);
-    for (int i = 0; i < count; ++i) {
-        quirc_extract(decoder.get(), i, code.get());
-        quirc_decode_error_t error = quirc_decode(code.get(), data.get());
-        if (error == QUIRC_ERROR_FORMAT_ECC || error == QUIRC_ERROR_DATA_ECC) {
-            // Perhaps mirrored (seen through glass, or printed so).
-            quirc_flip(code.get());
-            error = quirc_decode(code.get(), data.get());
+    auto decodeGrids = [&](int first) {
+        const int count = quirc_count(decoder.get());
+        for (int i = first; i < count; ++i) {
+            quirc_extract(decoder.get(), i, code.get());
+            quirc_decode_error_t error = quirc_decode(code.get(), data.get());
+            if (error == QUIRC_ERROR_FORMAT_ECC || error == QUIRC_ERROR_DATA_ECC) {
+                // Perhaps mirrored (seen through glass, or printed so).
+                quirc_flip(code.get());
+                error = quirc_decode(code.get(), data.get());
+            }
+            if (error != QUIRC_SUCCESS || data->payload_len <= 0)
+                continue;
+            QrCode result;
+            result.text = payloadText(*data);
+            for (int k = 0; k < 4; ++k)
+                result.corners[k] = QPointF((code->corners[k].x + 0.5) / luma.width,
+                                            (code->corners[k].y + 0.5) / luma.height);
+            const bool duplicate = std::any_of(codes.begin(), codes.end(), [&](const QrCode &other) {
+                return other.text == result.text;
+            });
+            if (!duplicate)
+                codes.push_back(result);
         }
-        if (error != QUIRC_SUCCESS || data->payload_len <= 0)
-            continue;
-        QrCode result;
-        result.text = payloadText(*data);
-        for (int k = 0; k < 4; ++k)
-            result.corners[k] = QPointF((code->corners[k].x + 0.5) / luma.width,
-                                        (code->corners[k].y + 0.5) / luma.height);
-        const bool duplicate = std::any_of(codes.begin(), codes.end(), [&](const QrCode &other) {
-            return other.text == result.text;
-        });
-        if (!duplicate)
-            codes.push_back(result);
-    }
+        return count;
+    };
+    const int grids = decodeGrids(0);
+    // Codes with round finder patterns, only when the ordinary grids gave
+    // nothing (src/quirc.c).
+    if (codes.empty() && procam_quirc_group_round(decoder.get()) > 0)
+        decodeGrids(grids);
     return codes;
 }
 
@@ -840,9 +851,11 @@ QPointF documentFocusPoint(const PreviewAnalysis::LumaView &luma, const Quad &c)
     return best;
 }
 
-QImage whitenedPaper(const QImage &source, double *paperShare)
+QImage whitenedPaper(const QImage &source, double *paperShare, double *whitePoint, double *blackPoint)
 {
     if (paperShare) *paperShare = 0;
+    if (whitePoint) *whitePoint = 0;
+    if (blackPoint) *blackPoint = 0;
     const QImage image = source.convertToFormat(QImage::Format_RGB32);
     const int width = image.width(), height = image.height();
     if (image.isNull() || width < 64 || height < 64) return source;
@@ -941,35 +954,241 @@ QImage whitenedPaper(const QImage &source, double *paperShare)
             level[k] = top * (1 - wy) + bottom * wy;
         }
     };
-    // A page is mostly paper: pixels within a quarter of that level.
-    long near = 0, sampled = 0;
-    for (int y = 0; y < height; y += 4) {
+    // The page relative to its paper (1 = paper, linear light), every
+    // fourth pixel each way. A page is mostly paper: pixels within a quarter
+    // of that level. On the edge of print: a step in green across the pixel.
+    const int step = 4;
+    const int sampleW = (width + step - 1) / step, sampleH = (height + step - 1) / step;
+    std::vector<float> samples(std::size_t(sampleW) * sampleH * 3);
+    std::vector<unsigned char> onEdge(std::size_t(sampleW) * sampleH);
+    long near = 0;
+    for (int sy = 0; sy < sampleH; ++sy) {
+        const int y = sy * step;
         const QRgb *line = reinterpret_cast<const QRgb *>(image.constScanLine(y));
-        for (int x = 0; x < width; x += 4) {
+        const QRgb *above = reinterpret_cast<const QRgb *>(image.constScanLine(std::max(0, y - 1)));
+        const QRgb *below = reinterpret_cast<const QRgb *>(image.constScanLine(std::min(height - 1, y + 1)));
+        for (int sx = 0; sx < sampleW; ++sx) {
+            const int x = sx * step;
             float level[3];
             paperAt(x, y, level);
-            const float r = linear[qRed(line[x])] / level[0], g = linear[qGreen(line[x])] / level[1],
-                    b = linear[qBlue(line[x])] / level[2];
-            near += r > 0.75f && g > 0.75f && b > 0.75f;
-            ++sampled;
+            float *sample = &samples[(std::size_t(sy) * sampleW + sx) * 3];
+            sample[0] = linear[qRed(line[x])] / level[0];
+            sample[1] = linear[qGreen(line[x])] / level[1];
+            sample[2] = linear[qBlue(line[x])] / level[2];
+            near += sample[0] > 0.75f && sample[1] > 0.75f && sample[2] > 0.75f;
+            const float across = std::abs(linear[qGreen(line[std::min(width - 1, x + 1)])]
+                    - linear[qGreen(line[std::max(0, x - 1)])]);
+            const float along = std::abs(linear[qGreen(below[x])] - linear[qGreen(above[x])]);
+            onEdge[std::size_t(sy) * sampleW + sx] = std::max(across, along) > 0.12f * level[1];
         }
     }
+    const long sampled = long(sampleW) * sampleH;
     const double share = sampled ? double(near) / sampled : 0.0;
     if (paperShare) *paperShare = share;
     if (share < PaperShare) return source;
-    // Paper to a little under white, so its texture is not clipped away.
+    auto eased = [](float t) {
+        t = std::min(1.0f, std::max(0.0f, t));
+        return t * t * (3 - 2 * t);
+    };
+
+    // Black print in coloured light. The division by the paper's level
+    // makes the paper neutral, but not the print: the camera's tone curve
+    // bends each channel where that channel's paper level lies (a real page
+    // in blue window light, its paper 144/203/255 in the photo, had navy
+    // print with teal edges). The edges of print are mixtures of ink and
+    // paper at every level: red's (blue's) levels there are moved to where
+    // green's are, by how often each occurs, which brings the channel back
+    // in step with green. The page's main ink becomes neutral with it,
+    // other inks keep their difference from it. Only as far as the light
+    // was coloured: in neutral light a page written in blue ink stays blue.
+    const float cast = eased((std::max(overall[0], std::max(overall[1], overall[2]))
+            / std::min(overall[0], std::min(overall[1], overall[2])) - 1.2f) / 0.4f);
+    const int NeutralSteps = 1024;
+    std::vector<float> neutral[3];
+    for (int k = 0; k < 3; k += 2) {
+        std::vector<float> &table = neutral[k];
+        table.resize(NeutralSteps + 1);
+        for (int i = 0; i <= NeutralSteps; ++i) table[i] = float(i) / NeutralSteps;
+        if (!(cast > 0)) continue;
+        // By how often each level occurs: the level below which red (blue)
+        // has a tenth of the edge pixels goes to the level below which
+        // green has a tenth of them, and so on, at 31 levels of the
+        // channel. Not where the page has too few pixels at a level to
+        // say: the curve runs straight across such a gap.
+        const int Levels = 256, Knots = 32;
+        std::vector<long> own(Levels), green(Levels);
+        long edges = 0;
+        for (std::size_t i = 0; i < onEdge.size(); ++i) {
+            if (!onEdge[i]) continue;
+            const float *sample = &samples[i * 3];
+            ++own[std::min(Levels - 1, int(std::min(1.0f, std::max(0.0f, sample[k])) * Levels))];
+            ++green[std::min(Levels - 1, int(std::min(1.0f, std::max(0.0f, sample[1])) * Levels))];
+            ++edges;
+        }
+        if (edges < 2000) continue;
+        struct Knot { float x, y; };
+        std::vector<Knot> knots;
+        knots.push_back({0.0f, 0.0f});
+        const int perKnot = Levels / Knots;
+        long below = 0, greenBelow = 0;
+        int greenLevel = 0;
+        for (int knot = 1; knot < Knots; ++knot) {
+            long around = 0;
+            for (int level = (knot - 1) * perKnot; level < (knot + 1) * perKnot; ++level) around += own[level];
+            for (int level = (knot - 1) * perKnot; level < knot * perKnot; ++level) below += own[level];
+            if (around < 16) continue;
+            while (greenLevel < Levels - 1 && greenBelow + green[greenLevel] <= below) greenBelow += green[greenLevel++];
+            // Within the level, by how far into its pixels the count lies.
+            const float y = (greenLevel + float(below - greenBelow) / std::max(1L, green[greenLevel])) / Levels;
+            knots.push_back({float(knot) / Knots, std::min(1.0f, std::max(knots.back().y, y))});
+        }
+        knots.push_back({1.0f, 1.0f});
+        std::size_t next = 1;
+        for (int i = 0; i <= NeutralSteps; ++i) {
+            const float x = float(i) / NeutralSteps;
+            while (next + 1 < knots.size() && knots[next].x < x) ++next;
+            const Knot &from = knots[next - 1], &to = knots[next];
+            float y = from.y + (to.y - from.y) * (x - from.x) / std::max(1e-6f, to.x - from.x);
+            // Just under the paper's level not steeply down: a channel
+            // that the paper clips (blue, in blue light) has all of the
+            // lightest print at that level, and its noise there would
+            // become a tint (show-through came out yellow).
+            y = std::max(y, 1.0f - 3.0f * (1.0f - x));
+            table[i] += cast * (y - table[i]);
+        }
+    }
+    auto neutralised = [&neutral, NeutralSteps](float *value) {
+        for (int k = 0; k < 3; ++k) {
+            value[k] = std::min(1.0f, std::max(0.0f, value[k]));
+            if (k != 1) value[k] = neutral[k][int(value[k] * NeutralSteps + 0.5f)];
+        }
+    };
+
+    // As a scanner shows a page: the paper pure white, the print dark.
+    // What is nearly as light as the paper becomes paper: its texture, its
+    // noise and above all the print of the other side showing through (a
+    // real form, printed on both sides, came out with grey-blue bands and
+    // mirrored writing all over). How much ink a pixel holds is read from
+    // its darkest channel (coloured ink is light in the others: a blue
+    // stamp must not go the way of the show-through). The white point is
+    // where, going down from the paper's level, the page's values thin out
+    // to a few times what print's soft edges leave at every level; within
+    // limits, so that light print and pencil stay.
+    const int Bins = 64;
+    const float BinWidth = 0.02f;
+    const float LowestWhite = 0.72f, HighestWhite = 0.9f;
+    long spread[Bins] = {};
+    std::vector<int> cellSamples(std::size_t(gridW) * gridH), cellLight(std::size_t(gridW) * gridH);
+    for (int sy = 0; sy < sampleH; ++sy) {
+        for (int sx = 0; sx < sampleW; ++sx) {
+            float *sample = &samples[(std::size_t(sy) * sampleW + sx) * 3];
+            neutralised(sample);
+            const float darkest = std::min(sample[0], std::min(sample[1], sample[2]));
+            ++spread[std::min(Bins - 1, int(darkest / BinWidth))];
+            const std::size_t at = std::size_t(sy * step / cell) * gridW + sx * step / cell;
+            ++cellSamples[at];
+            cellLight[at] += darkest > LowestWhite;
+        }
+    }
+    long soft[18];
+    std::copy(spread + 15, spread + 33, soft); // 0.30 to 0.66 of paper
+    std::nth_element(soft, soft + 9, soft + 18);
+    const long thin = std::max(4 * soft[9], sampled / 250);
+    float white = HighestWhite;
+    for (int bin = int(HighestWhite / BinWidth + 0.5f) - 1; bin >= int(LowestWhite / BinWidth + 0.5f); --bin) {
+        if (spread[bin] < thin) break;
+        white = bin * BinWidth;
+    }
+    // The black point: the print's darkest level (lens flare lifts it).
+    float black = 0.02f;
+    {
+        long below = 0;
+        for (int bin = 0; bin < Bins && below + spread[bin] < sampled / 300; ++bin) {
+            below += spread[bin];
+            black = (bin + 1) * BinWidth;
+        }
+        black = std::min(std::max(black, 0.02f), 0.12f);
+    }
+    // Between them (in linear light) the faintest ink fades out (the last
+    // of the show-through, and nothing ends abruptly at the white point),
+    // and the rest gains weight:
+    // print darker, its edges steeper. Not an even S curve, which lightens
+    // all of the lighter half: the thin strokes of a page out of focus are
+    // no darker than that and went pale. Kept as the share of a pixel's ink
+    // that stays, which every channel then keeps: the ink's colour stays as
+    // it is, neither greyed nor heightened.
+    // A channel's ink is full at the black point, so that black print is
+    // black in every channel.
+    const float fullInk = 1.0f / (1.0f - black);
+    std::vector<float> inkKept(4097);
+    for (int i = 0; i <= 4096; ++i) {
+        const float darkest = i / 4096.0f;
+        if (darkest >= white) continue;
+        const float ink = 1.0f - std::max(0.0f, (darkest - black) / (white - black));
+        const float rest = 1.0f - ink * std::sqrt(ink);
+        inkKept[i] = (1.0f - rest * rest) * eased(ink / 0.15f) / std::min(1.0f, (1.0f - darkest) * fullInk);
+    }
+    // Only where the page is paper with print on it. A picture on the page
+    // (few pixels there are as light as paper) would lose its light and
+    // dark tones to that curve: it keeps them, the more the less paper
+    // there is around.
+    std::vector<float> clean(std::size_t(gridW) * gridH);
+    for (std::size_t i = 0; i < clean.size(); ++i)
+        clean[i] = eased(((cellSamples[i] ? float(cellLight[i]) / cellSamples[i] : 1.0f) - 0.25f) / 0.3f);
+    {
+        // With its neighbours, and never more than a cell allows itself.
+        std::vector<float> smooth(clean.size());
+        for (int gy = 0; gy < gridH; ++gy) {
+            for (int gx = 0; gx < gridW; ++gx) {
+                float sum = 0;
+                int n = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int x = gx + dx, y = gy + dy;
+                        if (x < 0 || y < 0 || x >= gridW || y >= gridH) continue;
+                        sum += clean[std::size_t(y) * gridW + x];
+                        ++n;
+                    }
+                }
+                smooth[std::size_t(gy) * gridW + gx] = std::min(clean[std::size_t(gy) * gridW + gx], sum / n);
+            }
+        }
+        clean.swap(smooth);
+    }
     QImage out(width, height, QImage::Format_RGB32);
     for (int y = 0; y < height; ++y) {
         const QRgb *line = reinterpret_cast<const QRgb *>(image.constScanLine(y));
         QRgb *target = reinterpret_cast<QRgb *>(out.scanLine(y));
+        const double fy = std::min(std::max((y + 0.5) / cell - 0.5, 0.0), gridH - 1.0);
+        const int y0 = int(fy), y1 = std::min(gridH - 1, y0 + 1);
+        const float wy = float(fy - y0);
         for (int x = 0; x < width; ++x) {
             float level[3];
             paperAt(x, y, level);
-            target[x] = qRgb(encoded(0.93f * linear[qRed(line[x])] / level[0]),
-                             encoded(0.93f * linear[qGreen(line[x])] / level[1]),
-                             encoded(0.93f * linear[qBlue(line[x])] / level[2]));
+            const double fx = std::min(std::max((x + 0.5) / cell - 0.5, 0.0), gridW - 1.0);
+            const int x0 = int(fx), x1 = std::min(gridW - 1, x0 + 1);
+            const float wx = float(fx - x0);
+            const float strength = (clean[std::size_t(y0) * gridW + x0] * (1 - wx)
+                    + clean[std::size_t(y0) * gridW + x1] * wx) * (1 - wy)
+                    + (clean[std::size_t(y1) * gridW + x0] * (1 - wx)
+                    + clean[std::size_t(y1) * gridW + x1] * wx) * wy;
+            float value[3] = { linear[qRed(line[x])] / level[0], linear[qGreen(line[x])] / level[1],
+                               linear[qBlue(line[x])] / level[2] };
+            neutralised(value);
+            const float darkest = std::min(value[0], std::min(value[1], value[2]));
+            // Of the ink the pixel holds, what stays. Where the page is a
+            // picture (no strength), the pixel as it is.
+            const float kept = inkKept[int(darkest * 4096.0f + 0.5f)];
+            int result[3];
+            for (int k = 0; k < 3; ++k) {
+                const float cleaned = 1.0f - std::min(1.0f, (1.0f - value[k]) * fullInk) * kept;
+                result[k] = encoded(value[k] + strength * (cleaned - value[k]));
+            }
+            target[x] = qRgb(result[0], result[1], result[2]);
         }
     }
+    if (whitePoint) *whitePoint = white;
+    if (blackPoint) *blackPoint = black;
     return out;
 }
 

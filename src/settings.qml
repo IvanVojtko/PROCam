@@ -179,7 +179,8 @@ SettingsBase {
         property bool focusPeaking: false
         property bool exposureZebras: false
         property bool simpleHistogramVisible: true
-        // Full-screen viewfinder (crops the 4:3 frame) or the whole frame fitted.
+        // Full-screen viewfinder, photos cropped to the screen's shape too
+        // (Camera2Preview.capturedAspect), or the whole photo frame fitted.
         property bool viewfinderFill: true
         // HDR: every photo is a merged RAW burst rendered to JPEG, in both
         // capture formats and both modes.
@@ -217,6 +218,10 @@ SettingsBase {
         // codec (camera2VideoBitrate): 1, 0.5, 0.25 or 0.125. Lower rates
         // make smaller files, e.g. for sharing short clips.
         property real camera2VideoBitrateScale: 1
+        // camera2Video frame rate: "30", "60", or "slow" (120 frames a
+        // second played at 30, without sound), where the camera has them
+        // for the size (camera2VideoFrameRates); otherwise 30.
+        property string camera2VideoFrameRate: "30"
         property bool advancedMode: false
         property string advancedCamera2CaptureFormat: "jpeg"
         property string advancedRawCaptureSize: "4096x3072"
@@ -559,6 +564,10 @@ SettingsBase {
         return camera2Capabilities.camera2VideoResolutions(cameraId)
     }
 
+    function camera2VideoFrameRates(cameraId, resolution) {
+        return camera2Capabilities.camera2VideoFrameRates(cameraId, resolution)
+    }
+
     // Frame size for a camera2VideoResolution key; 1080p for anything else.
     function camera2VideoSize(resolution) {
         return resolution === "2160p" ? Qt.size(3840, 2160)
@@ -567,14 +576,19 @@ SettingsBase {
     }
 
     // Encoder bitrate (bit/s) for a camera2Video recording: the full rate for
-    // the size and codec, times `scale` (camera2VideoBitrateScale; anything
-    // outside 0..1 counts as 1). HEVC needs about 30% fewer bits for the same
-    // picture; larger frames need fewer bits per pixel (Android's camera
-    // profiles alike).
-    function camera2VideoBitrate(resolution, codec, scale) {
+    // the size, codec and frame rate, times `scale` (camera2VideoBitrateScale;
+    // anything outside 0..1 counts as 1). HEVC needs about 30% fewer bits for
+    // the same picture; larger frames need fewer bits per pixel (Android's
+    // camera profiles alike). Twice the frames need about half as many bits
+    // again. Slow motion is encoded as it is recorded, 120 frames a second,
+    // and plays four times slower: three times the rate leaves the played
+    // file three quarters of a normal recording's. 60 Mbit/s is the most the
+    // Jolla Phone 2's encoders take.
+    function camera2VideoBitrate(resolution, codec, scale, frameRate) {
         var full = (resolution === "2160p" ? 48000000 : resolution === "1440p" ? 32000000 : 20000000)
                 * (codec === "hevc" ? 0.7 : 1)
-        return Math.round(full * (scale > 0 && scale <= 1 ? scale : 1))
+                * (frameRate === "slow" ? 3 : frameRate === "60" ? 1.5 : 1)
+        return Math.round(Math.min(full, 60000000) * (scale > 0 && scale <= 1 ? scale : 1))
     }
 
     function camera2PreviewOrientation(cameraId, fallback) {

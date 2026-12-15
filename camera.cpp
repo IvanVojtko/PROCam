@@ -9,9 +9,11 @@
 #include <QElapsedTimer>
 #include <QDebug>
 
+#include <QDBusConnection>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QPointer>
 #include <QProcess>
 #include <QQmlEngine>
 #include <QQmlContext>
@@ -69,6 +71,49 @@ static void prelaunchPreviewHelper(QGuiApplication *app)
     });
 }
 
+// Closing ProCam right after a photo used to lose it: a burst renders for
+// 5 to 20 s after the shutter, and quitting dropped the frames and left the
+// photo unpublished. Now the process stays, without a window, while a
+// capture is still running (window property camera2CaptureBusy) or photos
+// are rendering (application property procamBusyRenders, kept by
+// DeclarativeCameraExtensions), for at most 3 minutes. It gives up ProCam's
+// D-Bus name, so a ProCam started meanwhile is reached by the lock screen and
+// quick actions. The viewfinder has already stopped, which frees the camera.
+static void finishPhotosBeforeQuit(QGuiApplication *app, QQuickView *view)
+{
+    app->setQuitOnLastWindowClosed(false);
+    QPointer<QQuickView> window(view);
+    const auto busy = [app, window]() {
+        QObject *root = window ? window->rootObject() : nullptr;
+        return app->property("procamBusyRenders").toInt() > 0
+                || (root && root->property("camera2CaptureBusy").toBool());
+    };
+    QObject::connect(app, &QGuiApplication::lastWindowClosed, app, [app, busy]() {
+        if (!busy()) {
+            app->quit();
+            return;
+        }
+        qInfo("ProCam window closed: finishing photos before quitting");
+        QDBusConnection::sessionBus().unregisterService(QStringLiteral("com.procam.camera"));
+        QElapsedTimer *waited = new QElapsedTimer;
+        waited->start();
+        QTimer *poll = new QTimer(app);
+        int idlePolls = 0;
+        QObject::connect(poll, &QTimer::timeout, app, [app, busy, poll, waited, idlePolls]() mutable {
+            // Two quiet polls in a row: a capture that has just finished
+            // queues its render in the next turn of the event loop.
+            idlePolls = busy() ? 0 : idlePolls + 1;
+            if (idlePolls < 2 && waited->elapsed() < 180000) return;
+            qInfo("ProCam quitting after %lld ms%s", (long long)waited->elapsed(),
+                  idlePolls < 2 ? " (photos still rendering, gave up)" : "");
+            poll->stop();
+            delete waited;
+            app->quit();
+        });
+        poll->start(250);
+    });
+}
+
 Q_DECL_EXPORT int main(int argc, char *argv[])
 {
     QElapsedTimer startupTimer;
@@ -87,6 +132,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
     app->setOrganizationName(QStringLiteral("com.procam"));
     app->setApplicationName(QStringLiteral("procam"));
     prelaunchPreviewHelper(app.data());
+    finishPhotosBeforeQuit(app.data(), view.data());
 
     QString path(QLatin1String(DEPLOYMENT_PATH));
 

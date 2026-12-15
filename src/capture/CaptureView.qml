@@ -75,10 +75,10 @@ FocusScope {
     // next tap or camera change, like the focus lock it belongs to.
     property real tapExposureEv: 0
     // Video has no tap-to-focus; a tap only brings up the brightness slider.
-    // Focus lock (a tap in photo mode, a long-press in video): the focus
+    // A tap in photo mode focuses there for five seconds (focusTimer), then
+    // continuous focus takes over again. Focus lock (a long-press): the focus
     // point stays until the next one, the "AF locked" chip, a camera change
-    // or leaving ProCam, instead of going back to continuous focus after
-    // five seconds.
+    // or leaving ProCam.
     property bool focusLocked
     property bool videoBrightnessActive
     // Tap position, normalised to focusArea (draws the focus ring).
@@ -147,10 +147,9 @@ FocusScope {
     // Exposure plan of the running equal-exposure burst (null for pairs).
     property var _camera2BurstPlan: null
     // Document photos: the corners (Camera2Preview.documentPhotoCorners())
-    // of the document tapped in the viewfinder, by the path of the photo
-    // that is cut down to it before it is added; and those of a tap whose
-    // capture is still starting.
-    property var _documentCaptures: ({})
+    // of the document tapped in the viewfinder, until its capture starts
+    // (extensions.setDocumentCapture(): the photo is cut down to it before
+    // it appears).
     property var _pendingDocumentCorners: null
     // Shutter feedback is given when the sensor frames are captured, not when
     // the (slow) RAW render finishes, so the phone can be lowered right away.
@@ -208,6 +207,13 @@ FocusScope {
                                                 && camera2Viewfinder.videoMode
     // Either Camera2 viewfinder: zoom goes to it rather than to gst-droid.
     readonly property bool _camera2PreviewActive: _camera2ViewfinderActive || _camera2VideoActive
+    // The page loads the gallery (and so the cover's camera roll) on loaded().
+    // gst-droid's state never changes under a Camera2 viewfinder, so an
+    // overlay that was ready before the viewfinder became active would leave
+    // the camera roll unloaded until the first swipe to the gallery.
+    on_Camera2PreviewActiveChanged: {
+        if (_camera2PreviewActive && captureOverlay) loaded()
+    }
 
     on_Camera2VideoActiveChanged: {
         // The photo viewfinder's own exposure (ISO and shutter pairs) must
@@ -544,14 +550,8 @@ FocusScope {
     // document it was taken of (extensions.documentCropped publishes it).
     function _publishPhoto(imageUrl, mimeType) {
         var path = String(imageUrl).replace(/^file:\/\//, "")
-        var corners = _documentCaptures[path]
-        if (corners !== undefined) {
-            delete _documentCaptures[path]
-            if (mimeType === "image/jpeg") {
-                extensions.cropDocument(path, corners, Settings.photoJpegQuality())
-                return
-            }
-        }
+        if (mimeType === "image/jpeg" && extensions.finishDocument(path))
+            return
         if (Settings.global.photoFormat === "heic" && mimeType === "image/jpeg") {
             extensions.convertToHeic(imageUrl, Settings.mode.rawCaptureJpegQuality)
             return
@@ -807,9 +807,12 @@ FocusScope {
         metadata.exposure_compensation_ev = exposureLogic.effectiveEv
         metadata.model = deviceInfo.prettyName
         metadata.make = deviceInfo.manufacturer
-        // Read by the renderer: night lift and the photo's shape.
+        // Read by the renderer: night lift and the photo's shape, which is
+        // what the viewfinder shows ("Full" is a crop of the frame to the
+        // screen's shape, so the photo is cropped the same).
         metadata.night_mode = _camera2NightCapture
-        metadata.photo_aspect = Settings.photoAspect
+        metadata.photo_aspect = camera2Viewfinder && camera2Viewfinder.capturedAspect
+                ? camera2Viewfinder.capturedAspect : Settings.photoAspect
         // Faces (normalised sensor rectangles) for the renderer's tone
         // mapping, and what the viewfinder measured, for diagnostics.
         metadata.faces = camera2Viewfinder && camera2Viewfinder.faces ? camera2Viewfinder.faces : []
@@ -1892,11 +1895,11 @@ FocusScope {
                 captureView._camera2BracketQueue = bracketSteps
                 captureView._camera2BracketIndex = 0
                 captureView._camera2BracketBasePath = Settings.photoCapturePath('jpg')
-                if (captureView._pendingDocumentCorners) {
-                    captureView._documentCaptures[captureView._camera2BracketBasePath] =
-                            captureView._pendingDocumentCorners
-                    captureView._pendingDocumentCorners = null
-                }
+                // Every photo: a document's corners, or none.
+                extensions.setDocumentCapture(captureView._camera2BracketBasePath,
+                                              captureView._pendingDocumentCorners || [],
+                                              Settings.photoJpegQuality())
+                captureView._pendingDocumentCorners = null
                 captureView._camera2BracketBaseShutterNs =
                         String(captureView._camera2CurrentShutterNs())
                 captureView._camera2BracketBaseIso = captureView._camera2CurrentIso()
@@ -2714,10 +2717,13 @@ FocusScope {
 
         interval: 5000
         onTriggered: {
-            if (!captureTimer.running) {
-                captureView._resetFocus()
-            } else {
+            if (captureTimer.running) {
                 captureTimer.resetCameraOnStop = true
+            } else if (captureView.captureBusy) {
+                // Not in the middle of a photo: its frames keep the tap focus.
+                restart()
+            } else {
+                captureView._resetFocus()
             }
         }
     }

@@ -25,6 +25,9 @@ class CaptureModel : public QAbstractListModel, public QQmlParserStatus
     Q_PROPERTY(bool populated READ isPopulated NOTIFY populatedChanged)
     Q_PROPERTY(QStringList directories READ directories WRITE setDirectories NOTIFY directoriesChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
+    // The first row, for views that show only the latest capture.
+    Q_PROPERTY(QUrl newestUrl READ newestUrl NOTIFY newestChanged)
+    Q_PROPERTY(QString newestMimeType READ newestMimeType NOTIFY newestChanged)
 
 public:
     enum {
@@ -39,6 +42,9 @@ public:
 
     QStringList directories() const;
     void setDirectories(const QStringList &directories);
+
+    QUrl newestUrl() const;
+    QString newestMimeType() const;
 
     Q_INVOKABLE void appendCapture(const QUrl &url, const QString &mimeType);
     Q_INVOKABLE void deleteFile(int index);
@@ -57,6 +63,7 @@ signals:
     void populatedChanged();
     void directoriesChanged();
     void countChanged();
+    void newestChanged();
 
 private:
     struct Capture
@@ -88,6 +95,7 @@ private:
     inline const Capture &captureAt(int index) const;
 
     inline void updateWatchedDirectories();
+    void updateNewest();
     inline void scanFiles(
             const QVector<Capture> &originalCaptures,
             const QVector<QByteArray> &addDirectories,
@@ -118,6 +126,7 @@ private:
     bool m_complete = true;
     bool m_scanning = false;
     bool m_populated = false;
+    QString m_newestPath;
 };
 
 #endif

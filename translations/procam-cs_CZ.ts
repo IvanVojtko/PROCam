@@ -572,6 +572,11 @@
             <source>AF locked</source>
             <translation>AF uzamčeno</translation>
         </message>
+        <message id="procam-night-hint-dark-scene">
+            <location filename="../src/settings/SettingsOverlay.qml" line="681" />
+            <source>Dark scene: try Night mode</source>
+            <translation>Tmavá scéna: zkuste noční režim</translation>
+        </message>
         <message id="procam-settings-timer">
             <location filename="../src/settings/SettingsOverlay.qml" line="1289" />
             <source>Timer</source>
@@ -638,6 +643,41 @@
             <location filename="../src/settings/SettingsOverlay.qml" line="1482" />
             <source>Bitrate</source>
             <translation>Dat. tok</translation>
+        </message>
+        <message id="procam-video-frame-rate-slow-description">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>Slow motion (%1): 4 times slower, no sound, no stabilization</source>
+            <translation>Zpomalený záběr (%1): 4× pomaleji, bez zvuku, bez stabilizace</translation>
+        </message>
+        <message id="procam-video-frame-rate-60-description">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>%1 at 60 frames a second, no stabilization</source>
+            <translation>%1 při 60 snímcích za sekundu, bez stabilizace</translation>
+        </message>
+        <message id="procam-video-stabilization-unavailable-slow">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>No stabilization in slow motion</source>
+            <translation>Ve zpomaleném záběru bez stabilizace</translation>
+        </message>
+        <message id="procam-video-stabilization-unavailable-60">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>No stabilization at 60 fps</source>
+            <translation>Při 60 snímcích za sekundu bez stabilizace</translation>
+        </message>
+        <message id="procam-video-frame-rate-30-description">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>30 frames a second</source>
+            <translation>30 snímků za sekundu</translation>
+        </message>
+        <message id="procam-settings-frame-rate">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>Frame rate</source>
+            <translation>Snímky/s</translation>
+        </message>
+        <message id="procam-video-frame-rate-slow">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>Slow</source>
+            <translation>Zpomal.</translation>
         </message>
         <message id="procam-settings-raw-files-next-to-jpeg">
             <location filename="../src/settings/SettingsOverlay.qml" line="1493" />

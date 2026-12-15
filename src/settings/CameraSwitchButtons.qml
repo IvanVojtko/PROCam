@@ -12,9 +12,9 @@ Column {
     id: root
 
     property bool captureBusy: false
-    // Video records through Qt Multimedia: its own front/rear ids, no ultra-wide.
-    property bool qtCamera: false
-    onQtCameraChanged: refresh()
+    // Video: front / rear only, no ultra-wide or telephoto button.
+    property bool flipOnly: false
+    onFlipOnlyChanged: refresh()
     property var roles: ({ "front": "", "main": "", "ultrawide": "", "tele": "", "teleZoom": 0 })
     readonly property bool frontActive: roles.front !== "" && Settings.deviceId === roles.front
     readonly property bool ultraWideActive: roles.ultrawide !== "" && Settings.deviceId === roles.ultrawide
@@ -33,14 +33,21 @@ Column {
     signal switched()
 
     function refresh() {
-        if (qtCamera) {
+        var found = Settings.camera2CameraRoles()
+        if (flipOnly) {
+            // Qt Multimedia's front camera id is stored only once its camera
+            // has loaded, which never happens while ProCam's own viewfinder
+            // and recorder are in use (every start since they became the
+            // default): relying on it alone hid the flip button in video on
+            // new installs. Camera2's id is the fallback.
+            var front = Settings.global.frontFacingDeviceId || found.front
             var back = Settings.global.previousBackFacingDeviceId
-            roles = { "front": Settings.global.frontFacingDeviceId,
-                      "main": back && back !== Settings.global.frontFacingDeviceId ? back : "",
+            found = { "front": front,
+                      "main": back && back !== front ? back
+                                                     : (found.main !== front ? found.main : ""),
                       "ultrawide": "", "tele": "", "teleZoom": 0 }
-        } else {
-            roles = Settings.camera2CameraRoles()
         }
+        roles = found
     }
 
     function select(cameraId) {
@@ -66,6 +73,10 @@ Column {
     Connections {
         target: Settings
         onDeviceIdChanged: root.refresh()
+    }
+    Connections {
+        target: Settings.global
+        onFrontFacingDeviceIdChanged: root.refresh()
     }
 
     // Ultra-wide toggle (rear side only).
@@ -120,7 +131,6 @@ Column {
         }
     }
 
-    // Front / rear flip.
     // Telephoto, labelled with its magnification ("2×"); tapping it again
     // returns to the main camera.
     MouseArea {
@@ -150,6 +160,7 @@ Column {
         }
     }
 
+    // Front / rear flip.
     MouseArea {
         id: flipButton
 

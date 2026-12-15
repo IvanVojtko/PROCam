@@ -11,6 +11,7 @@
 #include "../src/rawpipeline.h"
 #include "../src/rawframecheck.h"
 #include "../src/raisr.h"
+#include "../src/photoaspect.h"
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -255,6 +256,39 @@ void dump(const RgbImage &image, const char *name)
 class RawPipelineTest : public QObject {
     Q_OBJECT
 private slots:
+    // The photo's shape: "4:3" keeps the frame, "16:9" and the "Full"
+    // viewfinder's own shape ("20:9" on a 2400x1080 screen) crop it, in the
+    // frame's orientation, the same in the viewfinder and the renderer.
+    void photoAspectCrop()
+    {
+        QCOMPARE(PhotoAspect::fromSize(1080, 2400), QStringLiteral("20:9"));
+        QCOMPARE(PhotoAspect::fromSize(2520, 1080), QStringLiteral("7:3"));
+        QVERIFY(PhotoAspect::fromSize(0, 100).isEmpty());
+        QCOMPARE(PhotoAspect::ratio(QStringLiteral("4:3")), 0.0);
+        QCOMPARE(PhotoAspect::ratio(QStringLiteral("nonsense")), 0.0);
+        QCOMPARE(PhotoAspect::ratio(QStringLiteral("9:16")), 16.0 / 9.0);
+
+        const QSize frame(4000, 3000);
+        QCOMPARE(PhotoAspect::pixelRect(frame, QStringLiteral("4:3")), QRect(0, 0, 4000, 3000));
+        QCOMPARE(PhotoAspect::pixelRect(frame, QString()), QRect(0, 0, 4000, 3000));
+        QCOMPARE(PhotoAspect::pixelRect(frame, QStringLiteral("16:9")), QRect(0, 374, 4000, 2250));
+        // Full on a 20:9 screen: the short side down to 9/20 of the long one.
+        QCOMPARE(PhotoAspect::pixelRect(frame, QStringLiteral("20:9")), QRect(0, 600, 4000, 1800));
+        // Either way round, and on a portrait frame.
+        QCOMPARE(PhotoAspect::pixelRect(frame, QStringLiteral("9:20")), QRect(0, 600, 4000, 1800));
+        QCOMPARE(PhotoAspect::pixelRect(QSize(3000, 4000), QStringLiteral("20:9")),
+                 QRect(600, 0, 1800, 4000));
+        // A screen narrower than the frame crops the long side.
+        QCOMPARE(PhotoAspect::pixelRect(QSize(3840, 2160), QStringLiteral("4:3.5")),
+                 QRect(686, 0, 2468, 2160));
+        QCOMPARE(PhotoAspect::keptShortSide(4000, 3000, QStringLiteral("20:9")), 0.6);
+        QCOMPARE(PhotoAspect::keptShortSide(4000, 3000, QStringLiteral("4:3")), 1.0);
+        QCOMPARE(PhotoAspect::keptShortSide(3840, 2160, QStringLiteral("4:3.5")), 1.0);
+        // The viewfinder's float crop matches.
+        const QRectF shown = PhotoAspect::rect(QSizeF(3000, 4000), QStringLiteral("20:9"));
+        QCOMPARE(shown, QRectF(600, 0, 1800, 4000));
+    }
+
     void fftRoundTrip()
     {
         float re[256], im[256], original[256];

@@ -93,8 +93,27 @@ DeclarativeCameraExtensions::DeclarativeCameraExtensions(QObject *parent)
 {
 }
 
+// Photos this instance is still making: bursts queued or rendering, a
+// single RAW render or JPEG rewrite, a Pro bracket combine. Published as the
+// application property procamBusyRenders (summed over instances), which
+// camera.cpp reads when the window closes.
+void DeclarativeCameraExtensions::reportBusyRenders()
+{
+    const int busy = m_burstJobs.size() + (m_rawRenderWatcher ? 1 : 0)
+            + (m_bracketCombineWatcher ? 1 : 0);
+    const int change = busy - m_reportedBusyRenders;
+    if (change == 0 || !qApp) return;
+    m_reportedBusyRenders = busy;
+    const char *name = "procamBusyRenders";
+    qApp->setProperty(name, qMax(0, qApp->property(name).toInt() + change));
+}
+
 DeclarativeCameraExtensions::~DeclarativeCameraExtensions()
 {
+    if (m_reportedBusyRenders && qApp) {
+        const char *name = "procamBusyRenders";
+        qApp->setProperty(name, qMax(0, qApp->property(name).toInt() - m_reportedBusyRenders));
+    }
     // Bursts still queued are dropped with their frames; the running one
     // finishes so it does not write into freed state.
     if (m_burstWatcher) {
@@ -1652,6 +1671,39 @@ QStringList DeclarativeCameraExtensions::camera2VideoResolutions(const QString &
     return resolutions;
 }
 
+// Frame rate choices for ProCam's recorder at one size ("1080p", "1440p",
+// "2160p"), or at any of them for an empty resolution: "30" always; "60"
+// and "slow" (120 a second, played at 30) where the camera lists a vendor
+// slow-motion mode for the size that reaches the rate (the probe's
+// vendor_high_speed, which the bridge's video session then uses).
+QStringList DeclarativeCameraExtensions::camera2VideoFrameRates(const QString &cameraId,
+                                                                const QString &resolution)
+{
+    QStringList rates { QStringLiteral("30") };
+    const QString id = cameraId.isEmpty() ? QStringLiteral("0") : cameraId;
+    if (!loadCamera2Capabilities(id))
+        return rates;
+    const QList<QSize> sizes = resolution == QLatin1String("2160p") ? QList<QSize>{ QSize(3840, 2160) }
+                             : resolution == QLatin1String("1440p") ? QList<QSize>{ QSize(2560, 1440) }
+                             : resolution == QLatin1String("1080p") ? QList<QSize>{ QSize(1920, 1080) }
+                             : QList<QSize>{ QSize(1920, 1080), QSize(2560, 1440), QSize(3840, 2160) };
+    const QJsonObject camera = camera2ProbeCamera(m_camera2ProbeJson, id);
+    const QJsonArray modes = camera.value(QStringLiteral("video")).toObject()
+            .value(QStringLiteral("vendor_high_speed")).toArray();
+    int fastest = 0;
+    for (const QJsonValue &value : modes) {
+        const QJsonObject mode = value.toObject();
+        if (sizes.contains(QSize(mode.value(QStringLiteral("width")).toInt(),
+                                 mode.value(QStringLiteral("height")).toInt())))
+            fastest = qMax(fastest, mode.value(QStringLiteral("fps")).toInt());
+    }
+    if (fastest >= 60)
+        rates << QStringLiteral("60");
+    if (fastest >= 120)
+        rates << QStringLiteral("slow");
+    return rates;
+}
+
 int DeclarativeCameraExtensions::camera2PreviewOrientation(const QString &cameraId,
                                                           int fallback)
 {
@@ -2916,6 +2968,7 @@ bool DeclarativeCameraExtensions::startRawImageRender()
     settings.learnedDenoise = m_learnedDenoise;
     m_rawRenderStart = m_rawCaptureTimer.elapsed();
     m_rawRenderWatcher.reset(new QFutureWatcher<bool>);
+    reportBusyRenders();
     connect(m_rawRenderWatcher.data(), &QFutureWatcher<bool>::finished,
             this, &DeclarativeCameraExtensions::finishRawImageRender);
     m_rawRenderWatcher->setFuture(QtConcurrent::run([this, settings]() {
@@ -2961,6 +3014,7 @@ bool DeclarativeCameraExtensions::combineRawBracket(
     m_bracketCombineJpegQuality = qBound(1, jpegQuality, 100);
     m_rawCaptureErrors.clear();
     m_bracketCombineWatcher.reset(new QFutureWatcher<bool>);
+    reportBusyRenders();
     connect(m_bracketCombineWatcher.data(), &QFutureWatcher<bool>::finished,
             this, &DeclarativeCameraExtensions::finishBracketCombine);
     m_bracketCombineWatcher->setFuture(QtConcurrent::run([this]() {
@@ -3102,6 +3156,7 @@ bool DeclarativeCameraExtensions::combineRawBurst(
     job.directory = QSharedPointer<QTemporaryDir>(m_rawBracketDirectory.take());
     job.queued.start();
     m_burstJobs.append(job);
+    reportBusyRenders();
     emit pendingRendersChanged();
     startNextBurstRender();
     return true;
@@ -3156,7 +3211,7 @@ void DeclarativeCameraExtensions::convertToHeic(const QString &path, int jpegQua
 }
 
 // The document cut out of the JPEG at path and flattened (see
-// cropDocument()); an error, or empty when the JPEG was replaced.
+// setDocumentCapture()); an error, or empty when the JPEG was replaced.
 static QString cropDocumentFile(const QString &path, const SceneScan::Quad &shown, int quality,
                                 bool whitePaper, QString *details)
 {
@@ -3193,18 +3248,25 @@ static QString cropDocumentFile(const QString &path, const SceneScan::Quad &show
     QImage scan = SceneScan::rectified(photo, corners, qint64(photo.width()) * photo.height(), focal);
     if (scan.isNull())
         return QStringLiteral("Could not flatten the document");
-    // A page's paper white and evenly lit, as a scanner shows it; other
-    // things that were outlined (a picture, a coloured card) stay as taken.
-    double paperShare = 0;
+    // The document's edge is a few pixels wide in the photo, and half of
+    // that is what lies under the document: a real page kept a brown line
+    // of the floor along its sides, 3 to 7 pixels of 1973. Trimmed all round.
+    const int trim = qMax(2, qRound(0.004 * qMin(scan.width(), scan.height())));
+    if (scan.width() > 20 * trim && scan.height() > 20 * trim)
+        scan = scan.copy(trim, trim, scan.width() - 2 * trim, scan.height() - 2 * trim);
+    // A page as a scanner shows it: its paper white and evenly lit, its
+    // print dark; other things that were outlined (a picture, a coloured
+    // card) stay as taken.
+    double paperShare = 0, whitePoint = 0, blackPoint = 0;
     bool whitened = false;
     if (whitePaper) {
-        const QImage white = SceneScan::whitenedPaper(scan, &paperShare);
+        const QImage white = SceneScan::whitenedPaper(scan, &paperShare, &whitePoint, &blackPoint);
         whitened = paperShare >= SceneScan::PaperShare && !white.isNull();
         if (whitened) scan = white;
     }
-    *details = QStringLiteral("found=%1 refined=%2 focal35=%3 size=%4x%5 paper=%6 white=%7")
+    *details = QStringLiteral("found=%1 refined=%2 focal35=%3 size=%4x%5 paper=%6 white=%7 white_point=%8 black_point=%9")
             .arg(found ? 1 : 0).arg(refined ? 1 : 0).arg(focal35).arg(scan.width()).arg(scan.height())
-            .arg(paperShare, 0, 'f', 2).arg(whitened ? 1 : 0);
+            .arg(paperShare, 0, 'f', 2).arg(whitened ? 1 : 0).arg(whitePoint, 0, 'f', 2).arg(blackPoint, 0, 'f', 2);
     // Written beside the photo with its EXIF, then moved over it.
     const QString part = path + QStringLiteral(".document");
     QImageWriter writer(part, "jpeg");
@@ -3222,37 +3284,111 @@ static QString cropDocumentFile(const QString &path, const SceneScan::Quad &show
     return error;
 }
 
-void DeclarativeCameraExtensions::cropDocument(const QString &path, const QVariantList &corners, int jpegQuality)
+// Photos taken as documents (setDocumentCapture()), by the photo's path:
+// what to cut out of the photo and, once that was done while the photo was
+// staged, how it went. Read by the render threads.
+struct DocumentCapture {
+    SceneScan::Quad shown;
+    int quality = 92;
+    bool whitePaper = true;
+    bool done = false;
+    QString error;
+};
+static QMutex documentCapturesMutex;
+static QHash<QString, DocumentCapture> documentCaptures;
+
+static QString cropDocumentLogged(const QString &file, const QString &photoPath, const DocumentCapture &capture)
+{
+    QElapsedTimer timer;
+    timer.start();
+    QString details;
+    const QString error = cropDocumentFile(file, capture.shown, capture.quality, capture.whitePaper, &details);
+    appendRawCaptureLog(error.isEmpty()
+                        ? QStringLiteral("timing document ms=%1 %2 %3").arg(timer.elapsed()).arg(details, photoPath)
+                        : QStringLiteral("document failed %1: %2").arg(photoPath, error));
+    return error;
+}
+
+// Moves a finished staged photo into place (PhotoStage::publish). One taken
+// as a document is cut down to it first: the gallery, a media scanner or an
+// uploader keeps what it saw first under a name (the whole photo was shown
+// for a scan that was cut down a moment after it had appeared). The photo
+// stays whole when that fails; finishDocument() reports it.
+static bool publishPhoto(const QString &staged, const QString &target, QString *error)
+{
+    DocumentCapture capture;
+    bool document = false;
+    {
+        QMutexLocker locker(&documentCapturesMutex);
+        const auto it = documentCaptures.constFind(target);
+        document = it != documentCaptures.constEnd() && !it->done;
+        if (document) capture = *it;
+    }
+    if (document) {
+        const QString cropError = cropDocumentLogged(staged, target, capture);
+        QMutexLocker locker(&documentCapturesMutex);
+        const auto it = documentCaptures.find(target);
+        if (it != documentCaptures.end()) {
+            it->done = true;
+            it->error = cropError;
+        }
+    }
+    return PhotoStage::publish(staged, target, error);
+}
+
+static QString localPhotoPath(const QString &path)
 {
     const QUrl url(path);
-    const QString jpegPath = url.isLocalFile() ? url.toLocalFile() : path;
-    SceneScan::Quad shown;
-    const bool valid = corners.size() == 8;
-    for (int i = 0; valid && i < 4; ++i)
-        shown[i] = QPointF(corners.at(2 * i).toDouble(), corners.at(2 * i + 1).toDouble());
-    const int quality = qBound(50, jpegQuality, 100);
+    return url.isLocalFile() ? url.toLocalFile() : path;
+}
+
+void DeclarativeCameraExtensions::setDocumentCapture(const QString &path, const QVariantList &corners, int jpegQuality)
+{
+    const QString jpegPath = localPhotoPath(path);
+    QMutexLocker locker(&documentCapturesMutex);
+    if (corners.size() != 8) {
+        documentCaptures.remove(jpegPath);
+        return;
+    }
+    DocumentCapture capture;
+    for (int i = 0; i < 4; ++i)
+        capture.shown[i] = QPointF(corners.at(2 * i).toDouble(), corners.at(2 * i + 1).toDouble());
+    capture.quality = qBound(50, jpegQuality, 100);
+    capture.whitePaper = m_documentWhitePaper;
+    documentCaptures.insert(jpegPath, capture);
+}
+
+bool DeclarativeCameraExtensions::finishDocument(const QString &path)
+{
+    const QString jpegPath = localPhotoPath(path);
+    DocumentCapture capture;
+    {
+        QMutexLocker locker(&documentCapturesMutex);
+        const auto it = documentCaptures.find(jpegPath);
+        if (it == documentCaptures.end())
+            return false;
+        capture = *it;
+        documentCaptures.erase(it);
+    }
+    if (capture.done) {
+        QMetaObject::invokeMethod(this, "documentCropped", Qt::QueuedConnection,
+                                  Q_ARG(QString, jpegPath), Q_ARG(QString, capture.error));
+        return true;
+    }
+    // A photo that was written under its own name (the camera's own JPEG).
     // Behind HEIC conversions, at background priority, like them.
     m_heicPool.setMaxThreadCount(1);
-    auto *watcher = new QFutureWatcher<QStringList>(this);
-    connect(watcher, &QFutureWatcher<QStringList>::finished, this, [this, watcher, jpegPath]() {
-        const QStringList result = watcher->result();
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, jpegPath]() {
+        const QString error = watcher->result();
         watcher->deleteLater();
-        const QString error = result.value(0);
-        appendRawCaptureLog(error.isEmpty()
-                            ? QStringLiteral("timing document ms=%1 %2 %3").arg(result.value(2), result.value(1), jpegPath)
-                            : QStringLiteral("document failed %1: %2").arg(jpegPath, error));
         emit documentCropped(jpegPath, error);
     });
-    const bool whitePaper = m_documentWhitePaper;
-    watcher->setFuture(QtConcurrent::run(&m_heicPool, [jpegPath, shown, valid, quality, whitePaper]() {
+    watcher->setFuture(QtConcurrent::run(&m_heicPool, [jpegPath, capture]() {
         setpriority(PRIO_PROCESS, pid_t(syscall(SYS_gettid)), 5);
-        QElapsedTimer timer;
-        timer.start();
-        QString details;
-        const QString error = valid ? cropDocumentFile(jpegPath, shown, quality, whitePaper, &details)
-                                    : QStringLiteral("No document corners");
-        return QStringList{ error, details, QString::number(timer.elapsed()) };
+        return cropDocumentLogged(jpegPath, jpegPath, capture);
     }));
+    return true;
 }
 
 void DeclarativeCameraExtensions::startNextBurstRender()
@@ -3279,7 +3415,7 @@ void DeclarativeCameraExtensions::startNextBurstRender()
         }
         if (!ExifUtils::writeJpegExifFromJsonFile(staged, jsonSidecarPath(staged), &error)
                 || !PhotoStage::publish(jsonSidecarPath(staged), jsonSidecarPath(job.target), &error)
-                || !PhotoStage::publish(staged, job.target, &error)) {
+                || !publishPhoto(staged, job.target, &error)) {
             PhotoStage::discard(staged);
             return error.isEmpty() ? QStringLiteral("Could not write photo metadata") : error;
         }
@@ -3294,6 +3430,7 @@ void DeclarativeCameraExtensions::finishBurstRender()
     if (watcher) watcher->deleteLater();
     if (m_burstJobs.isEmpty()) return;
     const BurstJob job = m_burstJobs.takeFirst(); // releasing it removes the staged frames
+    reportBusyRenders();
     emit pendingRendersChanged();
     // From the staged frames to the photo: waiting behind earlier bursts,
     // then the merge itself (tools/device-smoke-test.sh reads this).
@@ -3396,6 +3533,7 @@ void DeclarativeCameraExtensions::finishRawImageCapture(int exitCode, QProcess::
         const int temperature = m_rawCaptureColorTemperature, tint = m_rawCaptureColorTint;
         const int quality = m_rawCaptureJpegQuality;
         m_rawRenderWatcher.reset(new QFutureWatcher<bool>);
+        reportBusyRenders();
         connect(m_rawRenderWatcher.data(), &QFutureWatcher<bool>::finished,
                 this, &DeclarativeCameraExtensions::finishJpegRewrite);
         m_rawRenderWatcher->setFuture(QtConcurrent::run([=]() {
@@ -3472,6 +3610,7 @@ void DeclarativeCameraExtensions::finishRawImageCapture(int exitCode, QProcess::
 void DeclarativeCameraExtensions::finishJpegRewrite()
 {
     QFutureWatcher<bool> *watcher = m_rawRenderWatcher.take();
+    reportBusyRenders();
     const bool ok = watcher && watcher->result();
     if (watcher) {
         watcher->deleteLater();
@@ -3491,6 +3630,7 @@ void DeclarativeCameraExtensions::finishJpegRewrite()
 void DeclarativeCameraExtensions::finishRawImageRender()
 {
     QFutureWatcher<bool> *watcher = m_rawRenderWatcher.take();
+    reportBusyRenders();
     const bool renderOk = watcher && watcher->result();
     if (watcher) {
         watcher->deleteLater();
@@ -3546,7 +3686,7 @@ void DeclarativeCameraExtensions::finishRawImageRender()
     if (!ExifUtils::writeJpegExifFromJsonFile(staged,
                                               jsonSidecarPath(targetPath),
                                               &exifError)
-            || !PhotoStage::publish(staged, targetPath, &exifError)) {
+            || !publishPhoto(staged, targetPath, &exifError)) {
         PhotoStage::discard(staged);
         removeWarmRawFrame();
         clearRawImageCapture();
@@ -3563,6 +3703,7 @@ void DeclarativeCameraExtensions::finishRawImageRender()
 void DeclarativeCameraExtensions::finishBracketCombine()
 {
     QFutureWatcher<bool> *watcher = m_bracketCombineWatcher.take();
+    reportBusyRenders();
     const bool combineOk = watcher && watcher->result();
     if (watcher) {
         watcher->deleteLater();
@@ -3596,7 +3737,7 @@ void DeclarativeCameraExtensions::finishBracketCombine()
     QString exifError;
     if (!ExifUtils::writeJpegExifFromJsonFile(staged, jsonSidecarPath(staged), &exifError)
             || !PhotoStage::publish(jsonSidecarPath(staged), jsonSidecarPath(targetPath), &exifError)
-            || !PhotoStage::publish(staged, targetPath, &exifError)) {
+            || !publishPhoto(staged, targetPath, &exifError)) {
         PhotoStage::discard(staged);
         emit rawImageCaptureFailed(exifError);
         return;

@@ -9,6 +9,7 @@ import Sailfish.Silica 1.0
 import com.procam.camera 1.0
 import Nemo.Configuration 1.0
 import "../capture"
+import "../capture/WifiQr.js" as WifiQr
 
 PinchArea {
     id: overlay
@@ -32,6 +33,21 @@ PinchArea {
     readonly property real floatingTopBarBottom: floatingTopBar.visible
                                                  ? floatingTopBar.y + floatingTopBar.height : 0
 
+    // ProCam's video recorder at 60 fps or in slow motion: the camera's
+    // slow-motion pipeline, which does not stabilize.
+    readonly property bool videoStabilizationUnavailable: !!captureView
+            && captureView._camera2VideoActive && !!captureView.camera2Viewfinder
+            && captureView.camera2Viewfinder.videoFrameRateMode !== "30"
+    function videoStabilizationUnavailableText() {
+        if (captureView && captureView.camera2Viewfinder
+                && captureView.camera2Viewfinder.videoFrameRateMode === "slow") {
+            //% "No stabilization in slow motion"
+            return qsTrId("procam-video-stabilization-unavailable-slow")
+        }
+        //% "No stabilization at 60 fps"
+        return qsTrId("procam-video-stabilization-unavailable-60")
+    }
+
     property real currentZoom: 1
     property real maximumZoom: 1
     signal zoomPresetRequested(real value)
@@ -40,25 +56,8 @@ PinchArea {
     // switches photo and video.
     function flipCamera() {
         if (!camera2BottomDeck.active || !captureView || captureView.captureBusy || captureView.recording) return
-        if (camera2BottomDeck.video) {
-            // Qt Multimedia ids for video.
-            if (!camera.hasCameraOnBothSides) return
-            Settings.deviceId = Settings.global.position === Camera.BackFace
-                    ? Settings.global.frontFacingDeviceId
-                    : Settings.global.previousBackFacingDeviceId
-            captureView.resetZoom()
-            return
-        }
-        var roles = Settings.camera2CameraRoles()
-        if (!roles.front) return
-        var back = Settings.global.previousBackFacingDeviceId
-        var target = Settings.deviceId === roles.front
-                ? (back && back !== roles.front ? back : roles.main)
-                : roles.front
-        if (target && target !== Settings.deviceId) {
-            Settings.deviceId = target
-            captureView.resetZoom()
-        }
+        // The same flip as the deck's button, in photo and video.
+        cameraSwitchButtons.flip()
     }
 
     function selectCaptureMode(mode) {
@@ -181,8 +180,8 @@ PinchArea {
     }
 
     signal clicked(var mouse)
-    // Long-press on ProCam's viewfinder: lock focus there (used in video,
-    // where taps set brightness; photo taps lock focus already).
+    // Long-press on ProCam's viewfinder: lock focus there (photo taps focus
+    // for a few seconds, video taps set brightness).
     signal focusLockRequested(var mouse)
 
     function closeMenus() {
@@ -334,8 +333,9 @@ PinchArea {
 
                     GalleryThumbnail {
                         anchors.centerIn: parent
-                        width: Math.min(Theme.itemSizeMedium, parent.width - Theme.paddingLarge,
-                                        parent.height - Theme.paddingLarge)
+                        width: Math.max(0, Math.min(Theme.itemSizeMedium,
+                                                    parent.width - Theme.paddingLarge,
+                                                    parent.height - Theme.paddingLarge))
                         height: width
                         captureModel: captureView ? captureView.captureModel : null
                         busy: !!captureView && captureView.processing
@@ -364,12 +364,13 @@ PinchArea {
                     height: parent.height
 
                     CameraSwitchButtons {
+                        id: cameraSwitchButtons
+
                         anchors.centerIn: parent
                         availableWidth: parent.width
                         availableHeight: parent.height
                         captureBusy: captureView.captureBusy || !overlay.deviceToggleEnabled
-                        // Video records through Qt Multimedia, with its own camera ids.
-                        qtCamera: camera2BottomDeck.video
+                        flipOnly: camera2BottomDeck.video
                         visible: !captureView.recording
                         onSwitched: captureView.resetZoom()
                     }
@@ -593,32 +594,80 @@ PinchArea {
 
             // Electronic stabilization for ProCam's own video recorder.
             // Hidden while recording, so it never changes mid-clip (that
-            // restarts the camera session).
+            // restarts the camera session). At 60 fps and in slow motion
+            // the camera's slow-motion pipeline does not stabilize, though
+            // its results say it does (measured on the Jolla Phone 2: the
+            // frame is not cropped as at 30 fps): shown off and dimmed, a
+            // tap says why, and the setting is kept for 30 fps.
             FloatingChip {
+                readonly property bool unavailable: overlay.videoStabilizationUnavailable
+                readonly property bool on: Settings.global.videoStabilization && !unavailable
+
                 height: parent.height
                 visible: camera2BottomDeck.video && captureView._camera2VideoActive
                          && !floatingTopBar.recording
-                checked: Settings.global.videoStabilization
+                checked: on
+                opacity: unavailable ? 0.5 : 1.0
                 menuDots: false
-                onClicked: Settings.global.videoStabilization = !Settings.global.videoStabilization
+                onClicked: {
+                    if (unavailable) {
+                        videoNotice.show(overlay.videoStabilizationUnavailableText())
+                    } else {
+                        Settings.global.videoStabilization = !Settings.global.videoStabilization
+                    }
+                }
 
                 Image {
                     anchors.centerIn: parent
                     width: Theme.iconSizeSmallPlus
                     height: width
                     sourceSize: Qt.size(width, height)
-                    source: Settings.global.videoStabilization
-                            ? "../capture/stabilization.svg" : "../capture/stabilization-off.svg"
+                    source: parent.on ? "../capture/stabilization.svg" : "../capture/stabilization-off.svg"
                 }
+            }
+
+            // Frame rate of ProCam's own video recorder, where the camera
+            // has more than 30 a second: a tap goes on to the next of 30, 60
+            // and slow motion (and to the size that has it). Hidden while
+            // recording (a change restarts the camera session).
+            FloatingChip {
+                readonly property bool available: camera2BottomDeck.video
+                                                  && captureView._camera2VideoActive
+                readonly property var rates: available
+                        ? Settings.camera2VideoFrameRates(captureView.camera2Viewfinder.cameraId, "")
+                        : []
+                readonly property string mode: available
+                        ? captureView.camera2Viewfinder.videoFrameRateMode : "30"
+
+                height: parent.height
+                visible: available && rates.length > 1 && !floatingTopBar.recording
+                checked: mode !== "30"
+                text: mode === "slow" ? qsTrId("procam-video-frame-rate-slow") : mode
+                onClicked: Settings.global.camera2VideoFrameRate
+                           = rates[(rates.indexOf(mode) + 1) % rates.length]
             }
 
             FloatingChip {
                 height: parent.height
                 visible: !floatingTopBar.recording
-                // Fit shows exactly the photo's frame.
+                // Each shows exactly the photo's frame: "Full" photos are cropped
+                // to the viewfinder's shape (Camera2Preview.capturedAspect).
+                // Photos: a tap goes on Full -> 4:3 -> 16:9 (the camera's
+                // aspect ratio setting); video is always 16:9, so Full <-> 16:9.
                 //% "Full"
                 text: Settings.global.viewfinderFill ? qsTrId("procam-viewfinder-full") : Settings.photoAspect
-                onClicked: Settings.global.viewfinderFill = !Settings.global.viewfinderFill
+                onClicked: {
+                    if (Settings.global.captureMode === "video") {
+                        Settings.global.viewfinderFill = !Settings.global.viewfinderFill
+                    } else if (Settings.global.viewfinderFill) {
+                        Settings.mode.aspectRatio = CameraConfigs.AspectRatio_4_3
+                        Settings.global.viewfinderFill = false
+                    } else if (Settings.mode.aspectRatio !== CameraConfigs.AspectRatio_16_9) {
+                        Settings.mode.aspectRatio = CameraConfigs.AspectRatio_16_9
+                    } else {
+                        Settings.global.viewfinderFill = true
+                    }
+                }
             }
 
         }
@@ -677,7 +726,8 @@ PinchArea {
 
             Label {
                 anchors.verticalCenter: parent.verticalCenter
-                text: "Dark scene: try Night mode"
+                //% "Dark scene: try Night mode"
+                text: qsTrId("procam-night-hint-dark-scene")
                 font.pixelSize: Theme.fontSizeSmall
                 color: Theme.lightPrimaryColor
             }
@@ -698,6 +748,63 @@ PinchArea {
                 } else if (!Settings.nightMode && Date.now() - nightHint.lastShownMs > 60000) {
                     nightHint.lastShownMs = Date.now()
                     nightHintTimer.restart()
+                }
+            }
+        }
+    }
+
+    // A short note under the top bar, for a few seconds (no stabilization
+    // at 60 fps and in slow motion).
+    FloatingChip {
+        id: videoNotice
+
+        property string message
+        readonly property bool shown: videoNoticeTimer.running && floatingTopBar.visible
+                                      && !overlay._exposed
+
+        function show(text) {
+            message = text
+            videoNoticeTimer.restart()
+        }
+
+        x: floatingTopBar.x + (floatingTopBar.width - width) / 2
+        y: (focusLockChip.visible ? focusLockChip.y + focusLockChip.height
+                                  : floatingTopBar.y + floatingTopBar.height) + Theme.paddingMedium
+        z: 3
+        width: videoNoticeLabel.width + 2 * Theme.paddingLarge
+        height: Theme.itemSizeExtraSmall
+        menuDots: false
+        enabled: shown
+        opacity: shown ? 1.0 : 0.0
+        visible: opacity > 0.0
+        Behavior on opacity { FadeAnimator {} }
+        onClicked: videoNoticeTimer.stop()
+
+        Label {
+            id: videoNoticeLabel
+
+            anchors.centerIn: parent
+            text: videoNotice.message
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.lightPrimaryColor
+        }
+
+        Timer {
+            id: videoNoticeTimer
+
+            interval: 4000
+        }
+
+        // Going to 60 fps or slow motion with stabilization on says once
+        // that there is none there.
+        Connections {
+            target: overlay
+            onVideoStabilizationUnavailableChanged: {
+                if (overlay.videoStabilizationUnavailable && Settings.global.videoStabilization
+                        && Settings.global.captureMode === "video") {
+                    videoNotice.show(overlay.videoStabilizationUnavailableText())
+                } else {
+                    videoNoticeTimer.stop()
                 }
             }
         }
@@ -1086,9 +1193,16 @@ PinchArea {
                 if (captureView._camera2VideoActive) {
                     // ProCam's recorder ignores gst-droid's flash, ISO and
                     // exposure modes.
-                    return Settings.camera2VideoResolutions(captureView.camera2Viewfinder.cameraId).length > 1
-                            ? [ "timer", "resolution", "codec", "bitrate", "grid" ]
-                            : [ "timer", "codec", "bitrate", "grid" ]
+                    var viewfinder = captureView.camera2Viewfinder
+                    var keys = [ "timer" ]
+                    if (Settings.camera2VideoResolutions(viewfinder.cameraId).length > 1)
+                        keys.push("resolution")
+                    // 60 fps and slow motion, where the camera has them at
+                    // some size (choosing one takes the size along).
+                    if (Settings.camera2VideoFrameRates(viewfinder.cameraId, "").length > 1)
+                        keys.push("frameRate")
+                    keys.push("codec", "bitrate", "grid")
+                    return keys
                 }
                 if (camera2Still) {
                     if (!Settings.global.advancedMode) {
@@ -1186,6 +1300,7 @@ PinchArea {
                 case "ratio": return aspectSettingComponent
                 case "codec": return videoCodecSettingComponent
                 case "resolution": return videoResolutionSettingComponent
+                case "frameRate": return videoFrameRateSettingComponent
                 case "bitrate": return videoBitrateSettingComponent
                 case "rawSave": return rawSaveSettingComponent
                 case "speed": return speedSettingComponent
@@ -1494,6 +1609,38 @@ PinchArea {
             }
 
             Component {
+                id: videoFrameRateSettingComponent
+                TextSettingMenu {
+                    width: grid.menuWidth
+                    title: {
+                        var viewfinder = captureView.camera2Viewfinder
+                        var mode = viewfinder ? viewfinder.videoFrameRateMode : "30"
+                        var size = viewfinder ? viewfinder.videoResolution : "1080p"
+                        if (mode === "slow") {
+                            //% "Slow motion (%1): 4 times slower, no sound, no stabilization"
+                            return qsTrId("procam-video-frame-rate-slow-description").arg(size)
+                        } else if (mode === "60") {
+                            //% "%1 at 60 frames a second, no stabilization"
+                            return qsTrId("procam-video-frame-rate-60-description").arg(size)
+                        } else {
+                            //% "30 frames a second"
+                            return qsTrId("procam-video-frame-rate-30-description")
+                        }
+                    }
+                    header: upperHeader
+                    settings: Settings.global
+                    property: "camera2VideoFrameRate"
+                    //% "Frame rate"
+                    caption: qsTrId("procam-settings-frame-rate")
+                    valueLabel: function(value) {
+                        //% "Slow"
+                        return value === "slow" ? qsTrId("procam-video-frame-rate-slow") : value
+                    }
+                    model: Settings.camera2VideoFrameRates(captureView.camera2Viewfinder.cameraId, "")
+                }
+            }
+
+            Component {
                 id: videoCodecSettingComponent
                 TextSettingMenu {
                     width: grid.menuWidth
@@ -1525,7 +1672,8 @@ PinchArea {
                     function bitrate(scale) {
                         var viewfinder = captureView.camera2Viewfinder
                         return Settings.camera2VideoBitrate(viewfinder ? viewfinder.videoResolution : "1080p",
-                                                            Settings.global.camera2VideoCodec, scale)
+                                                            Settings.global.camera2VideoCodec, scale,
+                                                            viewfinder ? viewfinder.videoFrameRateMode : "30")
                     }
                     function mbit(scale) {
                         var rate = bitrate(scale) / 1000000
@@ -2058,7 +2206,11 @@ PinchArea {
             background.visible: false
             anchors.centerIn: parent
             onClicked: {
-                pageStack.push("QrPage.qml", { text: qrFilter.result })
+                var wifi = WifiQr.parse(qrFilter.result)
+                if (wifi)
+                    pageStack.push("WifiQrPage.qml", { network: wifi })
+                else
+                    pageStack.push("QrPage.qml", { text: qrFilter.result })
             }
         }
     }

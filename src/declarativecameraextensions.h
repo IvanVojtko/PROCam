@@ -75,6 +75,8 @@ public:
     // Video sizes ("1080p", "1440p", "2160p") that both the camera (at
     // 30 fps) and the hardware H.264 encoder take; 1080p at least.
     Q_INVOKABLE QStringList camera2VideoResolutions(const QString &cameraId);
+    Q_INVOKABLE QStringList camera2VideoFrameRates(const QString &cameraId,
+                                                   const QString &resolution);
     Q_INVOKABLE int camera2PreviewOrientation(const QString &cameraId, int fallback);
     Q_INVOKABLE QVariantMap camera2SimpleModeOverrides(const QString &cameraId);
     Q_INVOKABLE bool camera2PreviewMirror(const QString &cameraId, bool fallback);
@@ -206,13 +208,21 @@ public:
     // A finished JPEG photo becomes <base>.heic (HeicEncode) in the
     // background; heicConverted() follows, also on failure (JPEG kept).
     Q_INVOKABLE void convertToHeic(const QString &path, int jpegQuality);
-    // A document photo: the document at corners (normalised on the photo
-    // as saved, [x0, y0, ... x3, y3] clockwise from the top-left, as
-    // Camera2Preview.documentPhotoCorners() gives them) found again in the
-    // JPEG at path, flattened into an upright rectangle and saved in its
-    // place, EXIF kept. documentCropped follows (error empty on success;
-    // the photo stays whole otherwise).
-    Q_INVOKABLE void cropDocument(const QString &path, const QVariantList &corners, int jpegQuality);
+    // A document photo: the photo about to be taken to path is of the
+    // document at corners (normalised on the photo as saved, [x0, y0, ...
+    // x3, y3] clockwise from the top-left, as
+    // Camera2Preview.documentPhotoCorners() gives them); no corners, an
+    // ordinary photo. The document is found again in the finished JPEG,
+    // flattened into an upright rectangle and saved in its place, EXIF
+    // kept: before the photo is moved into place (PhotoStage), so that
+    // under its name only the document ever appears.
+    Q_INVOKABLE void setDocumentCapture(const QString &path, const QVariantList &corners, int jpegQuality);
+    // For a finished photo, before it is shown: false when it is not a
+    // document photo. Otherwise documentCropped follows (error empty on
+    // success; the photo stays whole otherwise), at once when the document
+    // was cut out before the photo was moved into place, else (a photo
+    // written under its own name) once that is done here.
+    Q_INVOKABLE bool finishDocument(const QString &path);
     // Removes the finished photo's <base>.json (its capture details, written
     // for the EXIF) unless a RAW file of the same name needs it.
     Q_INVOKABLE void removePhotoInfo(const QString &path);
@@ -292,6 +302,11 @@ private:
     QScopedPointer<QProcess> m_rawCaptureProcess;
     QScopedPointer<QFutureWatcher<bool> > m_rawRenderWatcher;
     QScopedPointer<QFutureWatcher<bool> > m_bracketCombineWatcher;
+    // This instance's share of the application property procamBusyRenders
+    // (camera.cpp keeps the process alive after the window closes until it
+    // is 0, so photos still rendering are saved).
+    int m_reportedBusyRenders = 0;
+    void reportBusyRenders();
     QScopedPointer<QTemporaryDir> m_rawCaptureDirectory;
     QScopedPointer<QTemporaryDir> m_rawBracketDirectory;
     bool m_rawBracketCancelled = false;

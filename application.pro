@@ -7,7 +7,7 @@ TEMPLATE = app
 TARGET = procam
 TARGETPATH = /usr/bin
 
-QT += qml quick
+QT += qml quick dbus
 CONFIG += link_pkgconfig
 
 SOURCES += camera.cpp

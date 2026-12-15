@@ -80,16 +80,21 @@ QImage rectified(const QImage &image, const Quad &corners, qint64 maxPixels, dou
 // hold on to (a real scan was taken with the lens a long way off).
 QPointF documentFocusPoint(const PreviewAnalysis::LumaView &luma, const Quad &corners);
 
-// A flattened page with its paper made white and evenly lit, as a scanner
-// shows it: each colour channel is divided by the paper's level there (the
-// bright level of the surrounding area), which removes a colour cast (a
-// real page by a window came out sky blue) and the shading across the page
-// and leaves the print's contrast. Dark areas larger than a cell (photos,
-// logos) keep the page's overall level. Only pages: an image where less
+// A flattened page as a scanner shows it: the paper pure white and evenly
+// lit, the print dark. Each colour channel is divided by the paper's level
+// there (the bright level of the surrounding area), which removes a colour
+// cast (a real page by a window came out sky blue) and the shading across
+// the page. Then what is nearly as light as the paper becomes paper (its
+// texture and noise, the other side's print showing through) and the print
+// is darkened down to black, colours kept: whitePoint and blackPoint are
+// the levels (paper = 1, linear light) found for that on this page. Dark
+// areas larger than a cell (photos, logos) keep the page's overall level,
+// and pictures on the page their tones. Only pages: an image where less
 // than PaperShare of the pixels are near that paper level (a photograph, a
 // coloured card) is returned as it is. paperShare: the share found.
 constexpr double PaperShare = 0.55;
-QImage whitenedPaper(const QImage &scan, double *paperShare = nullptr);
+QImage whitenedPaper(const QImage &scan, double *paperShare = nullptr,
+                     double *whitePoint = nullptr, double *blackPoint = nullptr);
 
 }
 

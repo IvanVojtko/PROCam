@@ -100,6 +100,10 @@ CaptureModel::CaptureModel(QObject *parent)
     : QAbstractListModel(parent)
 {
     connect(&m_notifier, &QSocketNotifier::activated, this, &CaptureModel::filesChanged);
+    // Every change of the rows goes through these.
+    connect(this, &QAbstractItemModel::rowsInserted, this, &CaptureModel::updateNewest);
+    connect(this, &QAbstractItemModel::rowsRemoved, this, &CaptureModel::updateNewest);
+    connect(this, &QAbstractItemModel::modelReset, this, &CaptureModel::updateNewest);
 }
 
 CaptureModel::~CaptureModel()
@@ -121,6 +125,26 @@ bool CaptureModel::isPopulated() const
 QStringList CaptureModel::directories() const
 {
     return m_directories;
+}
+
+QUrl CaptureModel::newestUrl() const
+{
+    return m_newestPath.isEmpty() ? QUrl() : QUrl::fromLocalFile(m_newestPath);
+}
+
+QString CaptureModel::newestMimeType() const
+{
+    return m_newestPath.isEmpty() || count() == 0
+            ? QString() : data(index(0, 0, QModelIndex()), MimeType).toString();
+}
+
+void CaptureModel::updateNewest()
+{
+    const QString path = count() > 0 ? captureAt(0).filePath() : QString();
+    if (path != m_newestPath) {
+        m_newestPath = path;
+        emit newestChanged();
+    }
 }
 
 void CaptureModel::setDirectories(const QStringList &directories)

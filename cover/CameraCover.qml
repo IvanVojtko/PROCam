@@ -12,12 +12,19 @@ import Nemo.Thumbnailer 1.0
 CoverBackground {
     id: cover
 
-    property int coverIndex: galleryActive ? galleryIndex
-                                           : (captureModel && captureModel.count > 0
-                                              ? captureModel.count - 1 : 0)
+    // The capture model is newest first (the gallery opens at index 0), so
+    // outside the gallery the cover shows index 0, the latest capture.
+    property int coverIndex: galleryActive ? galleryIndex : 0
 
     onCoverIndexChanged: {
         repositionTimer.restart()
+    }
+
+    // A new capture is inserted at index 0 without changing coverIndex; the
+    // list keeps its old item in view, so position it again.
+    Connections {
+        target: captureModel
+        onCountChanged: repositionTimer.restart()
     }
 
     Timer {
