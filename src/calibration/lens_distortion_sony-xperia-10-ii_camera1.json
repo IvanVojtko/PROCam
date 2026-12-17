@@ -1,0 +1,49 @@
+{
+  "format": "rawfish-ir lens distortion 1",
+  "_comment": "Lens distortion of one camera (OpenCV model, its matrix for the frame width x height, the camera's full frame). Written by tools/calibration/generate_lens_distortion.py (RAWfish-ir's scripts/lens-calibrate.py); read by src/lenscorrection.cpp (src/lensdist.h). See tools/calibration/lens-distortion/README.md.",
+  "make": "Sony",
+  "model": "Xperia 10 II",
+  "camera_id": "1",
+  "name": "tele",
+  "width": 3264,
+  "height": 2448,
+  "fx": 5025.1542,
+  "fy": 5018.2425,
+  "cx": 1624.1456,
+  "cy": 1218.216,
+  "dist": [
+    -20.758323,
+    171.16263,
+    -0.0020380403,
+    -0.00023473213,
+    0.0,
+    -20.721509,
+    170.04646,
+    0.0
+  ],
+  "fit": {
+    "model": "rational k1,k2,k4,k5",
+    "rms_px": 2.1155,
+    "images": 28,
+    "corner_precision_px": 0.902,
+    "coverage_pct": 97,
+    "samples": [
+      {
+        "size": [
+          3264,
+          2448
+        ],
+        "images": 28,
+        "rms_px": 2.117
+      }
+    ],
+    "board": {
+      "squares": [
+        7,
+        10
+      ],
+      "square_mm": 23.0
+    }
+  },
+  "generated": "2026-11-28"
+}

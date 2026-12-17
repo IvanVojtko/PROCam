@@ -23,5 +23,7 @@ OTHER_FILES += \
     android/heif_encode.c \
     android/preview.c \
     android/raw_capture.c \
+    android/video_lens.c \
+    android/video_lens.h \
     scripts/build-android.sh \
     scripts/build-sailfish.sh

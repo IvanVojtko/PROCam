@@ -12,6 +12,7 @@
 #include "imageadjustments.h"
 #include "rawbracket.h"
 #include "rawpipeline.h"
+#include "lenscorrection.h"
 #include "rawpipelinemath.h"
 #include "gyrotrace.h"
 #include "scenescan.h"
@@ -499,6 +500,13 @@ static QString procamUserDeviceProfileDir()
             : QDir(dataPath).filePath(QStringLiteral("device-profiles"));
 }
 
+// A JSON file's object; empty when it cannot be read.
+static QJsonObject readJsonObject(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+}
+
 // Lens shading lookup for RAW rendering, as in writeTiffDng(). Call on the
 // GUI thread (DeviceInfo).
 static RawPipeline::RenderSettings rawPipelineSettings()
@@ -510,6 +518,7 @@ static RawPipeline::RenderSettings rawPipelineSettings()
         settings.calibrationDirs.append(QDir(profileDir).filePath(QStringLiteral("lens-shading")));
     settings.calibrationDirs.append(QStringLiteral(DEPLOYMENT_PATH "calibration"));
     settings.deviceModel = deviceInfo.prettyName();
+    settings.lensProfileDirs = LensCorrection::profileDirs();
     return settings;
 }
 
@@ -3016,10 +3025,10 @@ bool DeclarativeCameraExtensions::startRawImageRender()
             this, &DeclarativeCameraExtensions::finishRawImageRender);
     m_rawRenderWatcher->setFuture(QtConcurrent::run([this, settings]() {
         if (m_rawRenderEngine == QLatin1String("fastjpeg"))
-            return renderRawImageWithFastJpegConverter();
+            return renderRawImageWithFastJpegConverter(settings);
         if (m_rawRenderEngine == QLatin1String("enhanced"))
             return renderRawImageEnhanced(settings);
-        return renderRawImage();
+        return renderRawImage(settings);
     }));
     return true;
 }
@@ -3060,12 +3069,13 @@ bool DeclarativeCameraExtensions::combineRawBracket(
     reportBusyRenders();
     connect(m_bracketCombineWatcher.data(), &QFutureWatcher<bool>::finished,
             this, &DeclarativeCameraExtensions::finishBracketCombine);
-    m_bracketCombineWatcher->setFuture(QtConcurrent::run([this]() {
+    const RawPipeline::RenderSettings lensSettings = rawPipelineSettings();
+    m_bracketCombineWatcher->setFuture(QtConcurrent::run([this, lensSettings]() {
         QString error;
         if (!RawBracket::render(PhotoStage::stagedPath(m_bracketCombineTargetPath),
                                  m_bracketCombineSourcePaths,
                                  m_bracketCombineJpegQuality,
-                                 &error)) {
+                                 &error, lensSettings.lensProfileDirs, lensSettings.deviceModel)) {
             m_rawCaptureErrors = error;
             return false;
         }
@@ -3575,16 +3585,25 @@ void DeclarativeCameraExtensions::finishRawImageCapture(int exitCode, QProcess::
         const bool mirror = m_rawCaptureMirror;
         const int temperature = m_rawCaptureColorTemperature, tint = m_rawCaptureColorTint;
         const int quality = m_rawCaptureJpegQuality;
+        // The camera's JPEG lens-corrected too, before its rotation.
+        const QJsonObject sidecar = readJsonObject(sidecarPath);
+        const bool lensCorrection = sidecar.value(QLatin1String(LensCorrection::SidecarKey)).toBool();
+        const RawPipeline::RenderSettings lensSettings = rawPipelineSettings();
         m_rawRenderWatcher.reset(new QFutureWatcher<bool>);
         reportBusyRenders();
         connect(m_rawRenderWatcher.data(), &QFutureWatcher<bool>::finished,
                 this, &DeclarativeCameraExtensions::finishJpegRewrite);
         m_rawRenderWatcher->setFuture(QtConcurrent::run([=]() {
-            if (rotation != 0 || mirror || ImageAdjustments::requested(exposure, temperature, tint)) {
+            if (rotation != 0 || mirror || lensCorrection
+                    || ImageAdjustments::requested(exposure, temperature, tint)) {
                 QImage image(targetPath);
                 if (image.isNull()) {
                     m_rawCaptureErrors = QStringLiteral("Could not load Camera2 JPEG for adjustment");
                     return false;
+                }
+                if (lensCorrection) {
+                    LensCorrection::correctCapture(&image, sidecar, lensSettings.lensProfileDirs,
+                                                   lensSettings.deviceModel, QSize(), QRectF(), nullptr);
                 }
                 if (rotation != 0) {
                     image = image.transformed(QTransform().rotate(rotation));
@@ -4409,7 +4428,7 @@ void copyFileTimes(const QString &sourcePath, const QString &targetPath)
 
 }
 
-bool DeclarativeCameraExtensions::renderRawImage()
+bool DeclarativeCameraExtensions::renderRawImage(const RawPipeline::RenderSettings &settings)
 {
     // Written staged; finishRawImageRender() moves it into place (PhotoStage).
     const QString stagedTarget = PhotoStage::stagedPath(m_rawCaptureTargetPath);
@@ -4426,6 +4445,9 @@ bool DeclarativeCameraExtensions::renderRawImage()
         m_rawCaptureErrors = error;
         return false;
     }
+    // The lens distortion, on the whole sensor frame before the rotation.
+    LensCorrection::correctCapture(&image, readJsonObject(m_rawCapturePrefix + QLatin1String(".json")),
+                                   settings.lensProfileDirs, settings.deviceModel, QSize(), QRectF(), nullptr);
     if (m_rawCaptureRotationDegrees != 0) {
         image = image.transformed(QTransform().rotate(m_rawCaptureRotationDegrees));
     }
@@ -4501,7 +4523,7 @@ bool DeclarativeCameraExtensions::renderRawImageEnhanced(const RawPipeline::Rend
     return true;
 }
 
-bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
+bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter(const RawPipeline::RenderSettings &settings)
 {
     // Written staged; finishRawImageRender() moves it into place (PhotoStage).
     const QString stagedTarget = PhotoStage::stagedPath(m_rawCaptureTargetPath);
@@ -4521,11 +4543,11 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
         appendRawCaptureLog(m_rawCaptureErrors);
         return false;
     }
-    QFile metadataFile(metadataPath);
-    const QString metadataFormat = metadataFile.open(QIODevice::ReadOnly)
-            ? QJsonDocument::fromJson(metadataFile.readAll()).object()
-                  .value(QStringLiteral("format")).toString()
-            : QString();
+    const QJsonObject metadataObject = readJsonObject(metadataPath);
+    const QString metadataFormat = metadataObject.value(QStringLiteral("format")).toString();
+    // The lens distortion is corrected here, on the converter's unrotated
+    // output, which is then rotated here too.
+    const bool lensCorrection = metadataObject.value(QLatin1String(LensCorrection::SidecarKey)).toBool();
     if (metadataFormat == QLatin1String("RAW10")) {
         m_rawCaptureErrors = QStringLiteral("Fast JPEG converter supports RAW16 only");
         appendRawCaptureLog(QStringLiteral("%1 metadata=%2 raw=%3")
@@ -4547,7 +4569,7 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
     QDir().mkpath(targetInfo.absolutePath());
     QFile::remove(stagedTarget);
 
-    const bool helperHandlesRotation = (m_rawCaptureRotationDegrees % 90) == 0;
+    const bool helperHandlesRotation = (m_rawCaptureRotationDegrees % 90) == 0 && !lensCorrection;
     QStringList arguments;
     arguments << metadataPath
               << stagedTarget
@@ -4605,7 +4627,7 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
     }
 
     if ((!helperHandlesRotation && m_rawCaptureRotationDegrees != 0) ||
-            m_rawCaptureColorTint != 0) {
+            m_rawCaptureColorTint != 0 || lensCorrection) {
         QImage image(stagedTarget);
         if (image.isNull()) {
             m_rawCaptureErrors = QStringLiteral("RAW JPEG converter output is not usable");
@@ -4615,6 +4637,10 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter()
                                 .arg(metadataPath)
                                 .arg(rawPath));
             return false;
+        }
+        if (lensCorrection) {
+            LensCorrection::correctCapture(&image, metadataObject, settings.lensProfileDirs,
+                                           settings.deviceModel, QSize(), QRectF(), nullptr);
         }
         if (!helperHandlesRotation && m_rawCaptureRotationDegrees != 0) {
             image = image.transformed(QTransform().rotate(m_rawCaptureRotationDegrees));

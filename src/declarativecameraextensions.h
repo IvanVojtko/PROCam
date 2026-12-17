@@ -290,8 +290,8 @@ private:
     bool startRawImageProcess(const QString &program, const QStringList &arguments,
                               const QString &errorContext,
                               const QString &standardOutputPath = QString());
-    bool renderRawImage();
-    bool renderRawImageWithFastJpegConverter();
+    bool renderRawImage(const RawPipeline::RenderSettings &settings);
+    bool renderRawImageWithFastJpegConverter(const RawPipeline::RenderSettings &settings);
     bool renderRawImageEnhanced(const RawPipeline::RenderSettings &settings);
     bool startRawImageRender();
     bool saveJsonSidecar(const QString &targetPath, const QByteArray &json);

@@ -63,6 +63,14 @@ jobs:
             sfos-camera2-bridge/tests/preview_commands.c -o "${RUNNER_TEMP}/preview_commands"
           "${RUNNER_TEMP}/preview_commands"
 
+      # The lens distortion model and its remapping (plain C), with every
+      # lens profile shipped in src/calibration.
+      - name: Lens distortion correction
+        run: |
+          set -euo pipefail
+          gcc -std=c11 -Wall -Wextra -Werror tests/lensdist_test.c -lm -o "${RUNNER_TEMP}/lensdist_test"
+          "${RUNNER_TEMP}/lensdist_test" src/calibration/lens_distortion_*.json
+
       # The RAW pipeline (merge, super-resolution, tone mapping, night mode,
       # YUV bursts) and RAW bracketing are plain C++ and run on the host.
       - name: RAW pipeline and helper unit tests

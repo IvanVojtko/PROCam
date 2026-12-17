@@ -220,6 +220,10 @@ ApplicationWindow {
         captureMirror: frontFacing && Settings.global.mirrorSelfies
         fill: Settings.global.viewfinderFill
         photoAspect: videoMode ? "16:9" : Settings.photoAspect
+        // Straight lines kept straight with the camera's lens profile (Lens
+        // fix in the ⋯ menu); the photos follow it (CaptureView's capture
+        // metadata), and the recordings where the bridge can correct them.
+        lensCorrection: Settings.global.lensCorrection
         // The sensor's highlight headroom for HDR bursts, from a RAW frame
         // measured once the scene has settled. Night mode too: it collects
         // more light than metered only as far as lit walls and windows

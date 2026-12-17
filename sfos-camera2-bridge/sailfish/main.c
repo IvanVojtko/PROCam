@@ -67,6 +67,7 @@ typedef void (*preview_set_video_fn)(int width, int height, int fps,
                                      int audio_sample_rate,
                                      int audio_channels);
 typedef void (*preview_set_max_fps_fn)(int fps);
+typedef void (*preview_set_video_lens_fn)(const double *params, double stabilization_crop);
 typedef void (*record_set_playback_fps_fn)(int fps);
 typedef int (*probe_vendor_tags_fn)(char *out, size_t out_size);
 typedef void (*record_set_vendor_fn)(const int32_t *tags, const int32_t *values,
@@ -383,7 +384,8 @@ static void usage(FILE *stream, const char *program)
             "     [--start-paused] [--max-fps FPS]\n"
             "     [--video-size WIDTHxHEIGHT [--video-fps N] [--playback-fps N]\n"
             "      [--video-bitrate BPS] [--stabilization on|off]\n"
-            "      [--codec avc|hevc] [--audio on|off] [--audio-channels 1|2]]\n"
+            "      [--codec avc|hevc] [--audio on|off] [--audio-channels 1|2]\n"
+            "      [--video-lens W,H,FX,FY,CX,CY,K1,K2,P1,P2,K3,K4,K5,K6[,EIS_CROP]]]\n"
             "  %s --vendor-tags   (vendor characteristics by id, diagnostics)\n"
             "  %s --record-video --output PATH.mp4 [--camera ID]\n"
             "     [--size WIDTHxHEIGHT] [--fps N] [--seconds N]\n"
@@ -836,6 +838,8 @@ int main(int argc, char **argv)
         int video_fps = 30;
         int video_playback_fps = 0;
         int video_bitrate = 20000000;
+        double video_lens[15];
+        int video_lens_set = 0;
         int stabilization = 1;
         int hevc = 0;
         int audio = 1;
@@ -983,6 +987,25 @@ int main(int argc, char **argv)
                     fprintf(stderr, "--stabilization is on or off\n");
                     return 2;
                 }
+            } else if (!strcmp(argv[index], "--video-lens") && index + 1 < argc) {
+                /* The lens profile (its own frame, OpenCV's matrix and
+                 * coefficients): the recordings lens-corrected. A 15th
+                 * number: the crop stabilization adds (the profile's
+                 * video_stabilization_crop); without it, or 0, recordings
+                 * with stabilization on are not corrected. */
+                char *end = argv[++index];
+                int count = 0;
+                while (count < 15) {
+                    video_lens[count++] = strtod(end, &end);
+                    if (*end != ',') break;
+                    ++end;
+                }
+                if (count < 14 || *end) {
+                    fprintf(stderr, "--video-lens takes 14 or 15 numbers\n");
+                    return 2;
+                }
+                if (count == 14) video_lens[14] = 0.0;
+                video_lens_set = 1;
             } else if (!strcmp(argv[index], "--codec") && index + 1 < argc) {
                 const char *value = argv[++index];
                 if (!strcmp(value, "avc") || !strcmp(value, "hevc")) {
@@ -1084,6 +1107,12 @@ int main(int argc, char **argv)
                               video_bitrate, stabilization, hevc,
                               relay.capture.sample_rate,
                               audio ? audio_channels : 0);
+            if (video_lens_set) {
+                preview_set_video_lens_fn set_lens = (preview_set_video_lens_fn)android_dlsym(
+                    bridge, "sfos_camera2_preview_set_video_lens");
+                if (set_lens) set_lens(video_lens, video_lens[14]);
+                else fprintf(stderr, "bridge has no video lens correction; --video-lens ignored\n");
+            }
         }
         if (preview_max_fps > 0) {
             preview_set_max_fps_fn set_max_fps = (preview_set_max_fps_fn)android_dlsym(

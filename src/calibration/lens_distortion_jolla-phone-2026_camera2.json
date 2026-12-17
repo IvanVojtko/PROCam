@@ -1,0 +1,50 @@
+{
+  "format": "rawfish-ir lens distortion 1",
+  "_comment": "Lens distortion of one camera (OpenCV model, its matrix for the frame width x height, the camera's full frame). Written by tools/calibration/generate_lens_distortion.py (RAWfish-ir's scripts/lens-calibrate.py); read by src/lenscorrection.cpp (src/lensdist.h). See tools/calibration/lens-distortion/README.md.",
+  "make": "Jolla",
+  "model": "JP2601",
+  "camera_id": "2",
+  "name": "wide",
+  "width": 4096,
+  "height": 3072,
+  "fx": 1738.3211,
+  "fy": 1735.5131,
+  "cx": 2049.2967,
+  "cy": 1516.9884,
+  "dist": [
+    -0.63603683,
+    0.18244462,
+    -0.00042806503,
+    -1.7223789e-05,
+    0.0,
+    -0.66562851,
+    0.20451162,
+    0.0
+  ],
+  "video_stabilization_crop": 1.162,
+  "fit": {
+    "model": "rational k1,k2,k4,k5",
+    "rms_px": 3.8184,
+    "images": 33,
+    "corner_precision_px": 1.362,
+    "coverage_pct": 96,
+    "samples": [
+      {
+        "size": [
+          4096,
+          3072
+        ],
+        "images": 33,
+        "rms_px": 3.831
+      }
+    ],
+    "board": {
+      "squares": [
+        7,
+        10
+      ],
+      "square_mm": 23.0
+    }
+  },
+  "generated": "2026-11-28"
+}

@@ -40,8 +40,9 @@ mkdir -p "$output_dir"
     "$project_dir/android/video_record.c" \
     "$project_dir/android/recorder.c" \
     "$project_dir/android/heif_encode.c" \
+    "$project_dir/android/video_lens.c" \
     -I"$project_dir/android" \
-    -lcamera2ndk -lmediandk -landroid -lm \
+    -lcamera2ndk -lmediandk -landroid -lEGL -lGLESv2 -lm \
     -o "$output_dir/libprocamcamera2.so"
 
 echo "Built $output_dir/libprocamcamera2.so"

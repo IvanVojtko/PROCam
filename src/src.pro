@@ -47,6 +47,7 @@ SOURCES += rawbracket.cpp \
         exifutils.cpp \
         heicencode.cpp \
         dnglensshading.cpp \
+        lenscorrection.cpp \
         imageadjustments.cpp \
         declarativesettings.cpp \
         cameraconfigs.cpp
@@ -62,6 +63,7 @@ HEADERS += rawbracket.h rawbracketmath.h \
         exifutils.h \
         heicencode.h \
         dnglensshading.h \
+        lenscorrection.h lensdist.h lensremap.h viewfield.h \
         imageadjustments.h \
         declarativesettings.h \
         cameraconfigs.h
