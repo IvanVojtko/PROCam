@@ -38,7 +38,7 @@ QStringList profileDirs();
 // The profile of camera `cameraId` of this phone (deviceModel: DeviceInfo's
 // pretty name), the first of `dirs` that has it: under its exact name, else
 // under the longest model slug that the phone's starts with at a '-' (one
-// file for "sony-xperia-xa2" serves "sony-xperia-xa2-dual"). Parsed, not
+// file for "phone-model" serves "phone-model-dual-sim"). Parsed, not
 // bound (ld_bind). False with the reason in *error (may be null).
 // *stabilizationCrop (may be null): the profile's video_stabilization_crop,
 // how much more the camera crops its video frames with stabilization on,

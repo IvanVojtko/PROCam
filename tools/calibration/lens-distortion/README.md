@@ -25,7 +25,8 @@ elsewhere it is not shown and nothing is corrected.
   viewfinder shows exactly what the photo will.
 - A tap focuses where the finger is, and the QR code chip and the document
   outline sit on the corrected picture.
-- Videos are corrected too, at any frame rate except slow motion. With
+- Videos are corrected too, except at 60 and 120 fps and in slow motion
+  (the camera's slow-motion pipeline, which does not stabilize either). With
   video stabilization on, only on cameras whose profile has the
   stabilization crop (step 6 below; the Jolla Phone 2's three have). If the
   correction cannot run, the video is recorded uncorrected and the
@@ -51,8 +52,8 @@ ProCam looks for it, in this order:
 2. `src/calibration/`, installed with the app.
 
 In each, the phone's exact slug first, then its shorter forms at each `-`
-(a file named `sony-xperia-xa2` also serves a phone named
-`sony-xperia-xa2-dual-sim`).
+(a file named `phone-model` also serves a phone named
+`phone-model-dual-sim`).
 
 The file holds OpenCV's camera matrix and distortion coefficients for one
 frame of the camera (`width` x `height`, its full 4:3 frame) in OpenCV's
@@ -90,7 +91,7 @@ left empty.
 | RAW brackets, the other render engines, the camera's JPEG | `src/rawbracket.cpp`, `src/declarativecameraextensions.cpp`, `src/camera2preview.cpp` | The same, before the rotation. A camera JPEG whose pixels the driver turned upright is left uncorrected. |
 | The instant thumbnail, a photo saved from the viewfinder | `Camera2Preview::correctedRgbFrame` | The viewfinder frame, corrected on the CPU. |
 | Document scans | `Camera2Preview::documentPhotoCorners` | The outline is mapped onto the corrected photo before the page is flattened. |
-| Videos | GPU, in the camera bridge (`sfos-camera2-bridge/android/video_lens.c`) | The camera renders into an image reader instead of the encoder; a thread of the bridge draws each frame through the same grid into the encoder's surface, with Catmull-Rom sampling and the frame's own time stamp. The app sends the profile (`--video-lens`); the bridge says whether it runs (`video-stream ... lens=1`), and only then is the Video viewfinder corrected. With stabilization on, the profile's `video_stabilization_crop` is added to the zoom (the app sends it as the 15th number of `--video-lens`; 0: not measured, then nothing is corrected), for the Video viewfinder too, whose frames the camera stabilizes alike. Not in slow motion (its sessions take only the encoder's surface). |
+| Videos | GPU, in the camera bridge (`sfos-camera2-bridge/android/video_lens.c`) | The camera renders into an image reader instead of the encoder; a thread of the bridge draws each frame through the same grid into the encoder's surface, with Catmull-Rom sampling and the frame's own time stamp. The app sends the profile (`--video-lens`); the bridge says whether it runs (`video-stream ... lens=1`), and only then is the Video viewfinder corrected. With stabilization on, the profile's `video_stabilization_crop` is added to the zoom (the app sends it as the 15th number of `--video-lens`; 0: not measured, then nothing is corrected), for the Video viewfinder too, whose frames the camera stabilizes alike. Not at 60 or 120 fps or in slow motion (the camera's slow-motion sessions take only the encoder's surface). |
 | RAW, DNG | none | |
 
 The setting travels with each photo (`"lens_correction": true` in its
