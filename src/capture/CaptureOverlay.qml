@@ -823,8 +823,9 @@ SettingsOverlay {
     }
 
     // A QR code in the viewfinder: its link (or text) in a chip under it.
-    // A tap opens a web link in the browser, a Wi-Fi code's page (Connect)
-    // or shows anything else (with Copy); nothing opens without that tap.
+    // A tap opens a web link in the browser, offers a Wi-Fi code's Copy
+    // password and Connect chips (wifiActions) or shows anything else (with
+    // Copy); nothing opens without that tap.
     MouseArea {
         id: qrChip
 
@@ -881,10 +882,7 @@ SettingsOverlay {
             if (webLink)
                 Qt.openUrlExternally(shownCode)
             else if (wifi)
-                pageStack.push(Qt.resolvedUrl("../settings/WifiQrPage.qml"), {
-                    network: wifi,
-                    log: function(text) { extensions.logCaptureEvent(text) }
-                })
+                wifiActions.open(wifi, x + width / 2, y, y + height)
             else
                 pageStack.push(Qt.resolvedUrl("../settings/QrPage.qml"), { text: shownCode })
         }
@@ -923,6 +921,148 @@ SettingsOverlay {
 
         readonly property real maxLabelWidth: settingsOverlay.width - 2 * Theme.horizontalPageMargin
                                               - 2 * Theme.paddingLarge - Theme.iconSizeSmall - Theme.paddingSmall
+    }
+
+    onWifiCodeOpened: wifiActions.open(network, width / 2, height / 2, height / 2)
+
+    // A Wi-Fi code's chips after a tap on it: Copy password and Connect.
+    // ProCam has no network permissions: Connect hands the network to its
+    // Wi-Fi helper (procam-wifi, own sandbox and permissions, approved by the
+    // user on first use), which adds it and connects. The result shows in
+    // the same place.
+    Item {
+        id: wifiActions
+
+        property var network: null
+        // "", "choose", "copied", "connecting", then the helper's result:
+        // "connected", "saved", "wrong-password", "unavailable", "failed".
+        property string phase
+        property real centerX
+        property real topY
+        // The lock screen camera does not change the network setup.
+        readonly property bool unlocked: Qt.application.name === "procam"
+        readonly property bool canCopy: network !== null && network.password !== ""
+        readonly property bool canConnect: unlocked && WifiQr.canConnect(network)
+
+        function open(wifi, cx, chipTop, chipBottom) {
+            if (phase === "connecting")
+                return
+            network = wifi
+            centerX = cx
+            // Under the QR chip, or over it when that is too low.
+            var below = chipBottom + Theme.paddingMedium
+            topY = below + height <= settingsOverlay.height * 0.82 ? below
+                                                                     : chipTop - Theme.paddingMedium - Theme.itemSizeExtraSmall
+            phase = canCopy || canConnect ? "choose" : "info"
+            hideTimer.restart()
+        }
+
+        function close() {
+            hideTimer.stop()
+            phase = ""
+            network = null
+        }
+
+        function copyPassword() {
+            Clipboard.text = network.password
+            extensions.logCaptureEvent("qr wifi copy")
+            phase = "copied"
+            hideTimer.restart()
+        }
+
+        function connectNetwork() {
+            hideTimer.stop()
+            phase = "connecting"
+            extensions.connectWifi(network.ssid, network.password, network.kind, network.hidden)
+        }
+
+        function statusText() {
+            switch (phase) {
+            case "info":
+                if (!unlocked)
+                    //% "Unlock the phone to connect"
+                    return qsTrId("procam-wifi-unlock-to-connect")
+                //% "Set up enterprise networks in Settings > WLAN"
+                return qsTrId("procam-wifi-enterprise-in-settings")
+            case "copied":
+                //% "Password copied"
+                return qsTrId("procam-wifi-password-copied")
+            case "connecting":
+                //% "Connecting to %1..."
+                return qsTrId("procam-wifi-connecting-to").arg(network ? network.ssid : "")
+            case "connected":
+                //% "Connected to %1"
+                return qsTrId("procam-wifi-connected-to").arg(network ? network.ssid : "")
+            case "saved":
+                //% "Saved. Connects when in range"
+                return qsTrId("procam-wifi-saved-in-range")
+            case "wrong-password":
+                //% "Wrong password"
+                return qsTrId("procam-wifi-wrong-password")
+            case "unavailable":
+                //% "Wi-Fi helper not allowed"
+                return qsTrId("procam-wifi-helper-unavailable")
+            default:
+                //% "Could not connect"
+                return qsTrId("procam-wifi-connect-failed")
+            }
+        }
+
+        x: Math.max(Theme.horizontalPageMargin,
+                    Math.min(settingsOverlay.width - width - Theme.horizontalPageMargin, centerX - width / 2))
+        y: topY
+        z: 3
+        width: actionRow.width
+        height: Theme.itemSizeExtraSmall
+        enabled: phase !== ""
+        opacity: phase !== "" ? 1.0 : 0.0
+        visible: opacity > 0
+        Behavior on opacity { FadeAnimation { duration: 150 } }
+
+        Timer {
+            id: hideTimer
+            interval: wifiActions.phase === "choose" ? 8000 : 4000
+            onTriggered: wifiActions.close()
+        }
+
+        Connections {
+            target: extensions
+            onWifiConnectFinished: {
+                if (wifiActions.phase !== "connecting")
+                    return
+                var known = ["connected", "saved", "wrong-password", "unavailable"]
+                wifiActions.phase = known.indexOf(result) >= 0 ? result : "failed"
+                hideTimer.restart()
+            }
+        }
+
+        Row {
+            id: actionRow
+
+            spacing: Theme.paddingMedium
+
+            FloatingChip {
+                visible: wifiActions.phase === "choose" && wifiActions.canCopy
+                //% "Copy password"
+                text: qsTrId("procam-wifi-copy-password")
+                onClicked: wifiActions.copyPassword()
+            }
+            FloatingChip {
+                visible: wifiActions.phase === "choose" && wifiActions.canConnect
+                checked: true
+                //% "Connect"
+                text: qsTrId("procam-wifi-connect")
+                onClicked: wifiActions.connectNetwork()
+            }
+            FloatingChip {
+                visible: wifiActions.phase !== "choose" && wifiActions.phase !== ""
+                width: Math.min(implicitWidth, settingsOverlay.width - 2 * Theme.horizontalPageMargin)
+                checked: wifiActions.phase === "connected"
+                text: wifiActions.statusText()
+                // Tap to dismiss, except while connecting.
+                onClicked: if (wifiActions.phase !== "connecting") wifiActions.close()
+            }
+        }
     }
 
     NonGraphicalFeedback {

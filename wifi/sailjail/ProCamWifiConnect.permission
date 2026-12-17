@@ -1,0 +1,12 @@
+# -*- mode: sh -*-
+# SPDX-FileCopyrightText: 2026 ProCam Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+# x-sailjail-description = Connect to Wi-Fi networks
+# x-sailjail-long-description = Connect to a saved Wi-Fi network and follow the connection's state.
+
+# Service.Connect, and the services' PropertyChanged signals for the
+# connection state and error. Passwords travel only in
+# RestrictedPropertyChanged, which is not allowed here.
+dbus-system.call net.connman=net.connman.Service.Connect@/net/connman/service/*
+dbus-system.broadcast net.connman=net.connman.Service.PropertyChanged@/net/connman/service/*

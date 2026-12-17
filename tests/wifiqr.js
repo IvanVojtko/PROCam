@@ -44,33 +44,41 @@ for (const text of ['https://example.com', 'WIFI:', 'WIFI:T:WPA;P:pw;;', 'WIFI:S
 assert(!w.isWifi('MECARD:N:x;;'));
 assert(w.isWifi('WIFI:S:x;T:WPA;P:y;;'));
 
-// Connman security: a scanned network of the same name decides between the
-// WPA flavours; it does not turn an open code into a password network.
-const wpa = w.parse('WIFI:T:WPA;S:x;P:y;;');
-assert.strictEqual(w.connmanSecurity(wpa, 0), 'psk');
-assert.strictEqual(w.connmanSecurity(wpa, 5), 'psksae');
-assert.strictEqual(w.connmanSecurity(wpa, 6), 'sae');
-assert.strictEqual(w.connmanSecurity(w.parse('WIFI:T:SAE;S:x;P:y;;'), 0), 'sae');
-assert.strictEqual(w.connmanSecurity(w.parse('WIFI:T:SAE;S:x;P:y;;'), 3), 'psk');
-assert.strictEqual(w.connmanSecurity(w.parse('WIFI:T:nopass;S:x;;'), 3), 'none');
-assert.strictEqual(w.connmanSecurity(wpa, 1), 'psk');
-assert.strictEqual(w.connmanSecurity(w.parse('WIFI:T:WEP;S:x;P:y;;'), 2), 'wep');
-
-// Settings for Connman: no passphrase for open networks, Hidden only when set.
-assert.deepStrictEqual(JSON.parse(JSON.stringify(w.connmanSettings(wpa, 'psksae'))),
-                       { Name: 'x', Security: 'psksae', AutoConnect: 'true', Passphrase: 'y' });
-assert.deepStrictEqual(JSON.parse(JSON.stringify(w.connmanSettings(w.parse('WIFI:T:nopass;S:x;H:true;;'), 'none'))),
-                       { Name: 'x', Security: 'none', AutoConnect: 'true', Hidden: 'true' });
-
-// The viewfinder chip and the page use the parser; the lock screen camera
+// ProCam has no network permissions: Connect goes to the Wi-Fi helper
+// (wifi/), which holds them in its own sandbox. The lock screen camera
 // cannot connect.
-const overlay = fs.readFileSync(path.join(__dirname, '../src/capture/CaptureOverlay.qml'), 'utf8');
+const read = rel => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+const overlay = read('src/capture/CaptureOverlay.qml');
 assert(overlay.includes('WifiQr.parse('));
-assert(overlay.includes('WifiQrPage.qml'));
-const page = fs.readFileSync(path.join(__dirname, '../src/settings/WifiQrPage.qml'), 'utf8');
-assert(page.includes('createServiceSync('));
-assert(page.includes('Qt.application.name === "procam"'));
-const desktop = fs.readFileSync(path.join(__dirname, '../procam.desktop'), 'utf8');
-assert(/^Permissions=.*\bConnman\b/m.test(desktop));
-const lockDesktop = fs.readFileSync(path.join(__dirname, '../procam-lockscreen.desktop'), 'utf8');
-assert(!/\bConnman\b/.test(lockDesktop));
+assert(overlay.includes('extensions.connectWifi('));
+assert(overlay.includes('Qt.application.name === "procam"'));
+assert(!fs.existsSync(path.join(__dirname, '../src/settings/WifiQrPage.qml')));
+assert(!/\bConnman\b/.test(read('procam.desktop')));
+assert(!/\bConnman\b/.test(read('procam-lockscreen.desktop')));
+assert(!/connman/i.test(read('rpm/procam.spec').split('\n').filter(l => /^Requires:/.test(l)).join('\n')));
+
+// The helper: started over D-Bus by Sailjail, with Privileged (Connman lets
+// only that group change the network setup) and ProCam's own Connman
+// permissions; nothing that lists services (their properties carry saved
+// passwords for privileged callers) or passes RestrictedPropertyChanged.
+const helper = read('wifi/procam-wifi.desktop');
+assert(/^DBusActivatable=true$/m.test(helper));
+assert(/^ExecDBus=\/usr\/bin\/procam-wifi$/m.test(helper));
+assert(/^OrganizationName=com\.procam$/m.test(helper) && /^ApplicationName=wifi$/m.test(helper));
+const permissions = helper.match(/^Permissions=(.*)$/m)[1].split(';').filter(Boolean);
+assert.deepStrictEqual(permissions, ['Privileged', 'ProCamWifiPower', 'ProCamWifiAdd', 'ProCamWifiConnect']);
+const rules = permissions.slice(1).map(p => read('wifi/sailjail/' + p + '.permission'))
+    .join('\n').split('\n').filter(l => l && !l.startsWith('#'));
+assert.deepStrictEqual(rules, [
+    'dbus-system.call net.connman=net.connman.Technology.SetProperty@/net/connman/technology/wifi',
+    'dbus-system.call net.connman=net.connman.Technology.Scan@/net/connman/technology/wifi',
+    'dbus-system.call net.connman=net.connman.Manager.CreateService@/',
+    'dbus-system.call net.connman=org.freedesktop.DBus.Introspectable.Introspect@/net/connman/service',
+    'dbus-system.call net.connman=net.connman.Service.Connect@/net/connman/service/*',
+    'dbus-system.broadcast net.connman=net.connman.Service.PropertyChanged@/net/connman/service/*',
+]);
+for (const p of permissions.slice(1))
+    assert(/^# x-sailjail-description = \S/m.test(read('wifi/sailjail/' + p + '.permission')), p);
+// ProCam's profile reaches the helper's Connect and nothing else.
+assert.deepStrictEqual(read('wifi/sailjail/procam.profile').split('\n').filter(l => l && !l.startsWith('#')),
+                       ['dbus-user.call com.procam.wifi=com.procam.wifi.Connect@/com/procam/wifi']);

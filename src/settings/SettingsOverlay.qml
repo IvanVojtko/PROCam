@@ -33,16 +33,20 @@ PinchArea {
     readonly property real floatingTopBarBottom: floatingTopBar.visible
                                                  ? floatingTopBar.y + floatingTopBar.height : 0
 
-    // ProCam's video recorder at 60 fps or in slow motion: the camera's
+    // ProCam's video recorder at 60 or 120 fps or in slow motion: the camera's
     // slow-motion pipeline, which does not stabilize.
     readonly property bool videoStabilizationUnavailable: !!captureView
             && captureView._camera2VideoActive && !!captureView.camera2Viewfinder
             && captureView.camera2Viewfinder.videoFrameRateMode !== "30"
     function videoStabilizationUnavailableText() {
-        if (captureView && captureView.camera2Viewfinder
-                && captureView.camera2Viewfinder.videoFrameRateMode === "slow") {
+        var mode = captureView && captureView.camera2Viewfinder
+                ? captureView.camera2Viewfinder.videoFrameRateMode : ""
+        if (mode === "slow") {
             //% "No stabilization in slow motion"
             return qsTrId("procam-video-stabilization-unavailable-slow")
+        } else if (mode === "120") {
+            //% "No stabilization at 120 fps"
+            return qsTrId("procam-video-stabilization-unavailable-120")
         }
         //% "No stabilization at 60 fps"
         return qsTrId("procam-video-stabilization-unavailable-60")
@@ -51,6 +55,9 @@ PinchArea {
     property real currentZoom: 1
     property real maximumZoom: 1
     signal zoomPresetRequested(real value)
+    // A Wi-Fi network QR code was tapped (the capture overlay offers Copy
+    // password and Connect).
+    signal wifiCodeOpened(var network)
 
     // Viewfinder swipes: up/down flips front and rear (photo mode), left/right
     // switches photo and video.
@@ -370,7 +377,7 @@ PinchArea {
                         availableWidth: parent.width
                         availableHeight: parent.height
                         captureBusy: captureView.captureBusy || !overlay.deviceToggleEnabled
-                        flipOnly: camera2BottomDeck.video
+                        flipOnly: camera2BottomDeck.video && !Settings.global.camera2Video
                         visible: !captureView.recording
                         onSwitched: captureView.resetZoom()
                     }
@@ -627,8 +634,8 @@ PinchArea {
             }
 
             // Frame rate of ProCam's own video recorder, where the camera
-            // has more than 30 a second: a tap goes on to the next of 30, 60
-            // and slow motion (and to the size that has it). Hidden while
+            // has more than 30 a second: a tap goes on to the next of 30, 60,
+            // 120 and slow motion (and to the size that has it). Hidden while
             // recording (a change restarts the camera session).
             FloatingChip {
                 readonly property bool available: camera2BottomDeck.video
@@ -1197,7 +1204,7 @@ PinchArea {
                     var keys = [ "timer" ]
                     if (Settings.camera2VideoResolutions(viewfinder.cameraId).length > 1)
                         keys.push("resolution")
-                    // 60 fps and slow motion, where the camera has them at
+                    // 60 fps, 120 fps and slow motion, where the camera has them at
                     // some size (choosing one takes the size along).
                     if (Settings.camera2VideoFrameRates(viewfinder.cameraId, "").length > 1)
                         keys.push("frameRate")
@@ -1595,6 +1602,7 @@ PinchArea {
                     width: grid.menuWidth
                     title: Settings.global.camera2VideoResolution === "2160p" ? "4K: 3840x2160"
                          : Settings.global.camera2VideoResolution === "1440p" ? "1440p: 2560x1440"
+                         : Settings.global.camera2VideoResolution === "720p" ? "720p: 1280x720"
                          : "1080p: 1920x1080"
                     header: upperHeader
                     settings: Settings.global
@@ -1602,7 +1610,8 @@ PinchArea {
                     //% "Size"
                     caption: qsTrId("procam-settings-size")
                     valueLabel: function(value) {
-                        return value === "2160p" ? "4K" : value === "1440p" ? "1440p" : "1080p"
+                        return value === "2160p" ? "4K" : value === "1440p" ? "1440p"
+                             : value === "720p" ? "720p" : "1080p"
                     }
                     model: Settings.camera2VideoResolutions(captureView.camera2Viewfinder.cameraId)
                 }
@@ -1619,6 +1628,9 @@ PinchArea {
                         if (mode === "slow") {
                             //% "Slow motion (%1): 4 times slower, no sound, no stabilization"
                             return qsTrId("procam-video-frame-rate-slow-description").arg(size)
+                        } else if (mode === "120") {
+                            //% "%1 at 120 frames a second with sound, no stabilization"
+                            return qsTrId("procam-video-frame-rate-120-description").arg(size)
                         } else if (mode === "60") {
                             //% "%1 at 60 frames a second, no stabilization"
                             return qsTrId("procam-video-frame-rate-60-description").arg(size)
@@ -2208,7 +2220,7 @@ PinchArea {
             onClicked: {
                 var wifi = WifiQr.parse(qrFilter.result)
                 if (wifi)
-                    pageStack.push("WifiQrPage.qml", { network: wifi })
+                    overlay.wifiCodeOpened(wifi)
                 else
                     pageStack.push("QrPage.qml", { text: qrFilter.result })
             }

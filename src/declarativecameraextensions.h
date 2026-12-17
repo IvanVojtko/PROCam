@@ -72,8 +72,8 @@ public:
     Q_INVOKABLE QSize camera2PreferredPreviewSize(const QString &cameraId, bool large = true);
     // A 16:9 viewfinder for video recorded from the Camera2 preview.
     Q_INVOKABLE QSize camera2VideoPreviewSize(const QString &cameraId);
-    // Video sizes ("1080p", "1440p", "2160p") that both the camera (at
-    // 30 fps) and the hardware H.264 encoder take; 1080p at least.
+    // Video sizes ("720p", "1080p", "1440p", "2160p") that both the camera
+    // (at 30 fps) and the hardware H.264 encoder take; 1080p at least.
     Q_INVOKABLE QStringList camera2VideoResolutions(const QString &cameraId);
     Q_INVOKABLE QStringList camera2VideoFrameRates(const QString &cameraId,
                                                    const QString &resolution);
@@ -226,6 +226,13 @@ public:
     // Removes the finished photo's <base>.json (its capture details, written
     // for the EXIF) unless a RAW file of the same name needs it.
     Q_INVOKABLE void removePhotoInfo(const QString &path);
+    // Hands a Wi-Fi network from a QR code to ProCam's Wi-Fi helper
+    // (procam-wifi, com.procam.wifi on the session bus), which adds it and
+    // connects. ProCam has no network permissions of its own; the first call
+    // starts the helper and Sailjail asks for the helper's permissions.
+    // kind as WifiQr.parse() gives it. Answers with wifiConnectFinished.
+    Q_INVOKABLE void connectWifi(const QString &ssid, const QString &password,
+                                 const QString &kind, bool hidden);
 signals:
     void captureMirrorChanged();
     void rawBracketFrameReady(const QString &path);
@@ -239,6 +246,10 @@ signals:
     // heicPath is empty when the conversion failed and the JPEG stays.
     void heicConverted(const QString &jpegPath, const QString &heicPath, const QString &error);
     void documentCropped(const QString &path, const QString &error);
+    // result: connected, saved (out of range, joins later), wrong-password,
+    // failed, busy, invalid, or unavailable (the helper is not installed or
+    // its permissions were refused) or timeout. detail is for the log.
+    void wifiConnectFinished(const QString &result, const QString &detail);
     // The camera's RAW frames were found damaged: it now takes its photos
     // from YUV frames, so bindings on its capabilities must be re-read.
     void camera2RawDamaged(const QString &cameraId);

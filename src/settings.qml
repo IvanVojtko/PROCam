@@ -211,15 +211,16 @@ SettingsBase {
         property bool videoStabilization: true
         // camera2Video codec: "avc" (H.264, plays everywhere) or "hevc".
         property string camera2VideoCodec: "avc"
-        // camera2Video size: "1080p", "1440p" or "2160p" (4K) where the camera
+        // camera2Video size: "720p", "1080p", "1440p" or "2160p" (4K) where the camera
         // and the encoder take it (camera2VideoResolutions); otherwise 1080p.
         property string camera2VideoResolution: "1080p"
         // camera2Video bitrate as a share of the full rate for the size and
         // codec (camera2VideoBitrate): 1, 0.5, 0.25 or 0.125. Lower rates
         // make smaller files, e.g. for sharing short clips.
         property real camera2VideoBitrateScale: 1
-        // camera2Video frame rate: "30", "60", or "slow" (120 frames a
-        // second played at 30, without sound), where the camera has them
+        // camera2Video frame rate: "30", "60", "120" (played as recorded,
+        // with sound) or "slow" (120 frames a second played at 30, without
+        // sound), where the camera has them
         // for the size (camera2VideoFrameRates); otherwise 30.
         property string camera2VideoFrameRate: "30"
         property bool advancedMode: false
@@ -572,6 +573,7 @@ SettingsBase {
     function camera2VideoSize(resolution) {
         return resolution === "2160p" ? Qt.size(3840, 2160)
              : resolution === "1440p" ? Qt.size(2560, 1440)
+             : resolution === "720p" ? Qt.size(1280, 720)
              : Qt.size(1920, 1080)
     }
 
@@ -579,15 +581,17 @@ SettingsBase {
     // the size, codec and frame rate, times `scale` (camera2VideoBitrateScale;
     // anything outside 0..1 counts as 1). HEVC needs about 30% fewer bits for
     // the same picture; larger frames need fewer bits per pixel (Android's
-    // camera profiles alike). Twice the frames need about half as many bits
-    // again. Slow motion is encoded as it is recorded, 120 frames a second,
+    // camera profiles alike: 12 Mbit/s for 720p). Twice the frames need
+    // about half as many bits again: 1.5 times the rate at 60 fps, 2.25 at
+    // 120. Slow motion is encoded as it is recorded, 120 frames a second,
     // and plays four times slower: three times the rate leaves the played
     // file three quarters of a normal recording's. 60 Mbit/s is the most the
     // Jolla Phone 2's encoders take.
     function camera2VideoBitrate(resolution, codec, scale, frameRate) {
-        var full = (resolution === "2160p" ? 48000000 : resolution === "1440p" ? 32000000 : 20000000)
+        var full = (resolution === "2160p" ? 48000000 : resolution === "1440p" ? 32000000
+                    : resolution === "720p" ? 12000000 : 20000000)
                 * (codec === "hevc" ? 0.7 : 1)
-                * (frameRate === "slow" ? 3 : frameRate === "60" ? 1.5 : 1)
+                * (frameRate === "slow" ? 3 : frameRate === "120" ? 2.25 : frameRate === "60" ? 1.5 : 1)
         return Math.round(Math.min(full, 60000000) * (scale > 0 && scale <= 1 ? scale : 1))
     }
 

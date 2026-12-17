@@ -161,7 +161,9 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   const overlay=read('src/settings/SettingsOverlay.qml');
   assert(overlay.includes('readonly property bool active: Settings.global.captureMode === "image" || video'));
   assert(overlay.includes('visible: opacity > 0.0 && !camera2BottomDeck.active\n'));
-  assert(overlay.includes('flipOnly: camera2BottomDeck.video'));
+  // ProCam's recorder records with any camera (ultra-wide button too);
+  // gst-droid video only flips front and rear.
+  assert(overlay.includes('flipOnly: camera2BottomDeck.video && !Settings.global.camera2Video'));
   assert(!overlay.includes('onClicked: Settings.global.captureMode = "video"'));
   assert(read('camera.qml').includes('fillMode: Settings.global.viewfinderFill ? VideoOutput.PreserveAspectCrop'));
   assert(read('src/capture/CaptureOverlay.qml').includes('captureView.showVideoBrightness()'));
@@ -287,6 +289,9 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
     const bridge = read('sfos-camera2-bridge/android/preview.c');
     assert(bridge.includes('context.raw_flash = context.flash_mode == PREVIEW_FLASH_TORCH;'));
     assert(bridge.includes('if (raw_request) preview_configure_request(raw_request, &context, characteristics, 1);'));
+    // Flash on keeps the viewfinder in the auto-flash AE mode as auto does:
+    // the camera lights its focus assist on a tap only there.
+    assert(/if \(!still && \(context->flash_mode == PREVIEW_FLASH_AUTO \|\|\s+context->flash_mode == PREVIEW_FLASH_ON\) &&/.test(bridge));
   }
   assert(read('sfos-camera2-bridge/android/preview_commands.h').includes('#define PREVIEW_MAX_RAW_BRACKET 16'));
   assert(read('src/camera2preview.cpp').includes('count > 16 ||'));
@@ -525,7 +530,7 @@ console.log('Viewfinder frame rate checks passed.');
   console.log('Gallery thumbnail checks passed.');
 }
 
-// 60 fps and slow-motion video: the bitrate follows the frame rate, the
+// 60 fps, 120 fps and slow-motion video: the bitrate follows the frame rate, the
 // camera service's slow-motion switch is never left on, and slow motion
 // stretches the frame times without a sound track.
 {
@@ -540,7 +545,20 @@ console.log('Viewfinder frame rate checks passed.');
   assert.strictEqual(bitrate('1080p','hevc',0.5,'slow'),21000000);
   assert.strictEqual(bitrate('2160p','avc',1,'60'),60000000);
   const app=read('camera.qml');
-  assert(app.includes('videoFrameRate: videoFrameRateMode === "slow" ? 120 : videoFrameRateMode === "60" ? 60 : 30'));
+  assert.strictEqual(bitrate('1080p','avc',1,'120'),45000000);
+  assert.strictEqual(bitrate('1080p','hevc',1,'120'),31500000);
+  // 720p: 12 Mbit/s, with the same frame-rate factors.
+  assert.strictEqual(bitrate('720p','avc',1,'30'),12000000);
+  assert.strictEqual(bitrate('720p','avc',1,'120'),27000000);
+  assert.strictEqual(bitrate('720p','hevc',1,'slow'),25200000);
+  assert(settings.includes(': resolution === "720p" ? Qt.size(1280, 720)'));
+  assert(read('src/declarativecameraextensions.cpp').includes('{ "720p", QSize(1280, 720) },'));
+  assert(read('src/declarativecameraextensions.cpp').includes(': resolution == QLatin1String("720p") ? QList<QSize>{ QSize(1280, 720) }'));
+  // 120 fps with sound: recorded at 120, played as recorded (no
+  // playback rate, so the recorder keeps the audio track).
+  assert(app.includes('videoFrameRate: videoFrameRateMode === "slow" || videoFrameRateMode === "120" ? 120\n                        : videoFrameRateMode === "60" ? 60 : 30'));
+  const extensions=read('src/declarativecameraextensions.cpp');
+  assert(extensions.includes('rates << QStringLiteral("120") << QStringLiteral("slow");'));
   assert(app.includes('videoPlaybackFrameRate: videoFrameRateMode === "slow" ? 30 : 0'));
   const common=read('sfos-camera2-bridge/android/camera2_common.c');
   assert(common.includes('#define MTK_SMVR_BATCH_ENABLE_PROPERTY "vendor.debug.smvrb.enable"'));

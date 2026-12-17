@@ -36,7 +36,9 @@ enum preview_command_type {
 
 // "flash off|auto|on|torch": auto lets the preview's AE report
 // FLASH_REQUIRED; a capture-raw ending in "flash" fires it (the app decides
-// per photo). Torch keeps the flash lit, for video.
+// per photo). On runs the viewfinder as auto does (the camera's focus
+// assist); the app fires every photo's flash. Torch keeps the flash lit,
+// for video.
 enum preview_flash_mode {
     PREVIEW_FLASH_OFF = 0,
     PREVIEW_FLASH_AUTO,

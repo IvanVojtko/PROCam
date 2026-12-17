@@ -649,6 +649,11 @@
             <source>Slow motion (%1): 4 times slower, no sound, no stabilization</source>
             <translation>Zpomalený záběr (%1): 4× pomaleji, bez zvuku, bez stabilizace</translation>
         </message>
+        <message id="procam-video-frame-rate-120-description">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>%1 at 120 frames a second with sound, no stabilization</source>
+            <translation>%1 při 120 snímcích za sekundu se zvukem, bez stabilizace</translation>
+        </message>
         <message id="procam-video-frame-rate-60-description">
             <location filename="../src/settings/SettingsOverlay.qml" line="1" />
             <source>%1 at 60 frames a second, no stabilization</source>
@@ -658,6 +663,11 @@
             <location filename="../src/settings/SettingsOverlay.qml" line="1" />
             <source>No stabilization in slow motion</source>
             <translation>Ve zpomaleném záběru bez stabilizace</translation>
+        </message>
+        <message id="procam-video-stabilization-unavailable-120">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>No stabilization at 120 fps</source>
+            <translation>Při 120 snímcích za sekundu bez stabilizace</translation>
         </message>
         <message id="procam-video-stabilization-unavailable-60">
             <location filename="../src/settings/SettingsOverlay.qml" line="1" />

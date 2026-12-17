@@ -1,0 +1,11 @@
+# -*- mode: sh -*-
+# SPDX-FileCopyrightText: 2026 ProCam Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+# x-sailjail-description = Turn Wi-Fi on
+# x-sailjail-long-description = Switch Wi-Fi on and look for networks.
+
+# Only the Wi-Fi technology's SetProperty (Powered) and Scan. Connman's own
+# rules allow these to the privileged group only (Privileged permission).
+dbus-system.call net.connman=net.connman.Technology.SetProperty@/net/connman/technology/wifi
+dbus-system.call net.connman=net.connman.Technology.Scan@/net/connman/technology/wifi

@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 ProCam Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+# ProCam's Wi-Fi helper. Not in the app grid: ProCam starts it over D-Bus
+# (com.procam.wifi) when someone taps Connect on a Wi-Fi QR code; Sailjail
+# asks for these permissions the first time.
+
+[Desktop Entry]
+Type=Application
+NoDisplay=true
+Name=ProCam Wi-Fi
+Icon=procam-sfos
+Exec=/usr/bin/procam-wifi
+DBusActivatable=true
+Comment=Connects to Wi-Fi networks from QR codes scanned in ProCam
+
+[X-Sailjail]
+ApplicationName=wifi
+OrganizationName=com.procam
+ExecDBus=/usr/bin/procam-wifi
+Permissions=Privileged;ProCamWifiPower;ProCamWifiAdd;ProCamWifiConnect

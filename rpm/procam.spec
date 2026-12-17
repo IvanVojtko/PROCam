@@ -6,7 +6,7 @@
 
 Name:       procam
 Summary:    Computational photography camera for the Jolla Phone 2
-Version:    1.5.0
+Version:    1.5.1
 Release:    1
 License:    BSD-3-Clause AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-3.0-or-later
 URL:        https://github.com/IvanVojtko/PROCam
@@ -50,7 +50,6 @@ Requires:  qt5-qtdeclarative-import-sensors
 Requires:  qt5-qtmultimedia-plugin-mediaservice-gstcamerabin >= 5.6.2+git25
 Requires:  qt5-qtmultimedia-plugin-mediaservice-gstmediaplayer
 Requires:  declarative-transferengine-qt5 >= 0.0.49
-Requires:  connman-qt5-declarative
 Requires:  nemo-qml-plugin-thumbnailer-qt5
 Requires:  nemo-qml-plugin-dbus-qt5
 Requires:  nemo-qml-plugin-policy-qt5
@@ -114,6 +113,12 @@ fi
 %license licenses/RawBracket-MIT.txt
 %license licenses/quirc-ISC.txt
 %{_datadir}/applications/procam.desktop
+%{_bindir}/procam-wifi
+%{_datadir}/applications/procam-wifi.desktop
+%{_sysconfdir}/sailjail/permissions/procam.profile
+%{_sysconfdir}/sailjail/permissions/ProCamWifiPower.permission
+%{_sysconfdir}/sailjail/permissions/ProCamWifiAdd.permission
+%{_sysconfdir}/sailjail/permissions/ProCamWifiConnect.permission
 %{_datadir}/icons/hicolor/500x500/apps/procam-sfos.png
 %{_datadir}/icons/hicolor/172x172/apps/procam-sfos.png
 %dir %{_datadir}/procam
@@ -146,6 +151,12 @@ fi
 %{_datadir}/translations/source/procam.ts
 
 %changelog
+* Thu Dec 17 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.5.1-1
+- Video: 120 fps with sound, 720p size, ultra-wide camera button.
+- Flash "on" lights the focus assist on a tap, as "auto" does.
+- Wi-Fi codes: Copy password / Connect chips; joining a network moved into
+  the optional procam-wifi helper, so ProCam itself no longer has the
+  Connman permission.
 * Tue Dec 15 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.5.0-1
 - Video at 60 fps and in slow motion (120 fps played at 30) where the camera
   has them; ProCam raises the brightness of dark fast clips itself; the

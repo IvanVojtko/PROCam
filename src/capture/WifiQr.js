@@ -87,37 +87,8 @@ function isWifi(text) {
     return parse(text) !== null
 }
 
-// Connman security for the network. visibleSecurity is the security type
-// (Connman NetworkService.securityType: 1 none, 2 wep, 3 psk, 4 ieee8021x,
-// 5 psksae, 6 sae) of a scanned network with the same name, 0 if none was
-// found: a WPA2/WPA3 router (psksae) must be added as such, or Connman
-// makes a second, never-seen "psk" network for it.
-function connmanSecurity(network, visibleSecurity) {
-    var visible = ["", "none", "wep", "psk", "ieee8021x", "psksae", "sae"][visibleSecurity || 0] || ""
-    var own = { none: "none", wep: "wep", wpa: "psk", sae: "sae", eap: "ieee8021x" }[network.kind]
-    var password = { psk: 1, psksae: 1, sae: 1 }
-    if (visible !== "" && (visible === own || (password[visible] && password[own])))
-        return visible
-    return own
-}
-
-// Whether ProCam sets the network up itself (enterprise networks need
-// certificates; those go to Settings).
+// Whether ProCam's Wi-Fi helper can set the network up (enterprise
+// networks need certificates; those go to Settings).
 function canConnect(network) {
     return network !== null && network.kind !== "eap"
-}
-
-// Settings for Connman NetworkManager.createServiceSync(), the same keys
-// Settings' "Add network" dialog sends.
-function connmanSettings(network, security) {
-    var settings = {
-        "Name": network.ssid,
-        "Security": security,
-        "AutoConnect": "true"
-    }
-    if (security !== "none")
-        settings.Passphrase = network.password
-    if (network.hidden)
-        settings.Hidden = "true"
-    return settings
 }

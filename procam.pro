@@ -11,6 +11,7 @@ SUBDIRS = \
         settings/settings.pro \
         sfos-camera2-bridge/bridge.pro \
         heif/heif.pro \
+        wifi/wifi.pro \
         translations/translations.pro
 
 OTHER_FILES = rpm/*.spec

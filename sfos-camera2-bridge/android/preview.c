@@ -684,6 +684,9 @@ static void preview_configure_request(ACaptureRequest *request,
     sfos_camera2_set_manual_sensor(metadata, request, sensor_sensitivity, exposure_time_ns);
     // Auto flash: the preview's AE then reports FLASH_REQUIRED, which the app
     // reads from the meter lines. Stills fire the flash per photo instead.
+    // Flash on runs the viewfinder the same way: the camera lights its focus
+    // assist (a short flash when a tap focuses on something dark) only in an
+    // auto-flash AE mode; the app fires every photo's flash itself.
     // Torch: the flash stays lit (video, and a photo burst under the flash);
     // otherwise the frames keep it off, also after a torch (precapture
     // switches the AE mode instead). Stills too: burst frames and the RAW
@@ -696,7 +699,8 @@ static void preview_configure_request(ACaptureRequest *request,
                                     context->flash_mode == PREVIEW_FLASH_TORCH
                                     ? ACAMERA_FLASH_MODE_TORCH : ACAMERA_FLASH_MODE_OFF);
     }
-    if (!still && context->flash_mode == PREVIEW_FLASH_AUTO &&
+    if (!still && (context->flash_mode == PREVIEW_FLASH_AUTO ||
+                   context->flash_mode == PREVIEW_FLASH_ON) &&
             sensor_sensitivity == 0 && exposure_time_ns == 0 &&
             metadata && sfos_camera2_metadata_has_u8(metadata, ACAMERA_CONTROL_AE_AVAILABLE_MODES,
                                                      ACAMERA_CONTROL_AE_MODE_ON_AUTO_FLASH)) {

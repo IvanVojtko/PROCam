@@ -12,7 +12,8 @@ Column {
     id: root
 
     property bool captureBusy: false
-    // Video: front / rear only, no ultra-wide or telephoto button.
+    // Front / rear only, no ultra-wide or telephoto button: video recorded
+    // through gst-droid. ProCam's own recorder records with any camera.
     property bool flipOnly: false
     onFlipOnlyChanged: refresh()
     property var roles: ({ "front": "", "main": "", "ultrawide": "", "tele": "", "teleZoom": 0 })

@@ -10,7 +10,7 @@ TARGET = $$qtLibraryTarget($$TARGET)
 MODULENAME = com/procam/camera
 TARGETPATH = $$[QT_INSTALL_QML]/$$MODULENAME
 
-QT += gui-private qml quick multimedia concurrent
+QT += gui-private qml quick multimedia concurrent dbus
 CONFIG += plugin link_pkgconfig c++14
 
 PKGCONFIG += mlite5 systemsettings libtiff-4 libexif egl glesv2

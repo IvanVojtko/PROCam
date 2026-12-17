@@ -1,0 +1,16 @@
+# -*- mode: sh -*-
+# SPDX-FileCopyrightText: 2026 ProCam Contributors
+# SPDX-License-Identifier: BSD-3-Clause
+
+# x-sailjail-description = Add Wi-Fi networks
+# x-sailjail-long-description = Save a Wi-Fi network with its password.
+
+# Manager.CreateService, and introspection of /net/connman/service: the
+# service object names (network name in hex and security) tell whether the
+# network is in range and under which security Connman knows it. Listing
+# services with their properties (GetServices, a service's GetProperties)
+# stays blocked: Connman returns saved passwords to privileged callers. The
+# base sandbox's introspection rule does not reach Connman (AccessDenied,
+# measured on the Jolla Phone 2).
+dbus-system.call net.connman=net.connman.Manager.CreateService@/
+dbus-system.call net.connman=org.freedesktop.DBus.Introspectable.Introspect@/net/connman/service

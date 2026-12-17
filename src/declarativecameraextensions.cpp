@@ -17,6 +17,10 @@
 #include "scenescan.h"
 #include "videoencoderlimits.h"
 
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QMutex>
@@ -1650,11 +1654,13 @@ QStringList DeclarativeCameraExtensions::camera2VideoResolutions(const QString &
     const QJsonArray rates = camera.value(QStringLiteral("video")).toObject()
             .value(QStringLiteral("max_fps")).toArray();
     const VideoEncoderLimits &encoder = hardwareAvcEncoderLimits();
-    const struct { const char *name; QSize size; } larger[] = {
+    // 720p first (smaller files), then the larger sizes, in menu order.
+    const struct { const char *name; QSize size; } others[] = {
+        { "720p", QSize(1280, 720) },
         { "1440p", QSize(2560, 1440) },
         { "2160p", QSize(3840, 2160) },
     };
-    for (const auto &candidate : larger) {
+    for (const auto &candidate : others) {
         if (!encoder.supports(candidate.size, 30))
             continue;
         for (const QJsonValue &value : rates) {
@@ -1663,7 +1669,10 @@ QStringList DeclarativeCameraExtensions::camera2VideoResolutions(const QString &
                     && rate.value(QStringLiteral("width")).toInt() == candidate.size.width()
                     && rate.value(QStringLiteral("height")).toInt() == candidate.size.height()
                     && rate.value(QStringLiteral("fps")).toDouble() >= 29.5) {
-                resolutions << QLatin1String(candidate.name);
+                if (candidate.size.height() < 1080)
+                    resolutions.prepend(QLatin1String(candidate.name));
+                else
+                    resolutions << QLatin1String(candidate.name);
                 break;
             }
         }
@@ -1671,10 +1680,11 @@ QStringList DeclarativeCameraExtensions::camera2VideoResolutions(const QString &
     return resolutions;
 }
 
-// Frame rate choices for ProCam's recorder at one size ("1080p", "1440p",
-// "2160p"), or at any of them for an empty resolution: "30" always; "60"
-// and "slow" (120 a second, played at 30) where the camera lists a vendor
-// slow-motion mode for the size that reaches the rate (the probe's
+// Frame rate choices for ProCam's recorder at one size ("720p", "1080p",
+// "1440p", "2160p"), or at any of them for an empty resolution: "30" always; "60",
+// "120" (with sound, played as recorded) and "slow" (120 a second, played at
+// 30) where the camera lists a vendor slow-motion mode for the size that
+// reaches the rate (the probe's
 // vendor_high_speed, which the bridge's video session then uses).
 QStringList DeclarativeCameraExtensions::camera2VideoFrameRates(const QString &cameraId,
                                                                 const QString &resolution)
@@ -1686,7 +1696,9 @@ QStringList DeclarativeCameraExtensions::camera2VideoFrameRates(const QString &c
     const QList<QSize> sizes = resolution == QLatin1String("2160p") ? QList<QSize>{ QSize(3840, 2160) }
                              : resolution == QLatin1String("1440p") ? QList<QSize>{ QSize(2560, 1440) }
                              : resolution == QLatin1String("1080p") ? QList<QSize>{ QSize(1920, 1080) }
-                             : QList<QSize>{ QSize(1920, 1080), QSize(2560, 1440), QSize(3840, 2160) };
+                             : resolution == QLatin1String("720p") ? QList<QSize>{ QSize(1280, 720) }
+                             : QList<QSize>{ QSize(1280, 720), QSize(1920, 1080), QSize(2560, 1440),
+                                             QSize(3840, 2160) };
     const QJsonObject camera = camera2ProbeCamera(m_camera2ProbeJson, id);
     const QJsonArray modes = camera.value(QStringLiteral("video")).toObject()
             .value(QStringLiteral("vendor_high_speed")).toArray();
@@ -1700,7 +1712,7 @@ QStringList DeclarativeCameraExtensions::camera2VideoFrameRates(const QString &c
     if (fastest >= 60)
         rates << QStringLiteral("60");
     if (fastest >= 120)
-        rates << QStringLiteral("slow");
+        rates << QStringLiteral("120") << QStringLiteral("slow");
     return rates;
 }
 
@@ -2166,6 +2178,37 @@ QStringList DeclarativeCameraExtensions::camera2BurstSizeModel(const QString &ca
 void DeclarativeCameraExtensions::logCaptureEvent(const QString &message)
 {
     appendRawCaptureLog(QStringLiteral("qml ") + message);
+}
+
+void DeclarativeCameraExtensions::connectWifi(const QString &ssid, const QString &password,
+                                              const QString &kind, bool hidden)
+{
+    QDBusMessage call = QDBusMessage::createMethodCall(
+                QStringLiteral("com.procam.wifi"), QStringLiteral("/com/procam/wifi"),
+                QStringLiteral("com.procam.wifi"), QStringLiteral("Connect"));
+    call << ssid << password << kind << hidden;
+    // Long: the first call waits for the permission prompt, then the helper
+    // switches Wi-Fi on, scans and connects (it gives up after 90 s).
+    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(
+                QDBusConnection::sessionBus().asyncCall(call, 180000), this);
+    appendRawCaptureLog(QStringLiteral("wifi connect kind=%1 hidden=%2").arg(kind).arg(hidden));
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *finished) {
+        finished->deleteLater();
+        const QDBusPendingReply<QString, QString> reply = *finished;
+        QString result;
+        QString detail;
+        if (reply.isError()) {
+            const QDBusError::ErrorType type = reply.error().type();
+            result = type == QDBusError::NoReply || type == QDBusError::Timeout
+                    ? QStringLiteral("timeout") : QStringLiteral("unavailable");
+            detail = reply.error().name();
+        } else {
+            result = reply.argumentAt<0>();
+            detail = reply.argumentAt<1>();
+        }
+        appendRawCaptureLog(QStringLiteral("wifi result=%1 %2").arg(result, detail));
+        emit wifiConnectFinished(result, detail);
+    });
 }
 
 void DeclarativeCameraExtensions::logStartupTiming(const QString &name)
