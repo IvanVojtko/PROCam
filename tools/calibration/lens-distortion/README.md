@@ -203,36 +203,39 @@ their capture details (`--model` and `--camera-id` when the photos have
 neither, e.g. photos from another app). It finds the board in every photo (a
 few minutes for 30 photos), fits the model and writes
 `src/calibration/lens_distortion_<model-slug>_camera<ID>.json`. The output
-for the Jolla Phone 2's wide camera, its photos taken with RAWfish-ir (hence
-`--model` and `--camera-id`), the profile written to a scratch folder
-(`<out>`, given with `--out`):
+for the Jolla Phone 2's wide camera (the shipped profile; 18 photos taken
+with ProCam, the profile written to a scratch folder, `<out>`, given with
+`--out`):
 
 ```sh
-venv/bin/python tools/calibration/generate_lens_distortion.py --camera-id 2 --name wide \
-    --model "Jolla Phone 2026" --out <out> JP2/2_wide
+venv/bin/python tools/calibration/generate_lens_distortion.py --name wide --out <out> samples/wide
 ```
 
 ```
-[Jolla Phone 2026, camera 2 (wide)]
-    JP2/2_wide: 35/35 photos usable, size 4096x3072
+[Jolla Phone (2026), camera 2 (wide)]
+    no chessboard found in 20261217_162916.jpg
+    no chessboard found in 20261217_162944.jpg
+    no chessboard found in 20261217_162953.jpg
+    samples/wide: 15/18 photos usable, size 4096x3072
     reference frame: 4096x3072
-    dropping outlier JP2/2_wide/photo_20261125_071318.jpg (9.63 px, median 3.86 px of the reference)
-    dropping outlier JP2/2_wide/photo_20261128_195248.jpg (10.79 px, median 3.86 px of the reference)
+    dropping outlier samples/wide/20261217_163052.jpg (7.26 px, median 2.09 px of the reference)
+    dropping outlier samples/wide/20261217_163105.jpg (8.63 px, median 2.09 px of the reference)
     model: rational k1,k2,k4,k5
-    fx 1738.3  fy 1735.5  cx 2049.3  cy 1517.0
-    dist [-0.63604  0.18244 -0.00043 -0.00002  0.      -0.66563  0.20451  0.     ]
-    RMS reprojection error: 3.818 px of 4096x3072
-    corner precision (each corner against its neighbours, no model): median 1.36 px
-    blurred or noisy photos (precision over 2 px): photo_20261125_071124.jpg (3.2 px), photo_20261126_173229.jpg (3.2 px), photo_20261125_071121.jpg (2.4 px), photo_20261125_071140.jpg (2.2 px)
+    fx 1762.0  fy 1760.2  cx 2043.3  cy 1522.9
+    dist [-0.65677  0.19601 -0.00011  0.00042  0.      -0.68701  0.21884  0.     ]
+    RMS reprojection error: 2.396 px of 4096x3072
+    corner precision (each corner against its neighbours, no model): median 1.02 px
     WARNING: the corners are found imprecisely (over 1 px): the photos are blurred or noisy. Retake them in good light (ISO 400 or less), the phone still (a fast shutter, or a support)
-    JP2/2_wide: 33 photos, RMS 3.83 px of its own 4096x3072, reaches 96% of the centre-to-corner distance
-    all together reach 96% of the centre-to-corner distance
+    samples/wide: 13 photos, RMS 2.39 px of its own 4096x3072, reaches 94% of the centre-to-corner distance
+    all together reach 94% of the centre-to-corner distance
     written: <out>/lens_distortion_jolla-phone-2026_camera2.json
     to try it on the phone: copy it to ~/.local/share/com.procam/procam/device-profiles/lens-distortion/ and open the camera again
 ```
 
 How to read it:
 
+- **no chessboard found**: the board was not found whole in that photo
+  (cut off, blurred, a reflection); the photo is left out. A few are normal.
 - **dropping outlier**: a photo that fits more than twice as badly as the
   median (a lifted sheet, a blurred photo) is left out. One or two are
   normal; many mean the board is not flat.
@@ -243,9 +246,9 @@ How to read it:
   model (each corner against where its 8 neighbours put it). Well under
   1 px for sharp photos; above 1 px the script warns, and names the photos
   over 2 px: retake them. The example's photos were taken hand-held in dim
-  light (ISO 2000 to 3850, 1/24 s), which is why its RMS is near 4 px; the
-  correction is still good to the eye, but a retake in good light gives a
-  fit of about a pixel.
+  light (ISO 4000 to 6500, 1/20 to 1/17 s), which is why its RMS is over
+  2 px; the correction is still good to the eye, but a retake in good light
+  gives a fit of about a pixel.
 - **reaches N %**: how far into the corners the photos go. Aim at 90 % or
   more; below 85 % the script warns.
 - **every model folds back inside the frame**: the corners are not covered
