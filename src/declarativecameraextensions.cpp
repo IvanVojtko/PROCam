@@ -2878,6 +2878,7 @@ bool DeclarativeCameraExtensions::captureJpegImage(const QString &targetPath, co
     m_rawCaptureMirror = m_captureMirror;
     m_rawCaptureColorTemperature = 0;
     m_rawCaptureColorTint = 0;
+    m_rawCaptureJpegZoom = clampCamera2Zoom(m_camera2SelectedCamera, zoom);
     m_rawCaptureTimer.restart();
     qDebug() << "capture-timing app jpeg request"
              << "t" << m_rawCaptureTimer.elapsed()
@@ -2903,7 +2904,7 @@ bool DeclarativeCameraExtensions::captureJpegImage(const QString &targetPath, co
               << QStringLiteral("--quality") << QString::number(m_rawCaptureJpegQuality)
               << QStringLiteral("--orientation") << QStringLiteral("0")
               << QStringLiteral("--zoom")
-              << QString::number(clampCamera2Zoom(m_camera2SelectedCamera, zoom), 'f', 4)
+              << QString::number(m_rawCaptureJpegZoom, 'f', 4)
               << QStringLiteral("--output") << localTargetPath
               << QStringLiteral("--force");
     const QString effectiveSceneMode = sceneMode.isEmpty()
@@ -3585,7 +3586,10 @@ void DeclarativeCameraExtensions::finishRawImageCapture(int exitCode, QProcess::
         const bool mirror = m_rawCaptureMirror;
         const int temperature = m_rawCaptureColorTemperature, tint = m_rawCaptureColorTint;
         const int quality = m_rawCaptureJpegQuality;
-        // The camera's JPEG lens-corrected too, before its rotation.
+        // The camera's JPEG lens-corrected too, before its rotation; taken
+        // zoomed, it is the camera's centre crop (as in the warm path,
+        // rewriteJpegPixels).
+        const qreal jpegZoom = m_rawCaptureJpegZoom;
         const QJsonObject sidecar = readJsonObject(sidecarPath);
         const bool lensCorrection = sidecar.value(QLatin1String(LensCorrection::SidecarKey)).toBool();
         const RawPipeline::RenderSettings lensSettings = rawPipelineSettings();
@@ -3602,8 +3606,13 @@ void DeclarativeCameraExtensions::finishRawImageCapture(int exitCode, QProcess::
                     return false;
                 }
                 if (lensCorrection) {
+                    QRectF crop;
+                    if (jpegZoom > 1.001)
+                        crop = QRectF(image.width() * (1 - 1 / jpegZoom) / 2,
+                                      image.height() * (1 - 1 / jpegZoom) / 2,
+                                      image.width() / jpegZoom, image.height() / jpegZoom);
                     LensCorrection::correctCapture(&image, sidecar, lensSettings.lensProfileDirs,
-                                                   lensSettings.deviceModel, QSize(), QRectF(), nullptr);
+                                                   lensSettings.deviceModel, image.size(), crop, nullptr);
                 }
                 if (rotation != 0) {
                     image = image.transformed(QTransform().rotate(rotation));

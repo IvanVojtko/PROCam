@@ -3,14 +3,18 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Host test of src/lensdist.h (RAWfish-ir's android/tests/lensdist_test.c)
- * and src/lensremap.h: the file, the binding to the active array, the
+ * and src/lensremap.h: the file (also under a locale with a decimal comma,
+ * when one is installed), the binding to the active array, the
  * corrected camera (no empty corner), the map and its inverse, the plane
  * remap and ProCam's interleaved (RGB) remap; and, when given, the shipped
  * profiles (argv[1]...). Plain C, no Qt:
  *   gcc -std=c11 -Wall -Wextra -Werror tests/lensdist_test.c -lm -o lensdist_test
  *   ./lensdist_test src/calibration/lens_distortion_*.json */
 #include "../src/lensremap.h"
+#include <locale.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static int fails;
 #define CHECK(c, ...) do { if (c) printf("  ok: "); else { printf("  FAIL: "); ++fails; } printf(__VA_ARGS__); printf("\n"); } while (0)
@@ -97,6 +101,47 @@ int main(int argc, char **argv)
     CHECK(ld_parse("{\"format\": \"rawfish-ir lens distortion 1\", \"width\": 4096, \"height\": 3072, \"fx\": 1000, \"fy\": 1000, "
                    "\"cx\": 2047.5, \"cy\": 1535.5, \"dist\": [0, 0, 0, 0]}", &id, err, sizeof err) == 0,
           "four coefficients taken");
+
+    /* --- numbers, whatever the locale --- */
+    {
+        static const char *nums[] = { "0", "-0.0", "3116.1337", "-3.7206406", "27.316395", "-0.0016104366",
+                                      "-0.00022779508", "1.7223789e-05", "2.5E+3", "1e-5", "-1E5", "+4096",
+                                      "0.000000000123456789", "123456789012345678901234", "1.162", "1.173" };
+        double worst = 0;
+        int ends_ok = 1;
+        for (i = 0; i < (int)(sizeof nums / sizeof nums[0]); ++i) {
+            const char *end;
+            char *cend;
+            double a = ld_strtod(nums[i], &end), b = strtod(nums[i], &cend);
+            double rel = b != 0 ? fabs(a - b) / fabs(b) : fabs(a);
+            if (rel > worst) worst = rel;
+            if (end != cend) ends_ok = 0;
+        }
+        CHECK(worst < 1e-15 && ends_ok, "numbers read as the C locale's strtod does (worst %.1e)", worst);
+        {
+            const char *end, *s = "abc";
+            ld_strtod(s, &end);
+            CHECK(end == s, "no number: nothing read");
+        }
+    }
+    {
+        static const char *comma_locales[] = { "de_DE.UTF-8", "cs_CZ.UTF-8", "sk_SK.UTF-8", "fi_FI.UTF-8",
+                                               "de_DE.utf8", "cs_CZ.utf8", "sk_SK.utf8" };
+        const char *used = NULL;
+        for (i = 0; i < (int)(sizeof comma_locales / sizeof comma_locales[0]) && !used; ++i)
+            if (setlocale(LC_ALL, comma_locales[i]) && localeconv()->decimal_point[0] == ',')
+                used = comma_locales[i];
+        if (used) {
+            ld_model_t lm;
+            err[0] = '\0';
+            CHECK(ld_parse(k_wide, &lm, err, sizeof err) == 0 && lm.ref_fx == m.ref_fx && lm.ref_cx == m.ref_cx
+                  && memcmp(lm.k, m.k, sizeof lm.k) == 0,
+                  "parsed alike under %s, whose decimal separator is a comma%s", used, err);
+        } else {
+            printf("  skipped: no locale with a decimal comma installed (the number test above covers it)\n");
+        }
+        setlocale(LC_ALL, "C");
+    }
 
     /* --- binding: an active array twice the file's frame --- */
     {

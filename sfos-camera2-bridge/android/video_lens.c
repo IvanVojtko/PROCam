@@ -156,7 +156,13 @@ static const char *lens_init_gl(struct video_lens *lens)
         "void main() { v = tc; gl_Position = vec4(pos, 0.0, 1.0); }\n";
     static const char *fragment =
         "#extension GL_OES_EGL_image_external : require\n"
+        /* highp: the frame's pixel positions (up to 3840) and the kernel's
+         * fractions need more than mediump's 11 bits (Mali: 16-bit floats). */
+        "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+        "precision highp float;\n"
+        "#else\n"
         "precision mediump float;\n"
+        "#endif\n"
         "uniform samplerExternalOES frame;\n"
         "uniform float expand;\n"
         "uniform vec2 size;\n"

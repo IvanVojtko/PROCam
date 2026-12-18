@@ -1,8 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 Ric9k and the RAWfish-ir contributors
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Taken unchanged from RAWfish-ir (android/lensdist.h, branch indraw), where the
- * lens distortion fix comes from; keep the two in step. The paths the
+ * Taken from RAWfish-ir (android/lensdist.h, branch indraw), where the lens
+ * distortion fix comes from; keep the two in step. One change since:
+ * ld_strtod, so a profile parses whatever the locale (RAWfish-ir has the
+ * same strtod bug; its fix belongs there too). The paths the
  * comments below name are RAWfish-ir's; in ProCam the viewfinder is
  * drawn corrected by src/previewnode.cpp and the photos are corrected by
  * src/lenscorrection.cpp (docs: tools/calibration/lens-distortion/). */
@@ -94,12 +96,53 @@ static inline const char *ld_after_key(const char *s, const char *key)
     }
     return NULL;
 }
+/* A JSON number at s, whatever the process locale (strtod reads "3116.13" as
+ * 3116 where the decimal separator is a comma, and Qt sets the user's
+ * locale). *end: after it, s if there is none. Exact for up to 19
+ * significant digits within 1e+-22 (an exact integer over an exact power of
+ * ten, one rounding), within an ulp or two beyond: plenty for a profile. */
+static inline double ld_strtod(const char *s, const char **end)
+{
+    const char *p = s;
+    double sign = 1.0, v;
+    unsigned long long mant = 0;
+    int digits = 0, scale = 0, any = 0, e = 0, esign = 1;
+    if (*p == '-' || *p == '+') { if (*p == '-') sign = -1.0; ++p; }
+    for (; *p >= '0' && *p <= '9'; ++p, any = 1) {
+        if (digits < 19) { mant = mant * 10 + (unsigned)(*p - '0'); if (mant) ++digits; }
+        else ++scale;
+    }
+    if (*p == '.') {
+        for (++p; *p >= '0' && *p <= '9'; ++p, any = 1)
+            if (digits < 19) { mant = mant * 10 + (unsigned)(*p - '0'); if (mant) ++digits; --scale; }
+    }
+    if (!any) { *end = s; return 0.0; }
+    if (*p == 'e' || *p == 'E') {
+        const char *q = p + 1;
+        if (*q == '-' || *q == '+') { if (*q == '-') esign = -1; ++q; }
+        if (*q >= '0' && *q <= '9') {
+            for (; *q >= '0' && *q <= '9'; ++q) if (e < 10000) e = e * 10 + (*q - '0');
+            scale += esign * e;
+            p = q;
+        }
+    }
+    *end = p;
+    v = (double)mant;
+    if (scale >= -22 && scale <= 22) {
+        static const double pow10[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                        1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+        v = scale < 0 ? v / pow10[-scale] : v * pow10[scale];
+    } else {
+        v *= pow(10.0, scale);
+    }
+    return sign * v;
+}
 static inline int ld_num(const char *s, const char *key, double *v)
 {
     const char *p = ld_after_key(s, key);
-    char *end;
+    const char *end;
     if (!p) return 0;
-    *v = strtod(p, &end);
+    *v = ld_strtod(p, &end);
     return end != p && isfinite(*v);
 }
 
@@ -150,11 +193,11 @@ static inline int ld_parse(const char *text, ld_model_t *m, char *err, size_t er
     if (!p || *p != '[') { snprintf(err, errn, "no \"dist\" list"); return -1; }
     ++p;
     while (n < 8) {
-        char *end;
+        const char *end;
         double v;
         while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') ++p;
         if (*p == ']') break;
-        v = strtod(p, &end);
+        v = ld_strtod(p, &end);
         if (end == p || !isfinite(v)) { snprintf(err, errn, "a bad number in \"dist\""); return -1; }
         m->k[n++] = v;
         p = end;

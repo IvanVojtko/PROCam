@@ -100,7 +100,7 @@ viewfinder was at the shot; the photo's details then record the profile
 used (`raw_pipeline.lens_correction`).
 
 The model and its remapping are plain C (`src/lensdist.h` and
-`src/viewfield.h`, taken unchanged from RAWfish-ir; `src/lensremap.h` for
+`src/viewfield.h`, taken from RAWfish-ir, `lensdist.h` with a locale-independent number parser; `src/lensremap.h` for
 ProCam's RGB images), `src/lenscorrection.cpp` finds the profiles and runs
 the correction.
 

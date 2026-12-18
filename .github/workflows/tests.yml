@@ -68,6 +68,9 @@ jobs:
       - name: Lens distortion correction
         run: |
           set -euo pipefail
+          # A locale with a decimal comma, for the profile parse under it
+          # (Qt sets the user's locale; strtod would follow it).
+          sudo locale-gen de_DE.UTF-8
           gcc -std=c11 -Wall -Wextra -Werror tests/lensdist_test.c -lm -o "${RUNNER_TEMP}/lensdist_test"
           "${RUNNER_TEMP}/lensdist_test" src/calibration/lens_distortion_*.json
 

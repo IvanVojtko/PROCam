@@ -339,6 +339,9 @@ private:
     bool m_rawCaptureMirror = false;
     int m_rawCaptureColorTemperature = 0;
     int m_rawCaptureColorTint = 0;
+    // The zoom a camera JPEG (captureJpegImage) was taken at: the camera's
+    // centre crop, for its lens correction.
+    qreal m_rawCaptureJpegZoom = 1.0;
     int m_bracketIndex = -1;
     int m_bracketCount = 0;
     bool m_bracketBurst = false;

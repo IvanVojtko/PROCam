@@ -4252,14 +4252,53 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
         // 4K refused next to the viewfinder: the same surface at 1080p.
         fprintf(stderr, "preview session with video failed (status %d); trying 1920x1080\n",
                 camera_status);
+        // With the lens stage, the camera's output is the stage's reader at
+        // the old size, drawing into the encoder at that size: the stage is
+        // made again at 1080p, and its new reader replaces the output.
+        const bool had_lens = video.lens != NULL;
+        if (had_lens) {
+            ACaptureSessionOutputContainer_remove(container, video.output);
+            ACaptureSessionOutput_free(video.output);
+            video.output = NULL;
+            ACameraOutputTarget_free(video.target);
+            video.target = NULL;
+            video_lens_destroy(video.lens);
+            video.lens = NULL;
+        }
         recorder_destroy(video.recorder);
         video.recorder = NULL;
         preview_video_prepare(&video);
+        if (had_lens && video.recorder) {
+            const char *lens_stage = "lens";
+            video.lens = video_lens_create(video.surface, video.config.width, video.config.height,
+                                           g_preview_video_lens, context.active_array[2],
+                                           context.active_array[3], &lens_stage);
+            video_lens_set_zoom(video.lens, context.zoom_ratio * video.lens_crop);
+            fprintf(stderr, "video-lens %s stage=%s crop=%.4f size=%dx%d\n", video.lens ? "on" : "off",
+                    lens_stage, video.lens_crop, video.config.width, video.config.height);
+            ANativeWindow *window_1080p = video.lens ? video_lens_input(video.lens) : video.surface;
+            if (ACameraOutputTarget_create(window_1080p, &video.target) != ACAMERA_OK ||
+                    ACaptureSessionOutput_create(window_1080p, &video.output) != ACAMERA_OK ||
+                    ACaptureSessionOutputContainer_add(container, video.output) != ACAMERA_OK) {
+                if (video.output) ACaptureSessionOutput_free(video.output);
+                if (video.target) ACameraOutputTarget_free(video.target);
+                video.output = NULL;
+                video.target = NULL;
+            }
+        }
         session = NULL;
-        camera_status = video.recorder
-                ? ACameraDevice_createCaptureSession(device, container, &session_callbacks,
-                                                     &session)
-                : ACAMERA_ERROR_UNKNOWN;
+        if (had_lens && !video.output) {
+            // Nothing left to record into: the viewfinder alone, as below.
+            fprintf(stderr, "preview session with video 1920x1080 unavailable; retrying without it\n");
+            video_error = "session";
+            camera_status = ACameraDevice_createCaptureSession(device, container, &session_callbacks,
+                                                               &session);
+        } else {
+            camera_status = video.recorder
+                    ? ACameraDevice_createCaptureSession(device, container, &session_callbacks,
+                                                         &session)
+                    : ACAMERA_ERROR_UNKNOWN;
+        }
     }
     if ((camera_status != ACAMERA_OK || !session) && video.output) {
         // The camera refused the encoder next to the viewfinder: keep the
