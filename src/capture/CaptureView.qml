@@ -811,6 +811,10 @@ FocusScope {
         // what the viewfinder shows ("Full" is a crop of the frame to the
         // screen's shape, so the photo is cropped the same).
         metadata.night_mode = _camera2NightCapture
+        // The lens distortion corrected as the viewfinder shows it (Lens fix,
+        // with a lens profile for this camera); read by the renderer.
+        metadata.lens_correction = !!camera2Viewfinder && camera2Viewfinder.lensCorrection === true
+                && camera2Viewfinder.lensCorrectionAvailable === true
         metadata.photo_aspect = camera2Viewfinder && camera2Viewfinder.capturedAspect
                 ? camera2Viewfinder.capturedAspect : Settings.photoAspect
         // Faces (normalised sensor rectangles) for the renderer's tone

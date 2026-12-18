@@ -318,7 +318,7 @@ void PreviewNode::setYuvFrame(const QByteArray &planes, const QSize &size)
 }
 
 void PreviewNode::setPlacement(const QRectF &drawRect, const QRectF &sourceRect, int orientation,
-                               bool mirror)
+                               bool mirror, const ld_view_t *lens)
 {
     // Display-frame corners to sensor-frame texture coordinates: undo the
     // mirror, then the rotation (as Camera2Preview::mapToSensor does).
@@ -332,6 +332,43 @@ void PreviewNode::setPlacement(const QRectF &drawRect, const QRectF &sourceRect,
         default: return QPointF(u, v);
         }
     };
+    if (lens && lens->w > 0 && lens->h > 0) {
+        // The corrected frame point of each grid vertex, then where the lens
+        // drew it (ld_src, pixel index coordinates) as its texture point.
+        const int nx = 32, ny = 24;
+        if (m_geometry.vertexCount() != (nx + 1) * (ny + 1)) {
+            m_geometry.allocate((nx + 1) * (ny + 1), nx * ny * 6);
+            m_geometry.setDrawingMode(GL_TRIANGLES);
+            quint16 *index = m_geometry.indexDataAsUShort();
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i) {
+                    const quint16 a = quint16(j * (nx + 1) + i), b = quint16(a + 1), c = quint16(a + nx + 1),
+                            d = quint16(c + 1);
+                    *index++ = a; *index++ = b; *index++ = c;
+                    *index++ = b; *index++ = d; *index++ = c;
+                }
+            markDirty(DirtyGeometry);
+        }
+        QSGGeometry::TexturedPoint2D *v = m_geometry.vertexDataAsTexturedPoint2D();
+        for (int j = 0; j <= ny; ++j)
+            for (int i = 0; i <= nx; ++i) {
+                const qreal tx = qreal(i) / nx, ty = qreal(j) / ny;
+                const QPointF t = toTexture(sourceRect.x() + tx * sourceRect.width(),
+                                            sourceRect.y() + ty * sourceRect.height());
+                double su, sv;
+                ld_src(lens, t.x() * lens->w - 0.5, t.y() * lens->h - 0.5, &su, &sv);
+                v[j * (nx + 1) + i].set(float(drawRect.x() + tx * drawRect.width()),
+                                        float(drawRect.y() + ty * drawRect.height()),
+                                        float(qBound(0.0, (su + 0.5) / lens->w, 1.0)),
+                                        float(qBound(0.0, (sv + 0.5) / lens->h, 1.0)));
+            }
+        markDirty(DirtyGeometry);
+        return;
+    }
+    if (m_geometry.vertexCount() != 4) {
+        m_geometry.allocate(4);
+        m_geometry.setDrawingMode(GL_TRIANGLE_STRIP);
+    }
     QSGGeometry::TexturedPoint2D *v = m_geometry.vertexDataAsTexturedPoint2D();
     const QPointF corners[4] = { drawRect.topLeft(), drawRect.topRight(), drawRect.bottomLeft(),
                                  drawRect.bottomRight() };

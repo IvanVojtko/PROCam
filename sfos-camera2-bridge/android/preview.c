@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include "preview_commands.h"
+#include "video_lens.h"
 #include "raw_meter.h"
 #include "recorder.h"
 
@@ -1589,19 +1590,23 @@ done:
 // Tells the app which capture streams the session really has, so it never
 // sends warm captures to a stream the HAL dropped.
 // raw_error says why a requested RAW/YUV capture stream is missing
-// ("reader:<status>", "session:<status>", "none" when it is up).
+// ("reader:<status>", "session:<status>", "none" when it is up). active:
+// the camera's active array (width x height), which the app's lens
+// distortion correction is bound to.
 static void preview_write_stream_status(struct preview_context *context,
                                         bool raw, bool jpeg,
                                         const char *raw_error,
                                         int raw_width, int raw_height)
 {
-    char payload[192];
+    char payload[224];
     int payload_size = snprintf(payload, sizeof(payload),
-                                "streams=1 raw=%d jpeg=%d raw_error=%s raw_size=%dx%d raw_format=%s\n",
+                                "streams=1 raw=%d jpeg=%d raw_error=%s raw_size=%dx%d raw_format=%s "
+                                "active=%dx%d\n",
                                 raw ? 1 : 0, jpeg ? 1 : 0,
                                 raw_error && *raw_error ? raw_error : "none",
                                 raw_width, raw_height,
-                                context->raw_jpeg ? "jpeg" : context->raw_yuv ? "yuv" : "raw16");
+                                context->raw_jpeg ? "jpeg" : context->raw_yuv ? "yuv" : "raw16",
+                                (int)context->active_array[2], (int)context->active_array[3]);
     if (payload_size <= 0 || payload_size >= (int)sizeof(payload)) {
         return;
     }
@@ -2958,6 +2963,26 @@ struct preview_video_options {
 
 static struct preview_video_options g_preview_video;
 
+// The app's lens profile for the recordings (video_lens.h), when its Lens
+// fix is on: the camera renders through the GPU's correction into the
+// encoder. Not for slow motion (its sessions take only the encoder's surface).
+// stabilization_crop: how much more the camera crops each frame with
+// stabilization on (measured, in the profile; the camera does not report
+// it), or 0 if unknown: then nothing is corrected with stabilization on,
+// as correcting the whole band over-corrects the smaller frame.
+static double g_preview_video_lens[VIDEO_LENS_PARAMS];
+static double g_preview_video_lens_stabilization_crop;
+static bool g_preview_video_lens_set;
+
+SFOS_CAMERA2_EXPORT void sfos_camera2_preview_set_video_lens(const double *params,
+                                                             double stabilization_crop)
+{
+    g_preview_video_lens_set = params != NULL;
+    if (params) memcpy(g_preview_video_lens, params, sizeof(g_preview_video_lens));
+    g_preview_video_lens_stabilization_crop =
+        stabilization_crop >= 1.0 && stabilization_crop <= 2.0 ? stabilization_crop : 0.0;
+}
+
 // Photo sessions: cap the frame rate (AE target range, also as session
 // parameters, when the sensor mode is chosen). The app sets 30 for cameras
 // that can stream faster: an Xperia 10 III streaming its viewfinder at up to
@@ -3033,6 +3058,10 @@ struct preview_video {
     // and the preview ends once the file is finished (preview_video_stop).
     bool session_spent;
     ANativeWindow *surface;
+    // The lens correction between the camera and the surface, or none, and
+    // the crop the camera adds to its zoom (stabilization's margin; 1 without).
+    struct video_lens *lens;
+    double lens_crop;
     ACameraOutputTarget *target;
     ACaptureSessionOutput *output;
     struct recorder *recorder;
@@ -4017,9 +4046,26 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
         stage = "configure";
         goto cleanup;
     }
+    const bool video_stabilized = video.stabilization_supported && g_preview_video.stabilization;
+    // The frames' crop beyond the zoom: stabilization's margin.
+    video.lens_crop = video_stabilized ? g_preview_video_lens_stabilization_crop : 1.0;
+    if (video.recorder && g_preview_video_lens_set && !video.high_speed) {
+        const char *lens_stage = "lens";
+        if (video.lens_crop >= 1.0) {
+            video.lens = video_lens_create(video.surface, video.config.width, video.config.height,
+                                           g_preview_video_lens, context.active_array[2],
+                                           context.active_array[3], &lens_stage);
+            video_lens_set_zoom(video.lens, context.zoom_ratio * video.lens_crop);
+        } else {
+            lens_stage = "stabilization-crop-unknown";
+        }
+        fprintf(stderr, "video-lens %s stage=%s crop=%.4f\n", video.lens ? "on" : "off",
+                lens_stage, video.lens_crop);
+    }
+    ANativeWindow *video_camera_window = video.lens ? video_lens_input(video.lens) : video.surface;
     if (video.recorder &&
-            (ACameraOutputTarget_create(video.surface, &video.target) != ACAMERA_OK ||
-             ACaptureSessionOutput_create(video.surface, &video.output) != ACAMERA_OK ||
+            (ACameraOutputTarget_create(video_camera_window, &video.target) != ACAMERA_OK ||
+             ACaptureSessionOutput_create(video_camera_window, &video.output) != ACAMERA_OK ||
              ACaptureSessionOutputContainer_add(container, video.output) != ACAMERA_OK)) {
         video_error = "video_configure";
         if (video.output) ACaptureSessionOutput_free(video.output);
@@ -4206,14 +4252,53 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
         // 4K refused next to the viewfinder: the same surface at 1080p.
         fprintf(stderr, "preview session with video failed (status %d); trying 1920x1080\n",
                 camera_status);
+        // With the lens stage, the camera's output is the stage's reader at
+        // the old size, drawing into the encoder at that size: the stage is
+        // made again at 1080p, and its new reader replaces the output.
+        const bool had_lens = video.lens != NULL;
+        if (had_lens) {
+            ACaptureSessionOutputContainer_remove(container, video.output);
+            ACaptureSessionOutput_free(video.output);
+            video.output = NULL;
+            ACameraOutputTarget_free(video.target);
+            video.target = NULL;
+            video_lens_destroy(video.lens);
+            video.lens = NULL;
+        }
         recorder_destroy(video.recorder);
         video.recorder = NULL;
         preview_video_prepare(&video);
+        if (had_lens && video.recorder) {
+            const char *lens_stage = "lens";
+            video.lens = video_lens_create(video.surface, video.config.width, video.config.height,
+                                           g_preview_video_lens, context.active_array[2],
+                                           context.active_array[3], &lens_stage);
+            video_lens_set_zoom(video.lens, context.zoom_ratio * video.lens_crop);
+            fprintf(stderr, "video-lens %s stage=%s crop=%.4f size=%dx%d\n", video.lens ? "on" : "off",
+                    lens_stage, video.lens_crop, video.config.width, video.config.height);
+            ANativeWindow *window_1080p = video.lens ? video_lens_input(video.lens) : video.surface;
+            if (ACameraOutputTarget_create(window_1080p, &video.target) != ACAMERA_OK ||
+                    ACaptureSessionOutput_create(window_1080p, &video.output) != ACAMERA_OK ||
+                    ACaptureSessionOutputContainer_add(container, video.output) != ACAMERA_OK) {
+                if (video.output) ACaptureSessionOutput_free(video.output);
+                if (video.target) ACameraOutputTarget_free(video.target);
+                video.output = NULL;
+                video.target = NULL;
+            }
+        }
         session = NULL;
-        camera_status = video.recorder
-                ? ACameraDevice_createCaptureSession(device, container, &session_callbacks,
-                                                     &session)
-                : ACAMERA_ERROR_UNKNOWN;
+        if (had_lens && !video.output) {
+            // Nothing left to record into: the viewfinder alone, as below.
+            fprintf(stderr, "preview session with video 1920x1080 unavailable; retrying without it\n");
+            video_error = "session";
+            camera_status = ACameraDevice_createCaptureSession(device, container, &session_callbacks,
+                                                               &session);
+        } else {
+            camera_status = video.recorder
+                    ? ACameraDevice_createCaptureSession(device, container, &session_callbacks,
+                                                         &session)
+                    : ACAMERA_ERROR_UNKNOWN;
+        }
     }
     if ((camera_status != ACAMERA_OK || !session) && video.output) {
         // The camera refused the encoder next to the viewfinder: keep the
@@ -4259,14 +4344,14 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
         char payload[192];
         int size = snprintf(payload, sizeof(payload),
                             "video-stream=%d size=%dx%d fps=%d playback=%d codec=%s "
-                            "stabilization=%d error=%s\n",
+                            "stabilization=%d lens=%d error=%s\n",
                             video.target ? 1 : 0, video.config.width, video.config.height,
                             video.config.fps,
                             video.config.playback_fps > 0 ? video.config.playback_fps
                                                           : video.config.fps,
                             video.config.hevc ? "hevc" : "avc",
                             video.stabilization_supported && g_preview_video.stabilization,
-                            video_error);
+                            video.lens && video.target ? 1 : 0, video_error);
         if (size > 0 && size < (int)sizeof(payload)) preview_write_message(&context, payload, size);
         fprintf(stderr, "%s", payload);
     }
@@ -4457,6 +4542,7 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                                               NULL);
             } else if (command.type == PREVIEW_COMMAND_ZOOM) {
                 context.zoom_ratio = command.zoom_ratio;
+                video_lens_set_zoom(video.lens, context.zoom_ratio * video.lens_crop);
                 preview_configure_request(request, &context, characteristics,
                                           0);
                 preview_configure_request(focus_request, &context,
@@ -4490,6 +4576,7 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 context.aperture = command.aperture;
                 context.noise_reduction = command.noise_reduction;
                 context.zoom_ratio = command.zoom_ratio;
+                video_lens_set_zoom(video.lens, context.zoom_ratio * video.lens_crop);
                 preview_configure_request(request, &context, characteristics,
                                           0);
                 preview_configure_request(focus_request, &context,
@@ -4521,6 +4608,7 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 context.aperture = command.aperture;
                 context.noise_reduction = command.noise_reduction;
                 context.zoom_ratio = command.zoom_ratio;
+                video_lens_set_zoom(video.lens, context.zoom_ratio * video.lens_crop);
                 preview_configure_request(request, &context, characteristics,
                                           0);
                 if (jpeg_request) {
@@ -4971,6 +5059,12 @@ cleanup:
     }
     if (manager) {
         ACameraManager_delete(manager);
+    }
+    if (video.lens) {
+        long drawn = 0, failed = 0;
+        video_lens_counts(video.lens, &drawn, &failed);
+        fprintf(stderr, "video-lens frames drawn=%ld failed=%ld\n", drawn, failed);
+        video_lens_destroy(video.lens);
     }
     recorder_surface_release(video.surface);
     if (output_lock_ready) {

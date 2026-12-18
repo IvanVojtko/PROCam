@@ -16,6 +16,10 @@ struct RenderSettings {
     // Lens shading calibration lookup (see DngLensShading), tried in order.
     QStringList calibrationDirs;
     QString deviceModel;
+    // Where lens distortion profiles are looked up (LensCorrection), in
+    // order. The photo is corrected when its sidecar asks for it
+    // ("lens_correction", the viewfinder's setting at the shot).
+    QStringList lensProfileDirs;
     // Gain that restores the metered exposure; bursts are captured
     // underexposed by this factor (1 for ordinary captures).
     double targetGain = 1.0;

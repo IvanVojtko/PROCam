@@ -8,6 +8,7 @@
 #include "mldenoise.h"
 #include "imageadjustments.h"
 #include "photoaspect.h"
+#include "lenscorrection.h"
 
 #include <QDebug>
 #include <QDir>
@@ -939,7 +940,26 @@ bool renderImage(const QStringList &metadataPaths, const RenderSettings &setting
                  QJsonObject *info, QString *error)
 {
     if (!renderFullFrame(metadataPaths, settings, image, info, error)) return false;
-    const QString aspect = readMetadata(metadataPaths.first()).value(QStringLiteral("photo_aspect")).toString();
+    const QJsonObject first = readMetadata(metadataPaths.first());
+    // The lens distortion corrected on the whole rendered frame, before the
+    // crop to the photo's shape (as the viewfinder shows it): the render is
+    // the frame's centre 1/zoom when zoomed (the zoom's crop, in frame
+    // pixels, is in the pipeline details).
+    {
+        QRectF crop;
+        const QJsonArray zoomCrop = info ? info->value(QStringLiteral("zoom")).toObject()
+                                                   .value(QStringLiteral("crop")).toArray()
+                                         : QJsonArray();
+        if (zoomCrop.size() == 4)
+            crop = QRectF(zoomCrop.at(0).toDouble(), zoomCrop.at(1).toDouble(), zoomCrop.at(2).toDouble(),
+                          zoomCrop.at(3).toDouble());
+        const QSize frameSize(first.value(QStringLiteral("width")).toInt(), first.value(QStringLiteral("height")).toInt());
+        QJsonObject lens;
+        LensCorrection::correctCapture(image, first, settings.lensProfileDirs, settings.deviceModel,
+                                       frameSize, crop, &lens);
+        if (info && !lens.isEmpty()) info->insert(QLatin1String(LensCorrection::SidecarKey), lens);
+    }
+    const QString aspect = first.value(QStringLiteral("photo_aspect")).toString();
     cropToAspect(image, aspect);
     if (info) {
         if (!aspect.isEmpty()) info->insert(QStringLiteral("photo_aspect"), aspect);

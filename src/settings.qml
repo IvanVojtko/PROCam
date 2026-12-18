@@ -261,6 +261,9 @@ SettingsBase {
 
         property var exposureCompensationValues: [ 4, 3, 2, 1, 0, -1, -2, -3, -4 ]
         property string viewfinderGrid: "none"
+        // Lens distortion correction (Lens fix in the ⋯ menu): the
+        // viewfinder and the photos of every camera with a lens profile.
+        property bool lensCorrection: true
 
         onPositionChanged: {
             normalizeCamera2Settings()
@@ -1347,6 +1350,15 @@ SettingsBase {
         case "thirds": return "image://theme/icon-camera-grid-thirds"
         default: return ""
         }
+    }
+
+    function lensCorrectionText(on) {
+        if (on) {
+            //% "Lens fix on: straight lines"
+            return qsTrId("procam-lens-fix-on")
+        }
+        //% "Lens fix off"
+        return qsTrId("procam-lens-fix-off")
     }
 
     function viewfinderGridText(grid) {

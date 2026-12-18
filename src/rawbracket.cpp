@@ -2,6 +2,7 @@
 #include "rawbracket.h"
 #include "rawbracketmath.h"
 #include "imageadjustments.h"
+#include "lenscorrection.h"
 #include <QFile>
 #include <QFileInfo>
 #include <QDir>
@@ -65,7 +66,8 @@ double number(const QJsonObject &m, const char *key) {
     const auto v=m[key]; return v.isString()?v.toString().toDouble():v.toDouble();
 }
 }
-bool render(const QString &target, const QStringList &paths, int quality, QString *error) {
+bool render(const QString &target, const QStringList &paths, int quality, QString *error,
+            const QStringList &lensProfileDirs, const QString &deviceModel) {
     try {
         if (paths.size()!=2) throw std::runtime_error("RAW bracket needs two frames");
         QElapsedTimer timer; timer.start();
@@ -122,6 +124,10 @@ bool render(const QString &target, const QStringList &paths, int quality, QStrin
                 for (int c=0;c<3;++c) row[x*3+c]=uchar(qBound(0,int(std::round(255*srgb(out[c]/shoulder))),255));
             }
         }
+        // The lens distortion, before the rotation (the frame is the whole
+        // sensor frame, unzoomed).
+        QJsonObject lens;
+        LensCorrection::correctCapture(&image,lm,lensProfileDirs,deviceModel,QSize(),QRectF(),&lens);
         const int rotation=lm["bracket_rotation"].toInt();
         if (rotation) image=image.transformed(QTransform().rotate(rotation));
         if (lm["bracket_mirror"].toBool()) image=image.mirrored(true,false);
@@ -146,6 +152,7 @@ bool render(const QString &target, const QStringList &paths, int quality, QStrin
         lm["width"]=image.width(); lm["height"]=image.height();
         lm["pixels_rotated"]=true;
         lm["render_engine"]="rawbracket_cpu";
+        if (!lens.isEmpty()) lm[LensCorrection::SidecarKey]=lens;
         lm["merge_ms"]=double(timer.elapsed());
         QDir().mkpath(QFileInfo(target).absolutePath());
         QSaveFile output(target);

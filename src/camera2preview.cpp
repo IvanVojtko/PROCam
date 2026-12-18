@@ -2,6 +2,7 @@
 #include "gyrotrace.h"
 #include "exifutils.h"
 #include "imageadjustments.h"
+#include "lenscorrection.h"
 #include "photoaspect.h"
 #include "previewaids.h"
 #include "previewnode.h"
@@ -37,6 +38,8 @@
 #include <climits>
 #include <cmath>
 #include <thread>
+
+#include <deviceinfo.h>
 
 
 // Milliseconds since this process started (from /proc), for start-up timing.
@@ -114,12 +117,14 @@ QSize sizeFromString(const QString &value)
     return widthOk && heightOk ? QSize(width, height) : QSize();
 }
 
+// lens: the camera's lens model (bound) when the JPEG is to be corrected,
+// else null; zoom: the camera's crop of it (CONTROL_ZOOM_RATIO).
 bool rewriteJpegPixels(const QString &path, int rotationDegrees, bool mirror, qreal exposure,
                        int colorTemperature, int colorTint, int quality,
-                       QString *error)
+                       const ld_model_t *lens, qreal zoom, QString *error)
 {
     const int rotation = ((rotationDegrees % 360) + 360) % 360;
-    if (rotation == 0 && !mirror &&
+    if (rotation == 0 && !mirror && !lens &&
             !ImageAdjustments::requested(exposure, colorTemperature, colorTint)) {
         return true;
     }
@@ -130,6 +135,17 @@ bool rewriteJpegPixels(const QString &path, int rotationDegrees, bool mirror, qr
             *error = QStringLiteral("Could not load Camera2 JPEG for adjustment");
         }
         return false;
+    }
+    // The lens distortion, on the sensor's frame before the rotation; a
+    // JPEG the driver turned upright is left as it is.
+    if (lens && (lens->aw > lens->ah) == (image.width() > image.height())) {
+        QRectF crop;
+        if (zoom > 1.001)
+            crop = QRectF(image.width() * (1 - 1 / zoom) / 2, image.height() * (1 - 1 / zoom) / 2,
+                          image.width() / zoom, image.height() / zoom);
+        double field[4];
+        LensCorrection::frameField(lens->aw, lens->ah, image.size(), crop, field);
+        LensCorrection::correctImage(&image, *lens, field);
     }
     if (rotation != 0) {
         image = image.transformed(QTransform().rotate(rotation));
@@ -157,6 +173,7 @@ Camera2Preview::Camera2Preview(QQuickItem *parent)
     : QQuickItem(parent)
 {
     setFlag(ItemHasContents, true);
+    loadLensProfile();
     m_captureTimer.setInterval(50);
     connect(&m_captureTimer, &QTimer::timeout,
             this, &Camera2Preview::checkCaptureResult);
@@ -229,6 +246,10 @@ void Camera2Preview::setCameraId(const QString &cameraId)
     m_cameraId = effectiveId;
     stop();
     clearScan();
+    // Another camera: its own lens profile (the helper tells its active
+    // array once it runs).
+    m_activeArray = QSize();
+    loadLensProfile();
     // Keep a blurred, dimmed last frame until the new camera delivers one,
     // instead of a blank or jumping viewfinder.
     // Stored as shown (the next camera may be mounted the other way round).
@@ -310,7 +331,7 @@ QString Camera2Preview::saveThumbnail(int captureRotation)
     }
     // The frame is in sensor orientation and unmirrored, like the photo
     // before its rotation; turn it upright the same way.
-    QImage image = rgbFrame().transformed(QTransform().rotate(captureRotation));
+    QImage image = correctedRgbFrame().transformed(QTransform().rotate(captureRotation));
     if (m_captureMirror)
         image = image.mirrored(true, false);
     image = image.copy(PhotoAspect::rect(image.size(), capturedAspect()).toRect());
@@ -996,7 +1017,7 @@ QSGNode *Camera2Preview::updatePaintNode(QSGNode *oldNode,
     node->setPlacement(drawRect,
                       QRectF(sourceRect.x() / shown.width(), sourceRect.y() / shown.height(),
                              sourceRect.width() / shown.width(), sourceRect.height() / shown.height()),
-                      frameRotation(), frameMirror());
+                      frameRotation(), frameMirror(), lensView());
     return node;
 }
 
@@ -1091,7 +1112,10 @@ QPointF Camera2Preview::mapToSensor(qreal x, qreal y) const
     case 270: sensorX = 1.0 - v; sensorY = u; break;
     default: break;
     }
-    return QPointF(qBound<qreal>(0.0, sensorX, 1.0), qBound<qreal>(0.0, sensorY, 1.0));
+    // The viewfinder shows the frame lens-corrected: the camera's regions
+    // are on the frame as the lens drew it.
+    const QPointF lens = lensSource(QPointF(sensorX, sensorY));
+    return QPointF(qBound<qreal>(0.0, lens.x(), 1.0), qBound<qreal>(0.0, lens.y(), 1.0));
 }
 
 QPointF Camera2Preview::mapFromFrame(const QPointF &point) const
@@ -1102,12 +1126,15 @@ QPointF Camera2Preview::mapFromFrame(const QPointF &point) const
             || sourceRect.width() <= 0 || sourceRect.height() <= 0) {
         return QPointF(-1, -1);
     }
-    // The display rotates the frame by m_orientation, then mirrors it.
-    qreal u = point.x(), v = point.y();
+    // A point of the frame as the lens drew it, where the corrected
+    // viewfinder shows it; then the display rotates the frame by
+    // m_orientation, and mirrors it.
+    const QPointF shownPoint = lensTarget(point);
+    qreal u = shownPoint.x(), v = shownPoint.y();
     switch (((m_orientation % 360) + 360) % 360) {
-    case 90: u = 1.0 - point.y(); v = point.x(); break;
-    case 180: u = 1.0 - point.x(); v = 1.0 - point.y(); break;
-    case 270: u = point.y(); v = 1.0 - point.x(); break;
+    case 90: u = 1.0 - shownPoint.y(); v = shownPoint.x(); break;
+    case 180: u = 1.0 - shownPoint.x(); v = 1.0 - shownPoint.y(); break;
+    case 270: u = shownPoint.y(); v = 1.0 - shownPoint.x(); break;
     default: break;
     }
     if (m_mirror) {
@@ -1116,6 +1143,135 @@ QPointF Camera2Preview::mapFromFrame(const QPointF &point) const
     // Displayed frame (normalised) -> item, through the zoom crop.
     return QPointF(drawRect.x() + (u * shown.width() - sourceRect.x()) / sourceRect.width() * drawRect.width(),
                    drawRect.y() + (v * shown.height() - sourceRect.y()) / sourceRect.height() * drawRect.height());
+}
+
+void Camera2Preview::setLensCorrection(bool enabled)
+{
+    if (m_lensCorrection == enabled) {
+        return;
+    }
+    m_lensCorrection = enabled;
+    ++m_lensGen;
+    emit lensCorrectionChanged();
+    // Video: the bridge corrects the recordings from its session's start.
+    if (!m_videoSize.isEmpty())
+        restart();
+    // The overlays (QR code, document) move with the picture.
+    emit qrCodeChanged();
+    emit documentChanged();
+    update();
+}
+
+void Camera2Preview::loadLensProfile()
+{
+    static const DeviceInfo deviceInfo;
+    const bool wasAvailable = m_lensModel.ok;
+    ld_model_t model;
+    QString path, error;
+    double stabilizationCrop = 0.0;
+    if (LensCorrection::loadProfile(LensCorrection::profileDirs(), deviceInfo.prettyName(), m_cameraId,
+                                    &model, &path, &error, &stabilizationCrop)) {
+        ld_bind(&model, m_activeArray.width(), m_activeArray.height());
+        m_lensModel = model;
+        m_lensStabilizationCrop = stabilizationCrop;
+        const QString key = m_cameraId + QLatin1Char('@') + QString::number(model.aw) + QLatin1Char('x')
+                + QString::number(model.ah);
+        if (m_lensModelCamera != key) {
+            m_lensModelCamera = key;
+            qDebug() << "lens-correction camera" << m_cameraId << "profile" << path << "active" << model.aw << model.ah
+                     << "stabilization crop" << stabilizationCrop;
+        }
+    } else {
+        m_lensModel = ld_model_t();
+        m_lensStabilizationCrop = 0.0;
+        if (m_lensModelCamera != m_cameraId) {
+            m_lensModelCamera = m_cameraId;
+            qDebug() << "lens-correction camera" << m_cameraId << "none:" << error;
+        }
+    }
+    ++m_lensGen;
+    if (wasAvailable != m_lensModel.ok) {
+        emit lensCorrectionAvailableChanged();
+    }
+    update();
+}
+
+void Camera2Preview::lensFrameField(const QSize &size, double field[4]) const
+{
+    // The camera crops the preview frames itself by its zoom ratio, around
+    // the centre; the frame then shows that much less of its band. In a
+    // stabilised video session, by its stabilization margin too (taken as
+    // centred; it moves the crop against shake).
+    const qreal zoom = qMax<qreal>(1.0, m_frameZoom) * lensVideoCrop();
+    QRectF crop;
+    if (zoom > 1.001)
+        crop = QRectF(size.width() * (1 - 1 / zoom) / 2, size.height() * (1 - 1 / zoom) / 2,
+                      size.width() / zoom, size.height() / zoom);
+    LensCorrection::frameField(m_lensModel.aw, m_lensModel.ah, size, crop, field);
+}
+
+qreal Camera2Preview::lensVideoCrop() const
+{
+    return !m_videoSize.isEmpty() && m_videoLensActive ? m_videoLensCrop : 1.0;
+}
+
+const ld_view_t *Camera2Preview::lensView() const
+{
+    if (!m_lensCorrection || !m_lensModel.ok || m_frameDisplayOriented || !hasFrame()) {
+        return nullptr;
+    }
+    // In video the viewfinder shows what the recording will: corrected only
+    // when the bridge corrects the recording.
+    if (!m_videoSize.isEmpty() && !m_videoLensActive) {
+        return nullptr;
+    }
+    const QSize size = frameSize();
+    const qreal zoom = qMax<qreal>(1.0, m_frameZoom) * lensVideoCrop();
+    if (m_lensViewGen != m_lensGen || m_lensViewSize != size || !qFuzzyCompare(m_lensViewZoom, zoom)) {
+        double field[4];
+        lensFrameField(size, field);
+        m_lensViewOk = ld_view_init(&m_lensView, &m_lensModel, size.width(), size.height(), field) == 0;
+        m_lensViewGen = m_lensGen;
+        m_lensViewSize = size;
+        m_lensViewZoom = zoom;
+    }
+    return m_lensViewOk ? &m_lensView : nullptr;
+}
+
+QPointF Camera2Preview::lensSource(const QPointF &corrected) const
+{
+    const ld_view_t *lens = lensView();
+    if (!lens) {
+        return corrected;
+    }
+    double su, sv;
+    ld_src(lens, corrected.x() * lens->w - 0.5, corrected.y() * lens->h - 0.5, &su, &sv);
+    return QPointF((su + 0.5) / lens->w, (sv + 0.5) / lens->h);
+}
+
+QPointF Camera2Preview::lensTarget(const QPointF &source) const
+{
+    const ld_view_t *lens = lensView();
+    if (!lens) {
+        return source;
+    }
+    double u, v;
+    ld_dst(lens, source.x() * lens->w - 0.5, source.y() * lens->h - 0.5, &u, &v);
+    return QPointF((u + 0.5) / lens->w, (v + 0.5) / lens->h);
+}
+
+QImage Camera2Preview::correctedRgbFrame() const
+{
+    QImage frame = rgbFrame();
+    if (!lensView() || frame.isNull()) {
+        return frame;
+    }
+    if (frame.format() != QImage::Format_RGB888 && frame.format() != QImage::Format_RGB32)
+        frame = frame.convertToFormat(QImage::Format_RGB888);
+    double field[4];
+    lensFrameField(frame.size(), field);
+    LensCorrection::correctImage(&frame, m_lensModel, field);
+    return frame;
 }
 
 void Camera2Preview::setRawMetering(bool enabled)
@@ -1294,8 +1450,10 @@ QVariantList Camera2Preview::documentPhotoCorners(int captureRotation) const
     const qreal zoom = frameCropZoom();
     SceneScan::Quad corners;
     for (int i = 0; i < 4; ++i) {
-        QPointF point = rotation.map(QPointF(m_document[i].x() * frame.width(),
-                                             m_document[i].y() * frame.height())) - rotated.topLeft();
+        // On the photo, which is lens-corrected as the viewfinder is.
+        const QPointF corner = lensTarget(m_document[i]);
+        QPointF point = rotation.map(QPointF(corner.x() * frame.width(),
+                                             corner.y() * frame.height())) - rotated.topLeft();
         if (m_captureMirror) {
             point.setX(rotated.width() - point.x());
         }
@@ -1841,7 +1999,12 @@ bool Camera2Preview::startRawFrameSet(const QByteArray &command,
 
 void Camera2Preview::savePreviewJpegAsync(const QString &path)
 {
-    QImage image = displayFrame();
+    // The frame as shown, lens-corrected like the viewfinder.
+    QImage image = correctedRgbFrame();
+    if (frameRotation())
+        image = image.transformed(QTransform().rotate(frameRotation()));
+    if (frameMirror())
+        image = image.mirrored(true, false);
     image.detach();
     const qreal exposure = m_renderExposure;
     const int colorTemperature = m_colorTemperature;
@@ -2251,6 +2414,8 @@ void Camera2Preview::startPreview()
     m_statsParseNs = 0;
     const bool videoMode = m_videoSize.isValid() && !m_videoSize.isEmpty();
     m_videoStreamFrameRate = 0;
+    m_videoLensActive = false;
+    m_videoLensCrop = 1.0;
     if (m_videoReady) {
         m_videoReady = false;
         emit videoReadyChanged();
@@ -2279,6 +2444,20 @@ void Camera2Preview::startPreview()
         if (m_videoPlaybackFrameRate > 0 && m_videoPlaybackFrameRate < m_videoFrameRate) {
             arguments << QStringLiteral("--playback-fps")
                       << QString::number(m_videoPlaybackFrameRate);
+        }
+        // The recordings lens-corrected by the bridge's GPU (video_lens.c):
+        // the profile as read, which the bridge binds to the active array.
+        if (m_lensCorrection && m_lensModel.ok) {
+            QStringList lens;
+            for (double value : { double(m_lensModel.ref_w), double(m_lensModel.ref_h), m_lensModel.ref_fx,
+                                  m_lensModel.ref_fy, m_lensModel.ref_cx, m_lensModel.ref_cy })
+                lens << QString::number(value, 'g', 12);
+            for (double k : m_lensModel.k)
+                lens << QString::number(k, 'g', 12);
+            // With stabilization on, the frames' extra crop (0: unknown, so
+            // the bridge leaves them uncorrected).
+            lens << QString::number(m_lensStabilizationCrop, 'g', 6);
+            arguments << QStringLiteral("--video-lens") << lens.join(QLatin1Char(','));
         }
     } else if (m_jpegCaptureEnabled) {
         arguments << QStringLiteral("--jpeg-size") << m_captureSize
@@ -2907,6 +3086,12 @@ void Camera2Preview::parseMetadata(const QByteArray &payload)
         }
     }
     if (parsedFields.value(QStringLiteral("streams")) == QLatin1String("1")) {
+        // The camera's active array: the lens model is bound to it.
+        const QSize active = sizeFromString(parsedFields.value(QStringLiteral("active")));
+        if (active.isValid() && active != m_activeArray) {
+            m_activeArray = active;
+            loadLensProfile();
+        }
         const bool raw = parsedFields.value(QStringLiteral("raw")) == QLatin1String("1");
         const QString status = QStringLiteral("camera=%1 raw=%2 raw_error=%3 raw_size=%4 raw_format=%5")
                 .arg(m_cameraId, raw ? QStringLiteral("1") : QStringLiteral("0"),
@@ -2970,6 +3155,18 @@ void Camera2Preview::parseMetadata(const QByteArray &payload)
     if (parsedFields.contains(QStringLiteral("video-stream"))) {
         const bool ready = parsedFields.value(QStringLiteral("video-stream")) == QLatin1String("1");
         m_videoStreamFrameRate = ready ? parsedFields.value(QStringLiteral("fps")).toInt() : 0;
+        // The recordings are lens-corrected: the viewfinder is drawn so too.
+        const bool lens = ready && parsedFields.value(QStringLiteral("lens")) == QLatin1String("1");
+        const qreal crop = lens && parsedFields.value(QStringLiteral("stabilization")) == QLatin1String("1")
+                ? qMax(1.0, m_lensStabilizationCrop) : 1.0;
+        if (lens != m_videoLensActive || !qFuzzyCompare(crop, m_videoLensCrop)) {
+            m_videoLensActive = lens;
+            m_videoLensCrop = crop;
+            ++m_lensGen;
+            emit qrCodeChanged();
+            emit documentChanged();
+            update();
+        }
         qDebug() << "video-stream" << QString::fromLatin1(payload).trimmed();
         if (m_videoReady != ready) {
             m_videoReady = ready;
@@ -3124,6 +3321,9 @@ void Camera2Preview::finishJpegCapture(const QString &path)
     const qreal exposure = m_renderExposure;
     const int temperature = m_colorTemperature, tint = m_colorTint;
     const QString size = m_captureSize;
+    const bool lensCorrection = m_lensCorrection && m_lensModel.ok;
+    const ld_model_t lens = m_lensModel;
+    const qreal zoom = qMax<qreal>(1.0, m_frameZoom);
     auto *watcher = new QFutureWatcher<QString>(this);
     connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, path, size]() {
         const QString rewriteError = watcher->result();
@@ -3140,7 +3340,8 @@ void Camera2Preview::finishJpegCapture(const QString &path)
     });
     watcher->setFuture(QtConcurrent::run([=]() {
         QString error;
-        if (!rewriteJpegPixels(path, orientation, mirror, exposure, temperature, tint, quality, &error))
+        if (!rewriteJpegPixels(path, orientation, mirror, exposure, temperature, tint, quality,
+                               lensCorrection ? &lens : nullptr, zoom, &error))
             return error.isEmpty() ? QStringLiteral("Could not rewrite Camera2 JPEG") : error;
         return QString();
     }));

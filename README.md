@@ -29,6 +29,11 @@ between frames.
 - **RAW rendering for every photo.** JPEG or RAW, HDR on or off: each shot is
   built from RAW16 sensor data with a noise model, highlight reconstruction,
   local tone mapping, lens shading correction and noise-aware sharpening.
+- **Lens fix.** Straight lines stay straight: the lens distortion of each
+  camera, measured once per phone model, is corrected in the viewfinder, in
+  every photo and in videos (on by default; RAW and DNG files are never
+  touched). See
+  [tools/calibration/lens-distortion](tools/calibration/lens-distortion/README.md).
 - **HDR bursts.** Up to 8 frames, aligned and merged, so skies keep their
   detail and indoor shots stay clean. Frames are kept short (1/60 s where the
   light allows) to avoid hand-shake blur.
@@ -113,7 +118,7 @@ Settings live in the app's menu and under **Settings → Apps → ProCam**.
 | **HDR** | Merged burst for every photo (on by default) |
 | **Moon** | Shown in dark scenes; turns night mode on for the next shots |
 | **1x / 2x** | Zoom presets; 2x is a super-resolved crop, not a blurry upscale |
-| **⋯ menu** | Timer, aspect ratio (4:3 / 16:9), RAW files, grid, advanced options |
+| **⋯ menu** | Timer, aspect ratio (4:3 / 16:9), RAW files, grid, Lens fix, advanced options |
 | **Tap** | Focus and brightness at that point; drag the sun to adjust |
 | **QR chip** | Shown under a QR code; opens its link (or shows its text) |
 | **Document outline** | Shown around a page with the camera pointing down; a tap saves just the page, straightened |
@@ -135,7 +140,8 @@ Settings live in the app's menu and under **Settings → Apps → ProCam**.
    the 2x zoom.
 6. **Finish.** Highlight reconstruction, lens shading, demosaic, colour,
    exposure fusion and sharpening produce the final JPEG. Night mode lifts the
-   shadows further.
+   shadows further. With Lens fix on, the lens distortion is corrected last,
+   before the crop to the photo's shape.
 
 Rendering runs in the background at low priority, up to three photos queued.
 Methods follow Hasinoff et al. 2016 (HDR+), Wronski et al. 2019
@@ -217,7 +223,7 @@ pre-releases.
 | `sfos-camera2-bridge/` | Android Camera2 bridge (libhybris) and the Sailfish helper tools |
 | `settings/` | Page under Settings → Apps → ProCam |
 | `tests/` | Host tests (C++ and Node.js) |
-| `tools/` | Lens shading calibration, RAISR training, icon generator |
+| `tools/` | Lens shading and lens distortion calibration, RAISR training, icon generator |
 | `rpm/procam.spec` | Package definition |
 
 ## Credits

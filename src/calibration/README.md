@@ -146,3 +146,19 @@ Retrain from a folder of sharp photos with the host tool in `tools/raisr`:
 A file with the same name in the `lens-shading/` device-profiles directory
 overrides the bundled one. The bundled filters were trained on three ProCam
 photos from the Jolla Phone 2 and are a starting point.
+
+## Lens distortion profiles
+
+The `lens_distortion_<model-slug>_camera<ID>.json` files here are of another
+kind: each is the measured lens distortion of one camera, with which the
+viewfinder and the photos are drawn as a distortion-free lens would (Lens fix
+in the ⋯ menu; `src/lenscorrection.cpp`). The model slug is the same
+as above. A file in `~/.local/share/com.procam/procam/device-profiles/lens-distortion/`
+on the device wins over the one bundled here. How they are made, with
+`tools/calibration/generate_lens_distortion.py`, and how ProCam uses them:
+[tools/calibration/lens-distortion/README.md](../../tools/calibration/lens-distortion/README.md).
+
+A profile may also hold `video_stabilization_crop`: how much more the
+camera crops its video frames with stabilization on, measured with the
+script's `--stabilization-crop`. Without it, videos recorded with
+stabilization on are not corrected.

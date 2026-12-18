@@ -1,6 +1,7 @@
 #ifndef CAMERA2PREVIEW_H
 #define CAMERA2PREVIEW_H
 
+#include "lensdist.h"
 #include "previewanalysis.h"
 #include "scenescan.h"
 
@@ -86,6 +87,12 @@ class Camera2Preview : public QQuickItem
     // fill crops it).
     Q_PROPERTY(QRectF contentRect READ contentRect NOTIFY contentRectChanged)
     Q_PROPERTY(QString errorString READ errorString NOTIFY errorStringChanged)
+    // Lens distortion correction (LensCorrection): the viewfinder drawn as a
+    // distortion-free lens would show it, the taps and the overlays mapped
+    // to match, and the camera's own JPEGs corrected. Available when this
+    // phone has a lens profile for the open camera.
+    Q_PROPERTY(bool lensCorrection READ lensCorrection WRITE setLensCorrection NOTIFY lensCorrectionChanged)
+    Q_PROPERTY(bool lensCorrectionAvailable READ lensCorrectionAvailable NOTIFY lensCorrectionAvailableChanged)
     // Video mode: a valid videoSize puts the encoder in the preview session
     // (no still streams); startRecording()/stopRecording() then record from
     // it without restarting the viewfinder.
@@ -189,6 +196,9 @@ public:
     void setFill(bool fill);
     QString photoAspect() const;
     void setPhotoAspect(const QString &aspect);
+    bool lensCorrection() const { return m_lensCorrection; }
+    void setLensCorrection(bool enabled);
+    bool lensCorrectionAvailable() const { return m_lensModel.ok; }
     QString capturedAspect() const;
 
     qreal zoom() const;
@@ -348,6 +358,27 @@ protected:
 
 private:
     bool frameGeometry(const QSizeF &imageSize, QRectF *drawRect, QRectF *sourceRect) const;
+    // The lens profile of the open camera (bound to its active array, when
+    // the helper said it), or none.
+    void loadLensProfile();
+    // The crop beyond the zoom of the frames being corrected: a stabilised
+    // video session's margin, else 1.
+    qreal lensVideoCrop() const;
+    // The correction of the preview frames now shown (sensor orientation),
+    // or null when it is off or impossible. Cached; the render thread calls
+    // it while the GUI thread waits.
+    const ld_view_t *lensView() const;
+    // A point of the shown (corrected) frame -> where the lens drew it, and
+    // back; normalised frame coordinates (sensor orientation). Identity
+    // without the correction.
+    QPointF lensSource(const QPointF &corrected) const;
+    QPointF lensTarget(const QPointF &source) const;
+    // What a frame of `size` (sensor orientation) shows of the active
+    // array, through the camera's own zoom crop (m_frameZoom).
+    void lensFrameField(const QSize &size, double field[4]) const;
+    // rgbFrame(), lens-corrected when the viewfinder is (the instant
+    // thumbnail and the preview photo show what the viewfinder showed).
+    QImage correctedRgbFrame() const;
     // Normalised frame (sensor orientation) point to item coordinates, the
     // inverse of mapToSensor().
     QPointF mapFromFrame(const QPointF &point) const;
@@ -379,6 +410,8 @@ signals:
     void mirrorChanged();
     void fillChanged();
     void photoAspectChanged();
+    void lensCorrectionChanged();
+    void lensCorrectionAvailableChanged();
     void capturedAspectChanged();
     void zoomChanged();
     void focusModeChanged();
@@ -580,6 +613,26 @@ private:
     bool m_restoreExposureOnlySettingsAfterCapture = false;
     QTimer m_captureTimer;
     QProcess *m_process = nullptr;
+    bool m_lensCorrection = false;
+    // The running video session corrects its recordings (the bridge's
+    // "video-stream ... lens=1").
+    bool m_videoLensActive = false;
+    // The crop the camera adds to its zoom in that session: stabilization's
+    // margin when it is on (m_lensStabilizationCrop), else 1.
+    qreal m_videoLensCrop = 1.0;
+    // The open camera's lens model (ok: loaded), bound to m_activeArray
+    // (empty: the profile's own frame), and the cached view of the frames;
+    // with its profile's video_stabilization_crop (0: not measured).
+    ld_model_t m_lensModel = ld_model_t();
+    double m_lensStabilizationCrop = 0.0;
+    QSize m_activeArray;
+    QString m_lensModelCamera;
+    mutable ld_view_t m_lensView = ld_view_t();
+    mutable bool m_lensViewOk = false;
+    mutable QSize m_lensViewSize;
+    mutable qreal m_lensViewZoom = 0;
+    mutable quint64 m_lensViewGen = 0;
+    quint64 m_lensGen = 1;
     QSize m_videoSize;
     int m_videoFrameRate = 30;
     int m_videoPlaybackFrameRate = 0;

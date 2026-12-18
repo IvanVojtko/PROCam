@@ -9,6 +9,8 @@
 #include <QRectF>
 #include <QSGGeometryNode>
 
+#include "lensdist.h"
+
 class PreviewTexture;
 class PreviewMaterial;
 class PreviewYuvMaterial;
@@ -31,8 +33,12 @@ public:
     void setYuvFrame(const QByteArray &planes, const QSize &size);
     // drawRect: item coordinates. sourceRect: the shown part of the frame
     // in display orientation (frame rotated clockwise by `orientation`, then
-    // mirrored horizontally), normalised to 0..1.
-    void setPlacement(const QRectF &drawRect, const QRectF &sourceRect, int orientation, bool mirror);
+    // mirrored horizontally), normalised to 0..1. lens: the lens distortion
+    // correction of the frame (sensor orientation), or null; with it the
+    // frame is drawn as a grid of 32 x 24 cells whose texture coordinates
+    // are where the lens drew each point, so the GPU corrects it.
+    void setPlacement(const QRectF &drawRect, const QRectF &sourceRect, int orientation, bool mirror,
+                      const ld_view_t *lens = nullptr);
 
 private:
     QSGGeometry m_geometry;

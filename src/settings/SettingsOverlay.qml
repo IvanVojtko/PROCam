@@ -1209,6 +1209,7 @@ PinchArea {
                     if (Settings.camera2VideoFrameRates(viewfinder.cameraId, "").length > 1)
                         keys.push("frameRate")
                     keys.push("codec", "bitrate", "grid")
+                    if (lensFixAvailable) keys.push("lensFix")
                     return keys
                 }
                 if (camera2Still) {
@@ -1228,8 +1229,13 @@ PinchArea {
                 if (rawFilesAvailable) keys.push("rawSave")
                 keys.push("advanced")
                 keys.push("grid")
+                if (lensFixAvailable) keys.push("lensFix")
                 return keys
             }
+
+            // Lens fix: offered for a camera this phone has a lens profile for.
+            readonly property bool lensFixAvailable: !!captureView.camera2Viewfinder
+                                                     && captureView.camera2Viewfinder.lensCorrectionAvailable === true
 
             // Cameras without RAW (YUV bursts) have no RAW files to keep.
             readonly property bool rawFilesAvailable: Settings.camera2BurstFormat(Settings.deviceId) !== "yuv"
@@ -1277,6 +1283,7 @@ PinchArea {
                 keys.push("wb")
                 keys.push("tint")
                 keys.push("grid")
+                if (lensFixAvailable) keys.push("lensFix")
                 return keys
             }
 
@@ -1293,6 +1300,7 @@ PinchArea {
                 keys.push("bracket")
                 keys.push("rawExposure")
                 keys.push("grid")
+                if (lensFixAvailable) keys.push("lensFix")
                 return keys
             }
 
@@ -1327,6 +1335,7 @@ PinchArea {
                 case "rawExposure": return rawExposureSettingComponent
                 case "wb": return whiteBalanceSettingComponent
                 case "tint": return tintSettingComponent
+                case "lensFix": return lensFixSettingComponent
                 default: return gridSettingComponent
                 }
             }
@@ -1559,6 +1568,26 @@ PinchArea {
                         value: modelData
                         icon: Settings.viewfinderGridIcon(modelData)
                     }
+                }
+            }
+
+            Component {
+                id: lensFixSettingComponent
+                TextSettingMenu {
+                    width: grid.menuWidth
+                    title: Settings.lensCorrectionText
+                    //% "Lens fix"
+                    caption: qsTrId("procam-settings-lens-fix")
+                    header: upperHeader
+                    settings: Settings.global
+                    property: "lensCorrection"
+                    valueLabel: function(value) {
+                        //% "On"
+                        if (value) return qsTrId("procam-common-on")
+                        //% "Off"
+                        return qsTrId("procam-common-off")
+                    }
+                    model: [ false, true ]
                 }
             }
 

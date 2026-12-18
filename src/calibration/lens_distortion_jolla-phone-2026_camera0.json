@@ -1,0 +1,50 @@
+{
+  "format": "rawfish-ir lens distortion 1",
+  "_comment": "Lens distortion of one camera (OpenCV model, its matrix for the frame width x height, the camera's full frame). Written by tools/calibration/generate_lens_distortion.py (RAWfish-ir's scripts/lens-calibrate.py); read by src/lenscorrection.cpp (src/lensdist.h). See tools/calibration/lens-distortion/README.md.",
+  "make": "Jolla",
+  "model": "Jolla Phone (2026)",
+  "camera_id": "0",
+  "name": "std",
+  "width": 4096,
+  "height": 3072,
+  "fx": 3116.1337,
+  "fy": 3109.234,
+  "cx": 2043.8705,
+  "cy": 1510.4636,
+  "dist": [
+    -3.7206406,
+    27.316395,
+    -0.0016104366,
+    -0.00022779508,
+    0.0,
+    -3.844921,
+    27.625867,
+    0.0
+  ],
+  "video_stabilization_crop": 1.173,
+  "fit": {
+    "model": "rational k1,k2,k4,k5",
+    "rms_px": 2.4556,
+    "images": 17,
+    "corner_precision_px": 1.198,
+    "coverage_pct": 98,
+    "samples": [
+      {
+        "size": [
+          4096,
+          3072
+        ],
+        "images": 17,
+        "rms_px": 2.456
+      }
+    ],
+    "board": {
+      "squares": [
+        7,
+        10
+      ],
+      "square_mm": 23.0
+    }
+  },
+  "generated": "2026-12-17"
+}
