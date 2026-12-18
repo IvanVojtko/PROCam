@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: 2026 ProCam Contributors
+// SPDX-License-Identifier: BSD-3-Clause
+// Panorama mode's arithmetic: node tests/panorama.js (no Qt build).
+const assert = require('assert'), fs = require('fs'), vm = require('vm'), path = require('path');
+const base = path.join(__dirname, '../src/capture/');
+const math = {};
+vm.createContext(math);
+vm.runInContext(fs.readFileSync(base + 'PanoramaMath.js', 'utf8').replace(/^\.pragma library$/m, ''), math);
+const close = (a, b, t = 1e-6) => assert(Math.abs(a - b) < t, `${a} != ${b}`);
+const g = 9.81, rad = Math.PI / 180;
+
+// Level: upright is 0, turned clockwise (as its user sees it) is positive
+// roll (RAWfish-ir's sign), the camera tilted up is positive pitch.
+close(math.roll(0, g, 0), 0);
+close(math.pitch(0, g, 0), 0);
+close(math.roll(-g * Math.sin(10 * rad), g * Math.cos(10 * rad), 0), 10);
+close(math.pitch(0, g * Math.cos(5 * rad), -g * Math.sin(5 * rad)), 5);
+// Lying on its back (screen up), the camera looks straight down.
+close(math.pitch(0, 0, g), -90);
+
+// Turning right about the vertical: the gyroscope turns negatively about the
+// phone's y axis when upright, and the yaw rate must not care about a tilt.
+close(math.yawRate(0, -20, 0, 0, g, 0), 20);
+const t = 4 * rad;
+close(math.yawRate(0, -20 * Math.cos(t), 20 * Math.sin(t), 0, g * Math.cos(t), -g * Math.sin(t)), 20, 1e-9);
+close(math.yawRate(0, -20, 0, 0, 0, 0), 20); // no gravity reading yet
+
+// Angles wrap.
+close(math.wrap180(190), -170);
+close(math.wrap180(-190), 170);
+close(math.wrap180(540), 180);
+close(math.smoothAngle(170, -170, 0.5), 180);
+
+// Steps: a third of overlap.
+close(math.stepAngle(48, 1 / 3), 32);
+close(math.stepAngle(0, 1 / 3), 50 * 2 / 3); // unknown camera
+close(math.stepAngle(48, 2), 48 * 0.1);      // overlap limited to 90 %
+
+// Level: within the tolerance, else which way to turn.
+let l = math.level(2, -3, 5);
+assert(l.level && l.rotate === '' && l.tilt === '');
+l = math.level(8, 0, 5);
+assert(!l.level && l.rotate === 'ccw');
+l = math.level(-8, 0, 5);
+assert(!l.level && l.rotate === 'cw');
+l = math.level(0, 7, 5);
+assert(!l.level && l.tilt === 'down');
+l = math.level(0, -7, 5);
+assert(!l.level && l.tilt === 'up');
+assert(math.level(5, 5, 5).level);
+// Hysteresis: once level, still level a little past the limit; not level,
+// level again only within it.
+assert(math.level(6, 0, 5, true).level);
+assert(!math.level(6, 0, 5, false).level && math.level(6, 0, 5, false).rotate === 'ccw');
+assert(!math.level(7, 0, 5, true).level);
+assert(math.level(0, -6.4, 5, true).level);
+
+// Targets: either side of what is taken, until a full turn.
+let targets = math.targets(0, 0, 32, 48);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(targets)), { left: { index: -1, yaw: -32 }, right: { index: 1, yaw: 32 } });
+targets = math.targets(-2, 1, 32, 48);
+assert.strictEqual(targets.left.index, -3);
+assert.strictEqual(targets.right.yaw, 64);
+// 10 photos at 32 degrees cover 336 degrees; an eleventh would pass 355.
+assert(math.targets(-5, 4, 32, 48).left === null && math.targets(-5, 4, 32, 48).right === null);
+assert(math.targets(-4, 4, 32, 48).right !== null);
+
+// Aimed: the dot's centre within 3 degrees of the ring's, yaw and pitch
+// together (level is checked apart).
+assert(math.aimed(30, 0, 32));
+assert(!math.aimed(28.5, 0, 32));
+assert(math.aimed(32, -2.9, 32));
+assert(!math.aimed(30, 2.5, 32));
+assert(math.aimed(-179.5, 0, 180));
+
+// A target to the right shows right of centre, lower when looking up.
+let o = math.targetOffset(10, 2, 32, 20);
+close(o.x, 440);
+close(o.y, 40);
+o = math.targetOffset(0, 0, -32, 20);
+close(o.x, -640);
+
+// File names in the session folder.
+assert.strictEqual(math.frameName(0), 'frame_0.jpg');
+assert.strictEqual(math.frameName(-2), 'frame_l2.jpg');
+assert.strictEqual(math.frameName(3), 'frame_r3.jpg');
+
+// The session's QML takes the first photo straight ahead, then only at
+// targets, and keeps photos out of the gallery until stitched.
+const session = fs.readFileSync(base + 'PanoramaSession.qml', 'utf8');
+assert(session.includes('if (first) yaw = 0'));
+assert(session.includes('function ownsPath(path)'));
+const view = fs.readFileSync(base + 'CaptureView.qml', 'utf8');
+assert(view.includes('if (!panoramaFrame) captureView._publishPhoto(imageUrl, mimeType)'));
+assert(view.includes('_camera2HdrCapture: _camera2ViewfinderActive && !panorama.active'));
+// The camera roll (CaptureModel) lists panoramas and their rescued photos.
+const model = fs.readFileSync(path.join(__dirname, '../src/capturemodel.cpp'), 'utf8');
+const pattern = model.match(/QRegularExpression regex\("(.*)"\);/)[1].replace(/\\\\/g, '\\')
+    .replace('\\A', '^').replace('\\z', '$');
+const roll = new RegExp(pattern);
+for (const name of ['20261218_234456.jpg', '20261218_234456_001.jpg', 'ProCam_20261218_234456.heic',
+                    '20261218_234456_pano.jpg', '20261218_234456_pano.heic', '20261218_234456_pano_2.jpg'])
+    assert(roll.test(name), name);
+for (const name of ['frame_0.jpg', '.20261218_234456_pano.part.jpg', '20261218_234456_panorama.jpg'])
+    assert(!roll.test(name), name);
+console.log('panorama.js: all tests passed');

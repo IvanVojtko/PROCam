@@ -16,6 +16,7 @@
 #include "declarativecameraextensions.h"
 #include "declarativesettings.h"
 #include "cameraconfigs.h"
+#include "panoramastitcher.h"
 
 template <typename T> static QObject *singletonFactory(QQmlEngine *, QJSEngine *)
 {
@@ -67,6 +68,7 @@ public:
         qmlRegisterType<Camera2Preview>("com.procam.camera", 1, 0, "Camera2Preview");
         qmlRegisterType<DeclarativeCameraExtensions>("com.procam.camera", 1, 0, "CameraExtensions");
         qmlRegisterType<DeclarativeSettings>("com.procam.camera", 1, 0, "SettingsBase");
+        qmlRegisterType<PanoramaStitcher>("com.procam.camera", 1, 0, "PanoramaStitcher");
         qmlRegisterSingletonType<DeclarativeSettings>("com.procam.camera", 1, 0, "Settings", DeclarativeSettings::factory);
         qmlRegisterSingletonType<CameraConfigs>("com.procam.camera", 1, 0, "CameraConfigs", singletonFactory<CameraConfigs>);
     }

@@ -1787,6 +1787,27 @@ QString DeclarativeCameraExtensions::camera2LensFacing(const QString &cameraId)
     return facing.isEmpty() ? QStringLiteral("unknown") : facing;
 }
 
+QVariantMap DeclarativeCameraExtensions::camera2FieldOfView(const QString &cameraId)
+{
+    QVariantMap result;
+    if (m_camera2ProbeJson.isEmpty() && !loadCamera2Capabilities(cameraId))
+        return result;
+    const QJsonObject camera = camera2ProbeCamera(m_camera2ProbeJson, cameraId);
+    if (camera.value(QStringLiteral("id")).toString() != cameraId)
+        return result;
+    const QJsonObject lens = cameraLensObject(camera);
+    const double focal = lens.value(QStringLiteral("focal_length_mm")).toDouble();
+    const QJsonArray physical = lens.value(QStringLiteral("sensor_physical_size_mm")).toArray();
+    if (!(focal > 0) || physical.size() != 2)
+        return result;
+    const double a = physical.at(0).toDouble(), b = physical.at(1).toDouble();
+    if (!(a > 0) || !(b > 0))
+        return result;
+    result.insert(QStringLiteral("long"), 2.0 * std::atan(std::max(a, b) / (2.0 * focal)) * 180.0 / M_PI);
+    result.insert(QStringLiteral("short"), 2.0 * std::atan(std::min(a, b) / (2.0 * focal)) * 180.0 / M_PI);
+    return result;
+}
+
 QVariantMap DeclarativeCameraExtensions::camera2CameraRoles()
 {
     QVariantMap roles;

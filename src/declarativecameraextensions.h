@@ -85,6 +85,10 @@ public:
     Q_INVOKABLE QString camera2LensLabel(const QString &cameraId);
     // "front", "back", "external" or "unknown" (older bridge / HAL).
     Q_INVOKABLE QString camera2LensFacing(const QString &cameraId);
+    // The angles (degrees) the sensor's long and short sides span at zoom
+    // 1, from its focal length and physical size: { "long", "short" };
+    // empty when the camera does not report them.
+    Q_INVOKABLE QVariantMap camera2FieldOfView(const QString &cameraId);
     // Camera2 ids by role: {front, main, ultrawide, tele}; "" where there is
     // none. teleZoom: the telephoto's magnification over the main camera.
     Q_INVOKABLE QVariantMap camera2CameraRoles();

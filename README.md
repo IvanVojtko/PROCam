@@ -46,6 +46,11 @@ between frames.
 - **Front and ultra-wide cameras too.** They have no RAW output, so ProCam
   merges bursts of full-resolution YUV frames instead, with the camera's own
   smoothing switched off.
+- **Panorama.** The PANORAMA tab: take the first photo with the phone upright
+  and level, then turn left or right to the blue dots and each next photo is
+  taken by itself. Exposure and focus stay as the first photo had them; the
+  check mark stitches the photos in the background into one spherical
+  panorama, aligned on the photos themselves and evened out in brightness.
 - **4:3 or 16:9 photos**, and optional RAW (RAW16 + JSON) and DNG files next
   to each JPEG.
 - **A modern viewfinder.** Fullscreen preview, Photo/Video tabs (or swipe),

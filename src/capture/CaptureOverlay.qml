@@ -42,6 +42,7 @@ SettingsOverlay {
         maximumZoom: captureView._camera2PreviewActive
                      ? settingsOverlay.camera2MaximumZoom : camera.maximumDigitalZoom
         allowed: Settings.global.advancedMode && Settings.global.captureMode === "image"
+                 && !Settings.panorama
                  && captureView.effectiveActive && !captureView.captureBusy
                  && !captureTimer.running && !settingsOverlay._exposed
                  && !settingsOverlay._pinchActive
@@ -346,6 +347,8 @@ SettingsOverlay {
         // Watching only the latter left the red "record" dot on the button
         // for the whole recording.
         property bool canStopVideo: startRecordTimer.running || captureView.recording
+        // A panorama under way: the shutter completes it (a check mark).
+        readonly property bool panoramaDone: captureView.panorama.active && captureView.panorama.started
 
         z: settingsOverlay.inButtonLayout ? 1 : 0
         size: Theme.iconSizeMedium
@@ -372,8 +375,12 @@ SettingsOverlay {
         onCanceled: camera.unlockAutoFocus()
 
         icon {
+            visible: !captureButton.panoramaDone
             opacity: {
                 if (captureTimer.running) {
+                    return Theme.opacityLow
+                } else if (captureView.panorama.active && !captureView.panorama.level) {
+                    // Panorama: not upright and level, no photo.
                     return Theme.opacityLow
                 } else if (captureButton.pressed) {
                     return Theme.opacityHigh
@@ -389,6 +396,26 @@ SettingsOverlay {
                     : (camera.captureMode == Camera.CaptureVideo
                        ? "image://theme/icon-camera-video-shutter-on"
                        : "image://theme/icon-camera-shutter")
+        }
+
+        // Panorama: complete (stitch what was taken).
+        Rectangle {
+            anchors.centerIn: parent
+            width: Theme.itemSizeLarge
+            height: width
+            radius: width / 2
+            visible: captureButton.panoramaDone
+            color: Theme.rgba("black", captureButton.pressed ? 0.6 : 0.35)
+            border.width: Math.max(2, Math.round(Theme.paddingSmall / 2))
+            border.color: Theme.lightPrimaryColor
+
+            Image {
+                anchors.centerIn: parent
+                width: Theme.iconSizeMedium
+                height: width
+                sourceSize: Qt.size(width, height)
+                source: "panorama-done.svg"
+            }
         }
 
         // Recording: a red ring pulses around the stop button, in step with
@@ -430,6 +457,16 @@ SettingsOverlay {
                 NumberAnimation { easing.type: Easing.InOutQuad; duration: 150 }
             }
         }
+    }
+
+    // Panorama mode's guides: the aiming ring, the dots to turn to, how to
+    // hold the phone.
+    PanoramaOverlay {
+        anchors.fill: parent
+        z: 5
+        session: captureView.panorama
+        viewfinder: captureView.camera2Viewfinder
+        visible: captureView.panorama.active && !settingsOverlay._exposed
     }
 
     BusyIndicator {

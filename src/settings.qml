@@ -34,6 +34,9 @@ SettingsBase {
     // Night mode: offered (moon in the top bar) when the scene is too dark,
     // switched on by the user; not remembered across restarts.
     property bool nightMode: false
+    // Panorama mode (the PANORAMA tab): photo mode taking a panorama
+    // (capture/PanoramaSession.qml); not remembered across restarts.
+    property bool panorama: false
     // Video torch (the flash lit while filming), from the top bar's torch
     // chip; off again when leaving video or switching cameras.
     property bool torch: false

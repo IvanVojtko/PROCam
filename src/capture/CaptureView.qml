@@ -29,6 +29,35 @@ FocusScope {
         active: captureView.effectiveActive && captureView._camera2ViewfinderActive
         busy: captureView.captureBusy
         tapEv: captureView.tapExposureEv
+        // A panorama keeps its first photo's exposure.
+        isoLock: panorama.lockedIso > 0 ? panorama.lockedIso
+                                         : Settings.global.advancedMode ? Settings.mode.rawCaptureIso : 0
+        timeLock: panorama.lockedTimeNs > 0 ? panorama.lockedTimeNs
+                                             : Settings.global.advancedMode ? Number(Settings.mode.rawCaptureShutterNs) : 0
+    }
+
+    // Panorama mode: its photos, sensors and stitching.
+    property alias panorama: panorama
+    property alias cameraExtensions: extensions
+    PanoramaSession {
+        id: panorama
+        captureView: captureView
+        onFailed: camera2CaptureErrorNotification.publishMessage(message)
+    }
+    // A panorama's focus stays where its first photo had it.
+    property bool _panoramaFocusHeld
+    function _holdPanoramaFocus(hold) {
+        if (hold === _panoramaFocusHeld || !camera2Viewfinder) return
+        _panoramaFocusHeld = hold
+        if (hold) {
+            // The tap focus must not expire into continuous focus
+            // (focus-reset would drop the hold).
+            focusTimer.stop()
+            camera2Viewfinder.holdFocus()
+        } else {
+            camera2Viewfinder.releaseFocusHold()
+            _resetFocus()
+        }
     }
 
     property bool active
@@ -68,6 +97,7 @@ FocusScope {
                                         || camera.focus.focusMode == Camera.FocusAuto
                                         || camera.focus.focusMode == Camera.FocusContinuous)
                                        && camera.captureMode != Camera.CaptureVideo
+                                       && !panorama.started
 
     // not bound to focusTimer.running, restarting timer shouldn't exit tap focus mode temporarily and lose focus state
     property bool tapFocusActive
@@ -158,7 +188,7 @@ FocusScope {
     // Instant gallery thumbnail of the newest shot while it is processed.
     property url pendingThumbnail
     readonly property bool processing: _camera2FeedbackGiven || _camera2BracketMerging
-                                       || extensions.pendingRenders > 0
+                                       || extensions.pendingRenders > 0 || panorama.stitching > 0
     onCaptureBusyChanged: {
         if (!captureBusy && _captureQueued) {
             _captureQueued = false
@@ -291,7 +321,7 @@ FocusScope {
     }
     // HDR is a global switch: every photo is a merged RAW16 burst, in both
     // formats. Night mode is a burst too, of long frames.
-    readonly property bool _camera2HdrCapture: _camera2ViewfinderActive
+    readonly property bool _camera2HdrCapture: _camera2ViewfinderActive && !panorama.active
                                                && (Settings.global.hdrBurst || Settings.nightMode)
                                                && Settings.camera2BurstSupported(Settings.deviceId)
                                                && _burstFailedCameras.indexOf("|" + _camera2ResolvedCameraId + "|") < 0
@@ -309,6 +339,7 @@ FocusScope {
     readonly property string _camera2FlashMode: !Settings.camera2FlashSupported(Settings.deviceId) ? "off"
                                                 : _camera2VideoActive ? (Settings.torch ? "torch" : "off")
                                                 : _camera2FlashTorchBurst ? "torch"
+                                                : panorama.active ? "off"
                                                 : _camera2ViewfinderActive && !Settings.nightMode
                                                   ? Settings.global.camera2Flash : "off"
     // The photo being taken fires the flash (decided at the shutter press).
@@ -591,7 +622,7 @@ FocusScope {
     }
 
     function _camera2BracketSteps() {
-        if (Settings.mode.camera2CaptureFormat === "jpeg") return []
+        if (Settings.mode.camera2CaptureFormat === "jpeg" || panorama.active) return []
         switch (Settings.mode.rawCaptureBracket) {
         case "ev3": return [ 0, -6 ]
         case "ev2": return [ 0, -4 ]
@@ -627,6 +658,7 @@ FocusScope {
         id: camera2ThumbnailTimer
         interval: 50
         onTriggered: {
+            if (panorama.started) return
             if (camera2Viewfinder && typeof camera2Viewfinder.saveThumbnail === "function") {
                 var thumbnail = camera2Viewfinder.saveThumbnail(captureView._camera2CaptureRotation())
                 if (thumbnail) captureView.pendingThumbnail = thumbnail
@@ -644,6 +676,7 @@ FocusScope {
         // YUV burst frames (cameras without RAW) are never kept.
         return (Settings.global.advancedMode && Settings.mode.camera2CaptureFormat === "jpeg")
                 || Settings.camera2BurstFormat(Settings.deviceId) === "yuv"
+                || panorama.active
                 ? "none" : Settings.global.rawCaptureSaveFormat
     }
 
@@ -926,6 +959,13 @@ FocusScope {
         // avoid duplicate capture if volume key and some other key trigger (e.g. shutter)
         captureOnVolumeRelease = false
         _recoverStaleCamera2CaptureState()
+
+        // The first photo of a panorama, or once begun, complete it (the
+        // others are taken when the phone is turned to a dot).
+        if (panorama.active) {
+            panorama.shutter()
+            return
+        }
 
         if (captureTimer.running) {
             captureTimer.reset()
@@ -1423,7 +1463,10 @@ FocusScope {
                 return
             }
 
-            captureView._publishPhoto(imageUrl, mimeType)
+            // A panorama's photo stays in its session until the panorama is
+            // stitched.
+            var panoramaFrame = panorama.ownsPath(path)
+            if (!panoramaFrame) captureView._publishPhoto(imageUrl, mimeType)
             captureView._camera2BracketQueue = []
             captureView._camera2BracketCapturedPaths = []
             captureView._camera2BracketIndex = 0
@@ -1435,7 +1478,11 @@ FocusScope {
             if (captureView._camera2ViewfinderActive) {
                 window.camera2CaptureBusy = false
             }
-            captureView.captured()
+            if (panoramaFrame) {
+                panorama.frameSaved(path)
+            } else {
+                captureView.captured()
+            }
             captureView._clearPendingThumbnailIfIdle()
         }
 
@@ -1505,6 +1552,7 @@ FocusScope {
             captureView._hideCaptureSnapshot()
             camera2CaptureWatchdog.stop()
             captureView._clearPendingThumbnailIfIdle()
+            panorama.frameFailed()
         }
 
         function _startColdCamera2JpegCapture() {
@@ -1898,7 +1946,9 @@ FocusScope {
                 }
                 captureView._camera2BracketQueue = bracketSteps
                 captureView._camera2BracketIndex = 0
-                captureView._camera2BracketBasePath = Settings.photoCapturePath('jpg')
+                // A panorama's photos are kept in its session folder.
+                captureView._camera2BracketBasePath = panorama.capturing ? panorama._pendingPath
+                                                                         : Settings.photoCapturePath('jpg')
                 // Every photo: a document's corners, or none.
                 extensions.setDocumentCapture(captureView._camera2BracketBasePath,
                                               captureView._pendingDocumentCorners || [],
