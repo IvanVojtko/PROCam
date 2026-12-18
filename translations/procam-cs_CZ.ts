@@ -732,6 +732,21 @@
             <source>Speed</source>
             <translation>Rychlost</translation>
         </message>
+        <message id="procam-settings-lens-fix">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1580" />
+            <source>Lens fix</source>
+            <translation>Oprava objektivu</translation>
+        </message>
+        <message id="procam-lens-fix-on">
+            <location filename="../src/settings.qml" line="1358" />
+            <source>Lens fix on: straight lines</source>
+            <translation>Oprava zkreslení objektivu zapnuta</translation>
+        </message>
+        <message id="procam-lens-fix-off">
+            <location filename="../src/settings.qml" line="1361" />
+            <source>Lens fix off</source>
+            <translation>Oprava zkreslení objektivu fotoaparátu vypnuta</translation>
+        </message>
         <message id="procam-settings-rotate">
             <location filename="../src/settings/SettingsOverlay.qml" line="1598" />
             <source>Rotate</source>
