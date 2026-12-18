@@ -338,6 +338,11 @@ static void *lens_thread(void *opaque)
         eglMakeCurrent(lens->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (lens->surface != EGL_NO_SURFACE) eglDestroySurface(lens->display, lens->surface);
         if (lens->context != EGL_NO_CONTEXT) eglDestroyContext(lens->display, lens->context);
+        /* The helper's only EGL user: a display left initialised is torn
+         * down by the driver's unload callback at exit, which crashed the
+         * helper (SIGSEGV) after some recordings. A later stage of the
+         * same session initialises it again. */
+        eglTerminate(lens->display);
         eglReleaseThread();
     }
     return NULL;

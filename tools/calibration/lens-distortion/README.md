@@ -121,7 +121,11 @@ is the plain one enlarged around its centre, nothing else (they agree within
 0.3 to 0.9 px after a plain scaling, as far out as features matched; no
 turn, no warp), by
 1.173 (main camera), 1.188 (selfie) and 1.162 (wide), the same at 720p and
-1080p within 0.01, and for the viewfinder's frames. The camera's results
+1080p within 0.01, and for the viewfinder's frames. The main camera measured
+again on 18 December 2026 (1080p, a dim room, ISO 1600) gave 1.200, for the
+recording and the viewfinder alike: the profile now has that. Why the two
+differ is not known (the light, or the stabilizer's margin changing
+between sessions). The camera's results
 report the whole frame all the while. Corrected as if it showed the whole
 frame, a stabilized wide video is off, by the model, by under 1 px in its
 middle, about 8 px (1080p) at 70 to 90 % of the way to the corners, and

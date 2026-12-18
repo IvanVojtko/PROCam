@@ -21,7 +21,7 @@
     27.625867,
     0.0
   ],
-  "video_stabilization_crop": 1.173,
+  "video_stabilization_crop": 1.2,
   "fit": {
     "model": "rational k1,k2,k4,k5",
     "rms_px": 2.4556,
