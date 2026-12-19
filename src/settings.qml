@@ -188,6 +188,9 @@ SettingsBase {
         // HDR: every photo is a merged RAW burst rendered to JPEG, in both
         // capture formats and both modes.
         property bool hdrBurst: true
+        // Panorama mode's overlap between neighbouring photos: "1/3", "1/2"
+        // or "2/3" (the overlap button, capture/PanoramaMath.js).
+        property string panoramaOverlap: "1/3"
         // Video from ProCam's own recorder (the Camera2 viewfinder session);
         // off falls back to gst-droid.
         property bool camera2Video: true

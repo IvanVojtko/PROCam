@@ -8,15 +8,42 @@
 // clockwise (as its user sees it). Tested by tests/panorama.js.
 .pragma library
 
-// The share of each photo its neighbour sees again. A third is plenty for
-// open landscapes; nearby subjects (rooms) want more. To be tuned on the
-// phone.
-var Overlap = 1 / 3
-// The phone must be upright and level within this (degrees) to shoot...
+// The share of each photo its neighbour sees again, chosen with the overlap
+// button (Settings.global.panoramaOverlap holds its label). A third is plenty
+// for open landscapes; nearby subjects (rooms) shift between photos and
+// want more for seams that do not show.
+var Overlaps = [ { "label": "1/3", "value": 1 / 3 },
+                 { "label": "1/2", "value": 1 / 2 },
+                 { "label": "2/3", "value": 2 / 3 } ]
+var Overlap = Overlaps[0].value
+
+function _overlapIndex(label)
+{
+    for (var i = 0; i < Overlaps.length; ++i) {
+        if (Overlaps[i].label === label) return i
+    }
+    return 0 // anything unknown is the default third
+}
+
+// An overlap button label as shown, and its share.
+function overlapLabel(label) { return Overlaps[_overlapIndex(label)].label }
+function overlapValue(label) { return Overlaps[_overlapIndex(label)].value }
+
+// The overlap after label, as the button cycles: 1/3, 1/2, 2/3, 1/3...
+function nextOverlap(label)
+{
+    return Overlaps[(_overlapIndex(label) + 1) % Overlaps.length].label
+}
+// The phone must be upright within this (roll, degrees) to shoot...
 var LevelTolerance = 5
-// ...and once level, counts as level until this much further off, so a
-// hand near the limit does not flicker between level and not.
-var LevelHysteresis = 1.5
+// ...and the camera level within this (pitch): tighter, as the dots are on
+// the horizon, so a first photo taken tilted makes for a long pull back up
+// to the next ones...
+var PitchTolerance = 2.5
+// ...and once level, counts as level until this share of the tolerance
+// further off, so a hand near the limit does not flicker between level and
+// not (1.5 degrees of roll, 0.75 of pitch).
+var LevelHysteresis = 0.3
 // A target is reached with the dot's centre within this many degrees of
 // the ring's (yaw and pitch together); the ring is drawn so that this is
 // the dot lying wholly inside it. The stitcher aligns the photos on their
@@ -84,16 +111,18 @@ function stepAngle(fieldShort, overlap)
 // Whether the phone is held upright and level, and if not, which way to
 // turn it: rotate "cw"/"ccw" (roll), tilt "up"/"down" (pitch). wasLevel:
 // the previous answer; a level phone stays level up to LevelHysteresis
-// further.
-function level(rollDegrees, pitchDegrees, tolerance, wasLevel)
+// further. rollTolerance and pitchTolerance default to LevelTolerance and
+// PitchTolerance.
+function level(rollDegrees, pitchDegrees, wasLevel, rollTolerance, pitchTolerance)
 {
-    var t = tolerance > 0 ? tolerance : LevelTolerance
-    var limit = wasLevel ? t + LevelHysteresis : t
-    var isLevel = Math.abs(rollDegrees) <= limit && Math.abs(pitchDegrees) <= limit
+    var r = rollTolerance > 0 ? rollTolerance : LevelTolerance
+    var p = pitchTolerance > 0 ? pitchTolerance : PitchTolerance
+    var grow = wasLevel ? 1 + LevelHysteresis : 1
+    var isLevel = Math.abs(rollDegrees) <= r * grow && Math.abs(pitchDegrees) <= p * grow
     return {
         "level": isLevel,
-        "rotate": isLevel ? "" : rollDegrees > t ? "ccw" : rollDegrees < -t ? "cw" : "",
-        "tilt": isLevel ? "" : pitchDegrees > t ? "down" : pitchDegrees < -t ? "up" : ""
+        "rotate": isLevel ? "" : rollDegrees > r ? "ccw" : rollDegrees < -r ? "cw" : "",
+        "tilt": isLevel ? "" : pitchDegrees > p ? "down" : pitchDegrees < -p ? "up" : ""
     }
 }
 

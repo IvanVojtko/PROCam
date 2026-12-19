@@ -48,7 +48,11 @@ Item {
         var f = Settings.camera2Capabilities.camera2FieldOfView(Settings.deviceId)
         return f && f["short"] > 0 && f["long"] > 0 ? f : PanoramaMath.DefaultFieldOfView
     }
-    readonly property real step: PanoramaMath.stepAngle(fieldOfView["short"], PanoramaMath.Overlap)
+    // The overlap button is disabled once begun: the targets are whole steps
+    // from the first photo.
+    readonly property string overlapLabel: PanoramaMath.overlapLabel(Settings.global.panoramaOverlap)
+    readonly property real overlap: PanoramaMath.overlapValue(overlapLabel)
+    readonly property real step: PanoramaMath.stepAngle(fieldOfView["short"], overlap)
 
     // --- The panorama being taken.
     property string sessionDirectory
@@ -109,7 +113,8 @@ Item {
         _reset()
         if (taken.length >= 2) {
             var target = captureView._capturePathWithSuffix(Settings.photoCapturePath("jpg"), "_pano")
-            captureView.cameraExtensions.logCaptureEvent("panorama stitch photos=" + taken.length + " target=" + target)
+            captureView.cameraExtensions.logCaptureEvent("panorama stitch photos=" + taken.length
+                                                   + " overlap=" + overlapLabel + " target=" + target)
             if (!stitcher.stitch(taken, directory, target, Settings.photoJpegQuality(), fieldOfView["long"],
                                  Settings.global.keepBurstFrames)) {
                 //% "Could not start the panorama"
@@ -269,8 +274,7 @@ Item {
             session._az += a * (reading.z - session._az)
             session.roll = PanoramaMath.roll(session._ax, session._ay, session._az)
             session.pitch = PanoramaMath.pitch(session._ax, session._ay, session._az)
-            var state = PanoramaMath.level(session.roll, session.pitch, PanoramaMath.LevelTolerance,
-                                           session.level)
+            var state = PanoramaMath.level(session.roll, session.pitch, session.level)
             if (state.level !== session.levelState.level || state.rotate !== session.levelState.rotate
                     || state.tilt !== session.levelState.tilt)
                 session.levelState = state

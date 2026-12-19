@@ -36,24 +36,44 @@ close(math.stepAngle(48, 1 / 3), 32);
 close(math.stepAngle(0, 1 / 3), 50 * 2 / 3); // unknown camera
 close(math.stepAngle(48, 2), 48 * 0.1);      // overlap limited to 90 %
 
+// The overlap button: 1/3 (default), 1/2, 2/3, round again.
+close(math.overlapValue('1/3'), 1 / 3);
+close(math.overlapValue('1/2'), 1 / 2);
+close(math.overlapValue('2/3'), 2 / 3);
+close(math.overlapValue('bogus'), 1 / 3);
+assert.strictEqual(math.overlapLabel(''), '1/3');
+assert.strictEqual(math.nextOverlap('1/3'), '1/2');
+assert.strictEqual(math.nextOverlap('1/2'), '2/3');
+assert.strictEqual(math.nextOverlap('2/3'), '1/3');
+assert.strictEqual(math.nextOverlap('bogus'), '1/2');
+close(math.stepAngle(48, math.overlapValue('2/3')), 16);
+
 // Level: within the tolerance, else which way to turn.
-let l = math.level(2, -3, 5);
+let l = math.level(2, -2, false);
 assert(l.level && l.rotate === '' && l.tilt === '');
-l = math.level(8, 0, 5);
+l = math.level(8, 0, false);
 assert(!l.level && l.rotate === 'ccw');
-l = math.level(-8, 0, 5);
+l = math.level(-8, 0, false);
 assert(!l.level && l.rotate === 'cw');
-l = math.level(0, 7, 5);
+l = math.level(0, 7, false);
 assert(!l.level && l.tilt === 'down');
-l = math.level(0, -7, 5);
+l = math.level(0, -7, false);
 assert(!l.level && l.tilt === 'up');
-assert(math.level(5, 5, 5).level);
-// Hysteresis: once level, still level a little past the limit; not level,
-// level again only within it.
-assert(math.level(6, 0, 5, true).level);
-assert(!math.level(6, 0, 5, false).level && math.level(6, 0, 5, false).rotate === 'ccw');
-assert(!math.level(7, 0, 5, true).level);
-assert(math.level(0, -6.4, 5, true).level);
+assert(math.level(5, 2.5, false).level);
+// Pitch is held tighter than roll: 2.5 degrees against 5.
+l = math.level(0, -3, false);
+assert(!l.level && l.tilt === 'up' && l.rotate === '');
+assert(math.level(4, 0, false).level);
+// Hysteresis: once level, still level a little past the limit (30 %: 1.5
+// degrees of roll, 0.75 of pitch); not level, level again only within it.
+assert(math.level(6, 0, true).level);
+assert(!math.level(6, 0, false).level && math.level(6, 0, false).rotate === 'ccw');
+assert(!math.level(7, 0, true).level);
+assert(math.level(0, -3.2, true).level);
+assert(!math.level(0, -3.4, true).level);
+assert(!math.level(0, -3.2, false).level);
+// Explicit tolerances.
+assert(math.level(0, 4, false, 5, 5).level);
 
 // Targets: either side of what is taken, until a full turn.
 let targets = math.targets(0, 0, 32, 48);

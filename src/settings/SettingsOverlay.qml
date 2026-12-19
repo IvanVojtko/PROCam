@@ -10,6 +10,7 @@ import com.procam.camera 1.0
 import Nemo.Configuration 1.0
 import "../capture"
 import "../capture/WifiQr.js" as WifiQr
+import "../capture/PanoramaMath.js" as PanoramaMath
 
 PinchArea {
     id: overlay
@@ -394,28 +395,65 @@ PinchArea {
                         onSwitched: captureView.resetZoom()
                     }
 
-                    // Panorama: throw away the photos taken so far.
-                    MouseArea {
-                        id: panoramaCancel
+                    // Panorama: the overlap between neighbouring photos where
+                    // the ultra-wide button is in photo mode (fixed once the
+                    // first photo is taken), and below it, once begun, the
+                    // button throwing away the photos taken so far.
+                    Column {
+                        id: panoramaButtons
+
+                        readonly property real buttonSize: cameraSwitchButtons.buttonSize
 
                         anchors.centerIn: parent
-                        width: Math.min(Theme.itemSizeSmall, parent.width, parent.height)
-                        height: width
-                        visible: overlay.panoramaMode && overlay.panoramaStarted
-                        onClicked: captureView.panorama.cancel()
+                        spacing: cameraSwitchButtons.spacing
+                        visible: overlay.panoramaMode
 
-                        Rectangle {
-                            anchors.fill: parent
-                            radius: width / 2
-                            color: Theme.rgba("black", panoramaCancel.pressed ? 0.6 : 0.4)
+                        MouseArea {
+                            id: panoramaOverlap
+
+                            width: panoramaButtons.buttonSize
+                            height: width
+                            enabled: !overlay.panoramaStarted && !!captureView && !captureView.captureBusy
+                            opacity: enabled ? 1.0 : Theme.opacityLow
+                            onClicked: Settings.global.panoramaOverlap
+                                       = PanoramaMath.nextOverlap(Settings.global.panoramaOverlap)
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: width / 2
+                                color: Theme.rgba("black", panoramaOverlap.pressed ? 0.6 : 0.4)
+                            }
+
+                            Label {
+                                anchors.centerIn: parent
+                                text: PanoramaMath.overlapLabel(Settings.global.panoramaOverlap)
+                                font.pixelSize: Theme.fontSizeSmall
+                                color: panoramaOverlap.pressed ? Theme.highlightColor : Theme.lightPrimaryColor
+                            }
                         }
 
-                        Image {
-                            anchors.centerIn: parent
-                            width: Theme.iconSizeSmallPlus
+                        MouseArea {
+                            id: panoramaCancel
+
+                            width: panoramaButtons.buttonSize
                             height: width
-                            sourceSize: Qt.size(width, height)
-                            source: "../capture/panorama-cancel.svg"
+                            enabled: overlay.panoramaStarted
+                            opacity: enabled ? 1.0 : 0.0
+                            onClicked: captureView.panorama.cancel()
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: width / 2
+                                color: Theme.rgba("black", panoramaCancel.pressed ? 0.6 : 0.4)
+                            }
+
+                            Image {
+                                anchors.centerIn: parent
+                                width: Theme.iconSizeSmallPlus
+                                height: width
+                                sourceSize: Qt.size(width, height)
+                                source: "../capture/panorama-cancel.svg"
+                            }
                         }
                     }
                 }
