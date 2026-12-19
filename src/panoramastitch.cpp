@@ -56,7 +56,7 @@ Mat3 rotation(const Pose &p)
     return multiply(multiply(ry, rx), rz);
 }
 
-Vec3 apply(const Mat3 &m, const Vec3 &v)
+Vec3 times(const Mat3 &m, const Vec3 &v)
 {
     return {m.m[0][0] * v[0] + m.m[0][1] * v[1] + m.m[0][2] * v[2],
             m.m[1][0] * v[0] + m.m[1][1] * v[1] + m.m[1][2] * v[2],
@@ -69,6 +69,37 @@ double wrapPi(double a)
     while (a < -M_PI) a += 2 * M_PI;
     return a;
 }
+
+// The pose of a camera-to-world rotation (the inverse of rotation()).
+Pose poseOf(const Mat3 &r)
+{
+    Pose p;
+    p.pitch = std::asin(std::max(-1.0, std::min(1.0, -r.m[1][2])));
+    p.yaw = std::atan2(r.m[0][2], r.m[2][2]);
+    p.roll = std::atan2(r.m[1][0], r.m[1][1]);
+    return p;
+}
+
+// poseOf, with the yaw unwrapped near `near`'s (a sweep may pass 180
+// degrees, and is ordered by yaw).
+Pose poseNear(const Mat3 &r, const Pose &near)
+{
+    Pose p = poseOf(r);
+    p.yaw = near.yaw + wrapPi(p.yaw - near.yaw);
+    return p;
+}
+
+// The world turned so that the direction at longitude `lon` moves by dLon
+// along the horizon and by dLat up its meridian, without turning the
+// picture there: a canvas shift found on an overlap made into a turn of the
+// photo about the overlap's middle (a shift made into yaw and pitch about
+// the photo's own centre would also tilt it at the overlap).
+Mat3 shiftAt(double lon, double dLon, double dLat)
+{
+    const Mat3 lift = multiply(multiply(rotation({lon, 0, 0}), rotation({0, dLat, 0})), rotation({-lon, 0, 0}));
+    return multiply(rotation({dLon, 0, 0}), lift);
+}
+
 
 int threadCount(const Options &options)
 {
@@ -112,7 +143,7 @@ Extent extentOf(const Frame &frame, const Pose &pose, double focal)
         Vec3 c = {(u - w / 2.0) / focal, (v - h / 2.0) / focal, 1.0};
         const double n = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
         c = {c[0] / n, c[1] / n, c[2] / n};
-        const Vec3 d = apply(r, c);
+        const Vec3 d = times(r, c);
         const double lon = pose.yaw + wrapPi(std::atan2(d[0], d[2]) - pose.yaw);
         const double lat = std::asin(std::max(-1.0, std::min(1.0, -d[1])));
         e.lonMin = std::min(e.lonMin, lon);
@@ -218,15 +249,17 @@ void highPass(Warp *warp, int r)
 }
 
 // Projects photo `gray` (the frame at `level` times its size) onto the
-// sphere at scale `scale` (canvas pixels per radian).
+// sphere at scale `scale` (canvas pixels per radian), only canvas columns
+// [columnMin, columnMax) of it when given.
 Warp warpFrame(const Frame &frame, const Gray &gray, const Pose &pose, double focal, double level,
-               double scale, int highPassRadius, bool colour, int threads)
+               double scale, int highPassRadius, bool colour, int threads,
+               int columnMin = std::numeric_limits<int>::min(), int columnMax = std::numeric_limits<int>::max())
 {
     Warp warp;
     const Extent e = extentOf(frame, pose, focal);
-    warp.x0 = int(std::floor(e.lonMin * scale)) - 1;
+    warp.x0 = std::max(int(std::floor(e.lonMin * scale)) - 1, columnMin);
     warp.y0 = int(std::floor(-e.latMax * scale)) - 1;
-    warp.w = int(std::ceil(e.lonMax * scale)) + 1 - warp.x0;
+    warp.w = std::max(1, std::min(int(std::ceil(e.lonMax * scale)) + 1, columnMax) - warp.x0);
     warp.h = int(std::ceil(-e.latMin * scale)) + 1 - warp.y0;
     warp.value.assign(size_t(warp.w) * warp.h, 0.0f);
     warp.mask.assign(size_t(warp.w) * warp.h, 0);
@@ -241,7 +274,7 @@ Warp warpFrame(const Frame &frame, const Gray &gray, const Pose &pose, double fo
             for (int x = 0; x < warp.w; ++x) {
                 const double lon = (warp.x0 + x + 0.5) / scale;
                 const Vec3 d = {cl * std::sin(lon), -sl, cl * std::cos(lon)};
-                const Vec3 c = apply(m, d);
+                const Vec3 c = times(m, d);
                 if (c[2] <= 1e-6) continue;
                 const double u = cx + f * c[0] / c[2] - 0.5, v = cy + f * c[1] / c[2] - 0.5;
                 if (u < 0 || v < 0 || u > gray.w - 1 || v > gray.h - 1) continue;
@@ -313,6 +346,15 @@ struct Match {
     qint64 count = 0;
 };
 
+// The peak's offset (-0.5 to 0.5 steps) of a parabola through three samples
+// around the best, c.
+double parabola(double l, double c, double r)
+{
+    const double d = l - 2 * c + r;
+    if (!(d < 0)) return 0.0;
+    return std::max(-0.5, std::min(0.5, 0.5 * (l - r) / d));
+}
+
 // The best shift of b against a within (cx +- rx, cy +- ry), with a
 // parabola through the best and its neighbours for a fraction of a pixel.
 Match bestShift(const Warp &a, const Warp &b, int cx, int cy, int rx, int ry, qint64 minCount, int threads,
@@ -338,11 +380,6 @@ Match bestShift(const Warp &a, const Warp &b, int cx, int cy, int rx, int ry, qi
     const int ix = bi % nx, iy = bi / nx;
     best.dx = cx - rx + ix;
     best.dy = cy - ry + iy;
-    auto parabola = [](double l, double c, double r) {
-        const double d = l - 2 * c + r;
-        if (!(d < 0)) return 0.0;
-        return std::max(-0.5, std::min(0.5, 0.5 * (l - r) / d));
-    };
     if (ix > 0 && ix < nx - 1) {
         const double l = scores[size_t(iy) * nx + ix - 1].ncc, r = scores[size_t(iy) * nx + ix + 1].ncc;
         if (l > -1 && r > -1) best.dx += parabola(l, best.ncc, r);
@@ -379,6 +416,13 @@ struct PassResult {
     double score = 0;               // the matched pairs' NCC, weighted by overlap
 };
 
+// The longitude of the middle of two photos' overlap: halfway between
+// their centres.
+double overlapLongitude(const Pose &a, const Pose &b)
+{
+    return a.yaw + 0.5 * wrapPi(b.yaw - a.yaw);
+}
+
 // Matches neighbours outwards from the reference at one level: each photo
 // is searched for around where its inner neighbour's correction puts it.
 PassResult alignPass(const std::vector<Frame> &frames, const std::vector<Pose> &poses,
@@ -394,7 +438,6 @@ PassResult alignPass(const std::vector<Frame> &frames, const std::vector<Pose> &
     std::vector<int> order;
     int reference = 0;
     sweepOrder(frames, poses, &order, &reference);
-    std::vector<double> offX(frames.size(), 0.0), offY(frames.size(), 0.0);
     PassResult result;
     result.poses = poses;
     double weight = 0;
@@ -418,19 +461,214 @@ PassResult alignPass(const std::vector<Frame> &frames, const std::vector<Pose> &
             result.score += m.ncc * double(m.count);
             weight += double(m.count);
         }
+        // b follows a's move (yaw and pitch: its tilt is its own, see
+        // rollPass), then the pair's shift, as a turn about their overlap.
         // Not matched: where the sensors put it, relative to its neighbour.
-        offX[size_t(b)] = offX[size_t(a)] + dx;
-        offY[size_t(b)] = offY[size_t(a)] + dy;
+        Pose start = poses[size_t(b)];
+        start.yaw += result.poses[size_t(a)].yaw - poses[size_t(a)].yaw;
+        start.pitch += result.poses[size_t(a)].pitch - poses[size_t(a)].pitch;
+        result.poses[size_t(b)] = poseNear(multiply(shiftAt(overlapLongitude(result.poses[size_t(a)], start),
+                                                            dx / scale, -dy / scale), rotation(start)), start);
         report.shiftYaw = dx / scale;
         report.shiftPitch = -dy / scale;
         result.pairs.push_back(report);
     };
     for (int k = reference; k + 1 < int(order.size()); ++k) step(k, k + 1);
     for (int k = reference; k - 1 >= 0; --k) step(k, k - 1);
-    for (size_t i = 0; i < frames.size(); ++i) {
-        result.poses[i].yaw += offX[i] / scale;
-        result.poses[i].pitch -= offY[i] / scale;
-    }
+    if (weight > 0) result.score /= weight;
+    return result;
+}
+
+// A direction's longitude and latitude on the canvas.
+void lonLat(const Vec3 &d, double *lon, double *lat)
+{
+    *lon = std::atan2(d[0], d[2]);
+    *lat = std::asin(std::max(-1.0, std::min(1.0, -d[1])));
+}
+
+// The tilt (roll) of each photo against its inner neighbour, outwards from
+// the reference (whose tilt stays: the accelerometer's horizon). A shift
+// cannot take up a tilt: the overlap is a tall strip, and a photo turned
+// about its lens by a degree is off by a few pixels sideways at the strip's
+// top and bottom, in opposite directions. Each candidate tilt (searchRoll
+// either way, in rollStep steps) is projected again and matched in a small
+// window around where the turn moves the middle of the overlap; the best,
+// to a fraction of a step, corrects the roll, and the shift found there
+// the yaw and pitch (refined again by a fine pass after).
+PassResult rollPass(const std::vector<Frame> &frames, const std::vector<Pose> &poses,
+                    const std::vector<double> &focals, double canvasFocal, const Level &level,
+                    const Options &options, int threads)
+{
+    const double scale = canvasFocal * level.scale;
+    const int radius = 5;
+    const double rollStep = 0.5 * M_PI / 180.0;
+    const int steps = std::max(1, int(std::ceil(options.searchRoll / rollStep)));
+    std::vector<int> order;
+    int reference = 0;
+    sweepOrder(frames, poses, &order, &reference);
+    PassResult result;
+    result.poses = poses;
+    std::vector<Pose> &out = result.poses;
+    auto warpAt = [&](int i, const Pose &pose) {
+        return warpFrame(frames[size_t(i)], level.grays[size_t(i)], pose, focals[size_t(i)], level.scale, scale,
+                         radius, false, threads);
+    };
+    std::vector<Warp> drawn(frames.size());
+    drawn[size_t(order[size_t(reference)])] = warpAt(order[size_t(reference)], poses[size_t(order[size_t(reference)])]);
+    double weight = 0;
+    auto step = [&](int inner, int outer) {
+        const int a = order[size_t(inner)], b = order[size_t(outer)];
+        const Frame &fa = frames[size_t(a)], &fb = frames[size_t(b)];
+        const int wb = fb.size.width(), hb = fb.size.height();
+        // b first follows a's move, and is searched for around the tilt the
+        // accelerometer measured for it (on its own, unlike the gyroscope's
+        // yaw: a neighbour's tilt says nothing of it). `aligned`, b as the
+        // passes before left it, is where its overlap with a is known to be.
+        Pose aligned = poses[size_t(b)];
+        aligned.yaw += out[size_t(a)].yaw - poses[size_t(a)].yaw;
+        aligned.pitch += out[size_t(a)].pitch - poses[size_t(a)].pitch;
+        Pose start = aligned;
+        start.roll = fb.pose.roll;
+        // The middle of the overlap: halfway between the two centres, as a
+        // pixel of b.
+        const Vec3 ca = pixelDirection(out[size_t(a)], focals[size_t(a)], fa.size.width(), fa.size.height(),
+                                       fa.size.width() / 2.0, fa.size.height() / 2.0);
+        const Vec3 cb = pixelDirection(aligned, focals[size_t(b)], wb, hb, wb / 2.0, hb / 2.0);
+        Vec3 mid = {ca[0] + cb[0], ca[1] + cb[1], ca[2] + cb[2]};
+        const double norm = std::sqrt(mid[0] * mid[0] + mid[1] * mid[1] + mid[2] * mid[2]);
+        double midLon = 0, midLat = 0, mu = wb / 2.0, mv = hb / 2.0;
+        if (norm > 1e-9) {
+            mid = {mid[0] / norm, mid[1] / norm, mid[2] / norm};
+            if (!directionPixel(aligned, focals[size_t(b)], wb, hb, mid, &mu, &mv)) {
+                mu = wb / 2.0;
+                mv = hb / 2.0;
+            }
+        }
+        // Where the passes before put that pixel: each tilt tried is
+        // searched for around keeping it there.
+        lonLat(pixelDirection(aligned, focals[size_t(b)], wb, hb, mu, mv), &midLon, &midLat);
+        const qint64 minCount = qint64(0.03 * double(drawn[size_t(a)].w) * drawn[size_t(a)].h);
+        // b turned by `turn` (radians) and matched.
+        auto turned = [&](double turn) {
+            Pose pose = start;
+            pose.roll += turn;
+            return pose;
+        };
+        // Where turning b by `turn` puts the overlap's middle (canvas
+        // pixels): it is searched for around moving it back, plus `bias`.
+        auto predicted = [&](double turn, double *cx, double *cy) {
+            double lon = 0, lat = 0;
+            lonLat(pixelDirection(turned(turn), focals[size_t(b)], wb, hb, mu, mv), &lon, &lat);
+            *cx = wrapPi(midLon - lon) * scale;
+            *cy = -(midLat - lat) * scale;
+        };
+        double biasX = 0, biasY = 0;
+        int window = 8;
+        auto tryTurn = [&](double turn) {
+            double cx = 0, cy = 0;
+            predicted(turn, &cx, &cy);
+            const int sx = int(std::lround(cx + biasX)), sy = int(std::lround(cy + biasY));
+            // Only b's columns that can fall on a (shifted by up to the window).
+            const Warp &wa = drawn[size_t(a)];
+            const Warp wb = warpFrame(fb, level.grays[size_t(b)], turned(turn), focals[size_t(b)], level.scale,
+                                      scale, radius, false, threads, wa.x0 - sx - window - 1,
+                                      wa.x0 + wa.w - sx + window + 1);
+            return bestShift(wa, wb, sx, sy, window, window, minCount, threads);
+        };
+        // The best of turns centre + k * step for k in [-steps, steps], to
+        // a fraction of a step.
+        auto search = [&](double centre, double stepSize, int steps, double *turn) {
+            std::vector<Match> matches(size_t(2 * steps + 1));
+            int best = 0;
+            for (int k = 0; k <= 2 * steps; ++k) {
+                matches[size_t(k)] = tryTurn(centre + (k - steps) * stepSize);
+                if (matches[size_t(k)].ncc > matches[size_t(best)].ncc) best = k;
+            }
+            double offset = best - steps;
+            if (best > 0 && best < 2 * steps && matches[size_t(best - 1)].ncc > -1
+                    && matches[size_t(best + 1)].ncc > -1) {
+                offset += parabola(matches[size_t(best - 1)].ncc, matches[size_t(best)].ncc,
+                                   matches[size_t(best + 1)].ncc);
+            }
+            *turn = centre + offset * stepSize;
+            return matches[size_t(best)];
+        };
+        // The peak of a parabola fitted (least squares) to the correlations
+        // of 11 turns in tenths of the step either way of `centre`: the
+        // correlation is broad at its peak and a little noisy (resampling),
+        // so three points would wander.
+        auto refine = [&](double centre) {
+            const int n = 5;
+            const double h = rollStep / 5;
+            double s[5] = {0, 0, 0, 0, 0}, t[3] = {0, 0, 0};
+            for (int k = -n; k <= n; ++k) {
+                const double ncc = tryTurn(centre + k * h).ncc;
+                if (!(ncc > -1)) continue;
+                double p = 1;
+                for (int e = 0; e < 5; ++e) {
+                    s[e] += p;
+                    if (e < 3) t[e] += p * ncc;
+                    p *= k;
+                }
+            }
+            // Normal equations for ncc = c0 + c1 k + c2 k^2.
+            const double m[3][4] = {{s[0], s[1], s[2], t[0]}, {s[1], s[2], s[3], t[1]}, {s[2], s[3], s[4], t[2]}};
+            auto det3 = [](double a, double b, double c, double d, double e, double f, double g, double hh, double i) {
+                return a * (e * i - f * hh) - b * (d * i - f * g) + c * (d * hh - e * g);
+            };
+            const double d = det3(m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]);
+            if (std::fabs(d) < 1e-12) return centre;
+            const double c1 = det3(m[0][0], m[0][3], m[0][2], m[1][0], m[1][3], m[1][2], m[2][0], m[2][3], m[2][2]) / d;
+            const double c2 = det3(m[0][0], m[0][1], m[0][3], m[1][0], m[1][1], m[1][3], m[2][0], m[2][1], m[2][3]) / d;
+            if (!(c2 < 0)) return centre;
+            return centre + std::max(-double(n), std::min(double(n), -c1 / (2 * c2))) * h;
+        };
+        // The shift at the measured tilt, searched widely: a turn about the
+        // overlap's middle hardly moves the middle, so every other turn is
+        // searched for in a small window around it.
+        {
+            const Match first = tryTurn(0);
+            if (first.ncc > -1) {
+                double cx = 0, cy = 0;
+                predicted(0, &cx, &cy);
+                biasX = first.dx - cx;
+                biasY = first.dy - cy;
+            }
+            window = 3;
+        }
+        double turn = 0;
+        Match match = search(0, rollStep, steps, &turn);
+        PairReport report;
+        report.left = frames[size_t(inner < outer ? a : b)].index;
+        report.right = frames[size_t(inner < outer ? b : a)].index;
+        report.correlation = match.ncc;
+        out[size_t(b)] = aligned;
+        if (match.ncc >= options.minCorrelation) {
+            // Then finer around the best, each turn searched for in a small
+            // window around where the best was found, and the shift at the
+            // turn found.
+            double cx = 0, cy = 0;
+            predicted(turn, &cx, &cy);
+            biasX = match.dx - cx;
+            biasY = match.dy - cy;
+            window = 2;
+            turn = refine(turn);
+            match = tryTurn(turn);
+            out[size_t(b)] = poseNear(multiply(shiftAt(midLon, match.dx / scale, -match.dy / scale),
+                                               rotation(turned(turn))), start);
+            report.matched = true;
+            report.correlation = match.ncc;
+            report.shiftYaw = match.dx / scale;
+            report.shiftPitch = -match.dy / scale;
+            report.shiftRoll = turn;
+            result.score += match.ncc * double(match.count);
+            weight += double(match.count);
+        }
+        drawn[size_t(b)] = warpAt(b, out[size_t(b)]);
+        result.pairs.push_back(report);
+    };
+    for (int k = reference; k + 1 < int(order.size()); ++k) step(k, k + 1);
+    for (int k = reference; k - 1 >= 0; --k) step(k, k - 1);
     if (weight > 0) result.score /= weight;
     return result;
 }
@@ -455,13 +693,13 @@ std::array<double, 3> pixelDirection(const Pose &pose, double focalPx, int w, in
     Vec3 c = {(u - w / 2.0) / focalPx, (v - h / 2.0) / focalPx, 1.0};
     const double n = std::sqrt(c[0] * c[0] + c[1] * c[1] + 1.0);
     c = {c[0] / n, c[1] / n, c[2] / n};
-    return apply(rotation(pose), c);
+    return times(rotation(pose), c);
 }
 
 bool directionPixel(const Pose &pose, double focalPx, int w, int h, const std::array<double, 3> &d, double *u,
                     double *v)
 {
-    const Vec3 c = apply(transposed(rotation(pose)), d);
+    const Vec3 c = times(transposed(rotation(pose)), d);
     if (c[2] <= 1e-9) return false;
     *u = w / 2.0 + focalPx * c[0] / c[2];
     *v = h / 2.0 + focalPx * c[1] / c[2];
@@ -586,16 +824,32 @@ Result stitch(const std::vector<Frame> &frames, const Loader &load, const Option
     const std::vector<PairReport> coarsePairs = pass.pairs;
     report(0.15);
 
-    // --- 2. Fine: the final places, to a fraction of a pixel.
+    // --- 2. Fine: the final places, to a fraction of a pixel, after each
+    // photo's tilt.
     {
+        std::vector<PairReport> pairs = coarsePairs;
+        auto add = [&pairs](const std::vector<PairReport> &more) {
+            for (size_t k = 0; k < pairs.size() && k < more.size(); ++k) {
+                pairs[k].matched = pairs[k].matched || more[k].matched;
+                pairs[k].correlation = more[k].correlation;
+                pairs[k].shiftYaw += more[k].shiftYaw;
+                pairs[k].shiftPitch += more[k].shiftPitch;
+                pairs[k].shiftRoll += more[k].shiftRoll;
+            }
+        };
         const double search = 4.0 / (canvasFocal * fine.scale);
         pass = alignPass(frames, poses, focals, canvasFocal, fine, search, search, 5, options, threads);
         poses = pass.poses;
-        for (size_t k = 0; k < pass.pairs.size() && k < coarsePairs.size(); ++k) {
-            pass.pairs[k].matched = pass.pairs[k].matched || coarsePairs[k].matched;
-            pass.pairs[k].shiftYaw += coarsePairs[k].shiftYaw;
-            pass.pairs[k].shiftPitch += coarsePairs[k].shiftPitch;
+        add(pass.pairs);
+        if (options.searchRoll > 0) {
+            pass = rollPass(frames, poses, focals, canvasFocal, fine, options, threads);
+            poses = pass.poses;
+            add(pass.pairs);
+            pass = alignPass(frames, poses, focals, canvasFocal, fine, search, search, 5, options, threads);
+            poses = pass.poses;
+            add(pass.pairs);
         }
+        pass.pairs = pairs;
     }
     result.pairs = pass.pairs;
     result.poses = poses;
@@ -773,7 +1027,7 @@ Result stitch(const std::vector<Frame> &frames, const Loader &load, const Option
                         const int i = active[a];
                         valid[a] = 0;
                         if (x < left[size_t(i)] || x > right[size_t(i)]) continue;
-                        const Vec3 c = apply(toCamera[size_t(i)], d);
+                        const Vec3 c = times(toCamera[size_t(i)], d);
                         if (c[2] <= 1e-6) continue;
                         const QImage &image = loaded[size_t(i)];
                         const int w = image.width(), h = image.height();

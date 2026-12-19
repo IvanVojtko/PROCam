@@ -347,14 +347,15 @@ SettingsOverlay {
         // Watching only the latter left the red "record" dot on the button
         // for the whole recording.
         property bool canStopVideo: startRecordTimer.running || captureView.recording
-        // A panorama under way: the shutter completes it (a check mark).
+        // A panorama under way: the shutter completes it (a check mark),
+        // once two photos are taken.
         readonly property bool panoramaDone: captureView.panorama.active && captureView.panorama.started
 
         z: settingsOverlay.inButtonLayout ? 1 : 0
         size: Theme.iconSizeMedium
         anchors.centerIn: parent
-        background.visible: icon.opacity < 1.0
-        enabled: !captureView._captureOnFocus
+        background.visible: icon.opacity < 1.0 && !panoramaDone
+        enabled: !captureView._captureOnFocus && (!panoramaDone || captureView.panorama.canFinish)
         // A short press-in, like Android shutters.
         scale: pressed && containsMouse ? 0.88 : 1.0
         Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutQuad } }
@@ -405,6 +406,7 @@ SettingsOverlay {
             height: width
             radius: width / 2
             visible: captureButton.panoramaDone
+            opacity: captureButton.enabled ? 1.0 : Theme.opacityLow
             color: Theme.rgba("black", captureButton.pressed ? 0.6 : 0.35)
             border.width: Math.max(2, Math.round(Theme.paddingSmall / 2))
             border.color: Theme.lightPrimaryColor

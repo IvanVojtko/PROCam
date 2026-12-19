@@ -14,8 +14,13 @@
 //     neighbour pair is matched (normalised cross-correlation of the
 //     high-passed brightness) over a search window around where the sensors
 //     put it: coarse at about 320 px tall, refined at about 720 px. The
-//     shift found corrects the photo's yaw and pitch. A pair without enough
-//     detail to match (a clear sky, a white wall) keeps the sensors' place.
+//     shift found corrects the photo's yaw and pitch. Then, at the finer
+//     scale, each photo's tilt (roll) is searched for too: the photo is
+//     turned about its lens in small steps against its inner neighbour,
+//     which the accelerometer's few tenths of a degree off would otherwise
+//     leave as a slant across the seams; the first photo's tilt (the
+//     horizon) stays as measured. A pair without enough detail to match (a
+//     clear sky, a white wall) keeps the sensors' place and tilt.
 //  2. Brightness and colour are evened out between the photos: one gain per
 //     photo and channel, from the overlaps' means (least squares, kept near
 //     1; Brown & Lowe's gain compensation).
@@ -63,9 +68,14 @@ struct Options {
     // How far the sensors' yaw and pitch may be off (radians).
     double searchYaw = 0.14;   // 8 degrees
     double searchPitch = 0.07; // 4 degrees
+    // How far the accelerometer's roll may be off (radians); 0: not refined.
+    double searchRoll = 0.087; // 5 degrees (a hand-held phone stopping after a turn: seen 3.5)
     // The best match's correlation below which a pair keeps the sensors'
-    // place.
-    double minCorrelation = 0.25;
+    // place. Low: rooms give low correlations even when matched right
+    // (near things shift between photos, a TV's picture changes), and a
+    // right match turned down at the coarse scale cannot be found again at
+    // the fine one; a pair with nothing to match stays well below.
+    double minCorrelation = 0.15;
     // Vertical stretch allowed to fill the wavy edges (0.05: 5 %).
     double maxStretch = 0.05;
     // The panorama before cropping is scaled down beyond this many pixels,
@@ -80,6 +90,7 @@ struct PairReport {
     double correlation = -1;      // the match's NCC; -1 no overlap
     bool matched = false;         // the match moved the pair
     double shiftYaw = 0, shiftPitch = 0; // what it corrected (radians)
+    double shiftRoll = 0;         // the outer photo's tilt corrected (radians)
 };
 
 struct Result {

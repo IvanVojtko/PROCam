@@ -64,6 +64,9 @@ Item {
     property bool capturing: false
     // Begun: camera settings are fixed until it is completed or cancelled.
     readonly property bool started: frames.length > 0 || capturing
+    // Enough photos for a panorama (two), none being taken: the check mark
+    // completes it, however the phone is held.
+    readonly property bool canFinish: frames.length >= 2 && !capturing
     readonly property var targets: frames.length > 0
                                    ? PanoramaMath.targets(minIndex, maxIndex, step, fieldOfView["short"])
                                    : ({ "left": null, "right": null })
@@ -93,7 +96,7 @@ Item {
     function shutter() {
         if (!active) return
         if (started) {
-            finish()
+            if (canFinish) finish()
         } else if (level) {
             shoot(0)
         } else {

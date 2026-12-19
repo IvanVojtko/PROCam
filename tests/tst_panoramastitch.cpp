@@ -107,13 +107,13 @@ int main()
     const Scene scene(7);
     const int w = 360, h = 480;
     const double focal = 400; // about 48 x 62 degrees, a phone in portrait
-    struct Shot { int index; double yaw, pitch, roll; double yawError, pitchError; double gain[3]; };
+    struct Shot { int index; double yaw, pitch, roll; double yawError, pitchError, rollError; double gain[3]; };
     const std::vector<Shot> shots = {
-        {0, 0, 0.5, 0.3, 0, 0, {1, 1, 1}},
-        {1, 32, -0.8, -0.6, 3.5, 1.2, {1.12, 1.05, 1.0}},
-        {-1, -31, 1.0, 0.2, -2.5, -0.8, {0.92, 0.95, 0.97}},
-        {2, 63, 0.2, 0.4, 5.0, 1.5, {1.0, 1.0, 1.08}},
-        {-2, -64, -0.5, -0.4, -4.0, 0.6, {1.05, 1.0, 1.0}},
+        {0, 0, 0.5, 0.3, 0, 0, 0, {1, 1, 1}},
+        {1, 32, -0.8, -0.6, 3.5, 1.2, 1.5, {1.12, 1.05, 1.0}},
+        {-1, -31, 1.0, 0.2, -2.5, -0.8, -1.2, {0.92, 0.95, 0.97}},
+        {2, 63, 0.2, 0.4, 5.0, 1.5, -2.0, {1.0, 1.0, 1.08}},
+        {-2, -64, -0.5, -0.4, -4.0, 0.6, 2.2, {1.05, 1.0, 1.0}},
     };
     std::vector<Frame> frames;
     std::vector<QImage> images;
@@ -123,8 +123,10 @@ int main()
         Frame frame;
         frame.size = QSize(w, h);
         frame.index = s.index;
-        // The roll from the accelerometer is good; yaw and pitch are not.
-        frame.pose = {truth.yaw + radians(s.yawError), truth.pitch + radians(s.pitchError), truth.roll};
+        // The sensors are a few degrees off in yaw and pitch, a degree or
+        // two in roll.
+        frame.pose = {truth.yaw + radians(s.yawError), truth.pitch + radians(s.pitchError),
+                      truth.roll + radians(s.rollError)};
         // The reference keeps its place: errors are relative to it.
         if (s.index == 0) frame.pose = truth;
         frame.focalPx = focal;
@@ -152,23 +154,30 @@ int main()
         result.image.save(QStringLiteral("%1/panorama.png").arg(QString::fromLocal8Bit(out)));
     }
     assert(monotonic && std::fabs(lastProgress - 1.0) < 1e-9);
-    double worstYaw = 0, worstPitch = 0;
+    double worstYaw = 0, worstPitch = 0, worstRoll = 0;
     for (size_t i = 0; i < shots.size(); ++i) {
         const double ey = degrees(result.poses[i].yaw) - shots[i].yaw;
         const double ep = degrees(result.poses[i].pitch) - shots[i].pitch;
-        std::printf("  frame %2d: yaw %+7.3f (error %+.3f)  pitch %+6.3f (error %+.3f)  gains %.3f %.3f %.3f\n",
+        const double er = degrees(result.poses[i].roll) - shots[i].roll;
+        std::printf("  frame %2d: yaw %+7.3f (error %+.3f)  pitch %+6.3f (error %+.3f)  roll %+6.3f (error %+.3f)"
+                    "  gains %.3f %.3f %.3f\n",
                     shots[i].index, degrees(result.poses[i].yaw), ey, degrees(result.poses[i].pitch), ep,
-                    result.gains[i][0], result.gains[i][1], result.gains[i][2]);
+                    degrees(result.poses[i].roll), er, result.gains[i][0], result.gains[i][1], result.gains[i][2]);
+        worstRoll = std::max(worstRoll, std::fabs(er));
         worstYaw = std::max(worstYaw, std::fabs(ey));
         worstPitch = std::max(worstPitch, std::fabs(ep));
     }
     for (const PairReport &pair : result.pairs) {
-        std::printf("  pair %2d|%2d: ncc %.3f matched %d\n", pair.left, pair.right, pair.correlation, pair.matched);
+        std::printf("  pair %2d|%2d: ncc %.3f matched %d roll %+.3f\n", pair.left, pair.right, pair.correlation,
+                    pair.matched, degrees(pair.shiftRoll));
         assert(pair.matched && pair.correlation > 0.6);
     }
     // A pixel at this size is 0.14 degrees.
     assert(worstYaw < 0.25);
     assert(worstPitch < 0.35);
+    // The tilts: up to 2.2 degrees off, put right to within a tenth.
+    std::printf("  worst errors: yaw %.3f pitch %.3f roll %.3f deg\n", worstYaw, worstPitch, worstRoll);
+    assert(worstRoll < 0.1);
     // Gains: each photo's applied gain times its own undoes it, up to a
     // common factor (the solve keeps them near 1, not at the truth).
     for (int q = 0; q < 3; ++q) {
@@ -260,6 +269,7 @@ int main()
         assert(r.error.isEmpty());
         assert(r.pairs.size() == 1 && !r.pairs[0].matched);
         assert(std::fabs(degrees(r.poses[1].yaw) - 33) < 1e-6);
+        assert(std::fabs(r.poses[1].roll) < 1e-12 && r.pairs[0].shiftRoll == 0);
     }
 
     // PANORAMA_BENCH=1: the sweep at the size of a phone's photos (the

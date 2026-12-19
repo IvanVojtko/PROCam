@@ -307,6 +307,7 @@ PanoramaStitcher::Outcome PanoramaStitcher::run(const Job &job, PanoramaStitcher
         QJsonObject report = frameReports.at(int(i)).toObject();
         report.insert(QStringLiteral("yaw"), result.poses[i].yaw * 180.0 / M_PI);
         report.insert(QStringLiteral("pitch"), result.poses[i].pitch * 180.0 / M_PI);
+        report.insert(QStringLiteral("roll"), result.poses[i].roll * 180.0 / M_PI);
         report.insert(QStringLiteral("gains"), QJsonArray{result.gains[i][0], result.gains[i][1], result.gains[i][2]});
         frameReports.replace(int(i), report);
     }
@@ -320,6 +321,7 @@ PanoramaStitcher::Outcome PanoramaStitcher::run(const Job &job, PanoramaStitcher
         p.insert(QStringLiteral("matched"), pair.matched);
         p.insert(QStringLiteral("shift_yaw"), pair.shiftYaw * 180.0 / M_PI);
         p.insert(QStringLiteral("shift_pitch"), pair.shiftPitch * 180.0 / M_PI);
+        p.insert(QStringLiteral("shift_roll"), pair.shiftRoll * 180.0 / M_PI);
         pairs.append(p);
     }
     panorama.insert(QStringLiteral("pairs"), pairs);

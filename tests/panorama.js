@@ -110,6 +110,13 @@ assert.strictEqual(math.frameName(3), 'frame_r3.jpg');
 const session = fs.readFileSync(base + 'PanoramaSession.qml', 'utf8');
 assert(session.includes('if (first) yaw = 0'));
 assert(session.includes('function ownsPath(path)'));
+// The check mark completes only with two photos or more, however the
+// phone is held: disabled before, never dimmed by the level.
+assert(session.includes('readonly property bool canFinish: frames.length >= 2 && !capturing'));
+assert(session.includes('if (canFinish) finish()'));
+const capture = fs.readFileSync(base + 'CaptureOverlay.qml', 'utf8');
+assert(capture.includes('(!panoramaDone || captureView.panorama.canFinish)'));
+assert(capture.includes('background.visible: icon.opacity < 1.0 && !panoramaDone'));
 const view = fs.readFileSync(base + 'CaptureView.qml', 'utf8');
 assert(view.includes('if (!panoramaFrame) captureView._publishPhoto(imageUrl, mimeType)'));
 assert(view.includes('_camera2HdrCapture: _camera2ViewfinderActive && !panorama.active'));
