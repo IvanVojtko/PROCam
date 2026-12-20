@@ -108,7 +108,7 @@ assert.strictEqual(math.frameName(3), 'frame_r3.jpg');
 // The session's QML takes the first photo straight ahead, then only at
 // targets, and keeps photos out of the gallery until stitched.
 const session = fs.readFileSync(base + 'PanoramaSession.qml', 'utf8');
-assert(session.includes('if (first) yaw = 0'));
+assert(session.includes('if (first) _rebaseYaw(yaw)'));
 assert(session.includes('function ownsPath(path)'));
 // The check mark completes only with two photos or more, however the
 // phone is held: disabled before, never dimmed by the level.
@@ -130,4 +130,29 @@ for (const name of ['20261218_234456.jpg', '20261218_234456_001.jpg', 'ProCam_20
     assert(roll.test(name), name);
 for (const name of ['frame_0.jpg', '.20261218_234456_pano.part.jpg', '20261218_234456_panorama.jpg'])
     assert(!roll.test(name), name);
+// A photo's turn is the one at its exposure, looked up afterwards in the
+// remembered readings (straight line between two; none outside or across a
+// gap of the sensor).
+{
+    const times = [1000000, 1010000, 1020000, 1300000, 1310000];
+    const values = [0, 1, 3, 3, 4];
+    close(math.valueAt(times, values, 1000000), 0);
+    close(math.valueAt(times, values, 1005000), 0.5);
+    close(math.valueAt(times, values, 1015000), 2);
+    close(math.valueAt(times, values, 1310000), 4);
+    assert(isNaN(math.valueAt(times, values, 999999)));
+    assert(isNaN(math.valueAt(times, values, 1310001)));
+    assert(isNaN(math.valueAt(times, values, 1100000)));   // 280 ms without readings
+    assert(isNaN(math.valueAt([], [], 1000000)));
+    assert(isNaN(math.valueAt(times, values, NaN)));
+    assert(math.HistoryUs >= 8000000); // a photo is saved about 3 s after it is exposed
+}
+// The first photo's exposure, not the shutter press, is straight ahead; the
+// others' turn is the one at their exposure too.
+assert(session.includes('stitcher.exposureStamp(path, _lastGyroUs)'));
+assert(session.includes('PanoramaMath.valueAt(_yawTimes, _yawValues, stamp)'));
+assert(/if \(frames\.length === 0\) \{\s*_rebaseYaw\(exposedYaw\)/.test(session));
+assert(session.includes('session._rememberYaw(t)'));
+const stitcherHeader = fs.readFileSync(path.join(__dirname, '../src/panoramastitcher.h'), 'utf8');
+assert(stitcherHeader.includes('Q_INVOKABLE double exposureStamp(const QString &framePath, double readingUs) const;'));
 console.log('panorama.js: all tests passed');

@@ -241,6 +241,8 @@ pre-releases.
   ([licenses/RawBracket-MIT.txt](licenses/RawBracket-MIT.txt)).
 - Daniel Beer, for [quirc](https://github.com/dlbeer/quirc), which reads QR
   codes in the viewfinder ([licenses/quirc-ISC.txt](licenses/quirc-ISC.txt)).
+- [mjun](https://forum.sailfishos.org/u/mjun/summary) for lens distortion correction
+  and panorama mode.
 - Jolla, for Jolla Camera.
 
 ## AI usage

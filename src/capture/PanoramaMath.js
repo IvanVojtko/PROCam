@@ -94,6 +94,29 @@ function yawRate(gx, gy, gz, ax, ay, az)
     return -(gx * ax + gy * ay + gz * az) / n
 }
 
+// How long the turn is remembered (microseconds): a photo's exposure time
+// is known once it is saved, seconds later.
+var HistoryUs = 12000000
+// Readings further apart than this (microseconds) say nothing of what
+// happened between them (the turn is not counted over such a gap).
+var HistoryGapUs = 100000
+
+// The value at time `at` from readings at increasing `times` (the same
+// clock), in a straight line between the two around it; NaN outside them
+// or across a gap.
+function valueAt(times, values, at)
+{
+    var n = times.length
+    if (n === 0 || !(at >= times[0]) || !(at <= times[n - 1])) return NaN
+    var high = n - 1
+    while (high > 0 && times[high - 1] >= at) --high
+    if (high === 0) return values[0]
+    var low = high - 1
+    var span = times[high] - times[low]
+    if (span > HistoryGapUs) return NaN
+    return span > 0 ? values[low] + (values[high] - values[low]) * (at - times[low]) / span : values[high]
+}
+
 // Low-pass filter step for angles (wraps at 180 degrees).
 function smoothAngle(previous, value, alpha)
 {

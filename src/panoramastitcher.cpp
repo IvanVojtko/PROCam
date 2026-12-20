@@ -3,6 +3,7 @@
 #include "panoramastitcher.h"
 
 #include "exifutils.h"
+#include "gyrotrace.h"
 #include "lenscorrection.h"
 #include "panoramastitch.h"
 #include "photostage.h"
@@ -143,6 +144,29 @@ bool PanoramaStitcher::movePhoto(const QString &from, const QString &to)
 QString PanoramaStitcher::keepPhoto(const QString &framePath, const QString &targetPath)
 {
     return movePhoto(framePath, targetPath) ? targetPath : QString();
+}
+
+double PanoramaStitcher::exposureStamp(double sensorTimestampNs, double exposureNs, double readingUs,
+                                       qint64 bootNowNs, qint64 monoNowNs)
+{
+    // Both on CLOCK_BOOTTIME (each may be on CLOCK_MONOTONIC instead), at
+    // most a minute back: the photo is saved seconds after it was exposed.
+    const qint64 maxAgeNs = 60000000000LL;
+    const qint64 frame = GyroTrace::boottimeFromStamp(qint64(sensorTimestampNs), bootNowNs, monoNowNs, maxAgeNs);
+    const qint64 reading = GyroTrace::boottimeFromStamp(qint64(readingUs * 1000.0), bootNowNs, monoNowNs, maxAgeNs);
+    if (frame < 0 || reading < 0) return 0;
+    // The stamp is where the exposure starts.
+    const double middle = double(frame - reading) + std::max(0.0, exposureNs) / 2.0;
+    return readingUs + middle / 1000.0;
+}
+
+double PanoramaStitcher::exposureStamp(const QString &framePath, double readingUs) const
+{
+    const QJsonObject sidecar = readJson(sidecarPath(framePath));
+    const double stamp = sidecar.value(QStringLiteral("sensor_timestamp_ns")).toDouble();
+    if (!(stamp > 0) || !(readingUs > 0)) return 0;
+    return exposureStamp(stamp, sidecar.value(QStringLiteral("exposure_time_ns")).toDouble(), readingUs,
+                         GyroTrace::clockNs(CLOCK_BOOTTIME), GyroTrace::clockNs(CLOCK_MONOTONIC));
 }
 
 // Nothing is lost when the stitch fails: the photos become photos of their

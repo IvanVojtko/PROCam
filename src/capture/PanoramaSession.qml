@@ -85,6 +85,12 @@ Item {
     property bool _finishRequested: false
     property bool _cancelRequested: false
     property bool _focusHeld: false
+    // The turn of the last seconds (yaw at each gyroscope reading's stamp,
+    // microseconds): a photo's turn is looked up at its exposure once it is
+    // saved.
+    property var _yawTimes: []
+    property var _yawValues: []
+    property real _lastGyroUs: 0
 
     signal failed(string message)
     // A panorama has been stitched and saved.
@@ -154,12 +160,28 @@ Item {
     function frameSaved(path) {
         if (!ownsPath(path)) return
         capturing = false
+        // The turn when the photo was exposed, a quarter of a second or so
+        // after the shutter: the phone may have moved in between (the first
+        // photo by the press itself, by degrees).
+        var pressYaw = _pendingPose.yaw
+        var stamp = _lastGyroUs > 0 ? stitcher.exposureStamp(path, _lastGyroUs) : 0
+        var exposedYaw = stamp > 0 ? PanoramaMath.valueAt(_yawTimes, _yawValues, stamp) : NaN
+        if (!isNaN(exposedYaw)) {
+            if (frames.length === 0) {
+                _rebaseYaw(exposedYaw)
+                pressYaw -= exposedYaw
+                exposedYaw = 0
+            }
+            _pendingPose.yaw = exposedYaw
+        }
         frames = frames.concat([{ "path": path, "index": _pendingIndex, "yaw": _pendingPose.yaw,
                                   "pitch": _pendingPose.pitch, "roll": _pendingPose.roll }])
         minIndex = Math.min(minIndex, _pendingIndex)
         maxIndex = Math.max(maxIndex, _pendingIndex)
         captureView.cameraExtensions.logCaptureEvent("panorama photo index=" + _pendingIndex
                                                + " yaw=" + _pendingPose.yaw.toFixed(2)
+                                               + (isNaN(exposedYaw) ? " (at the shutter)"
+                                                                    : " shutter_yaw=" + pressYaw.toFixed(2))
                                                + " pitch=" + _pendingPose.pitch.toFixed(2)
                                                + " roll=" + _pendingPose.roll.toFixed(2))
         if (_cancelRequested) cancel()
@@ -185,8 +207,9 @@ Item {
             }
         }
         var first = frames.length === 0
-        // The first photo is straight ahead: the turn is counted from it.
-        if (first) yaw = 0
+        // The first photo is straight ahead: the turn is counted from it
+        // (from its exposure once it is saved, frameSaved()).
+        if (first) _rebaseYaw(yaw)
         _pendingIndex = index
         _pendingPose = { "yaw": yaw, "pitch": pitch, "roll": roll }
         _pendingPath = sessionDirectory + "/" + PanoramaMath.frameName(index)
@@ -206,6 +229,31 @@ Item {
             lockedTimeNs = captureView.exposureControl.appliedTime
         }
         return true
+    }
+
+    // Counts the turn from `offset` (degrees) on, the remembered one too.
+    function _rebaseYaw(offset) {
+        yaw -= offset
+        for (var i = 0; i < _yawValues.length; ++i) _yawValues[i] -= offset
+    }
+
+    function _rememberYaw(us) {
+        var times = _yawTimes, values = _yawValues
+        // A clock that went back: start over.
+        if (times.length > 0 && !(us > times[times.length - 1])) {
+            times.length = 0
+            values.length = 0
+        }
+        times.push(us)
+        values.push(yaw)
+        // Trimmed now and then, not at each reading.
+        if (us - times[0] > PanoramaMath.HistoryUs * 1.25) {
+            var drop = 0
+            while (drop < times.length && us - times[drop] > PanoramaMath.HistoryUs) ++drop
+            times.splice(0, drop)
+            values.splice(0, drop)
+        }
+        _lastGyroUs = us
     }
 
     function _unlock() {
@@ -290,7 +338,12 @@ Item {
 
         active: session.sensing
         dataRate: 100
-        onActiveChanged: lastUs = 0
+        onActiveChanged: {
+            lastUs = 0
+            session._yawTimes = []
+            session._yawValues = []
+            session._lastGyroUs = 0
+        }
         onReadingChanged: {
             var t = Number(reading.timestamp)
             var dt = lastUs > 0 ? (t - lastUs) / 1000000 : 0
@@ -300,6 +353,7 @@ Item {
                 session.yaw += PanoramaMath.yawRate(reading.x, reading.y, reading.z,
                                                     session._ax, session._ay, session._az) * dt
             }
+            session._rememberYaw(t)
             var speed = Math.sqrt(reading.x * reading.x + reading.y * reading.y + reading.z * reading.z)
             session.turnSpeed += 0.2 * (speed - session.turnSpeed)
         }

@@ -48,6 +48,18 @@ public:
     // of one photo; the path, or empty if it could not be moved.
     Q_INVOKABLE QString keepPhoto(const QString &framePath, const QString &targetPath);
 
+    // When a session's photo was taken, the middle of its exposure (from
+    // its JSON's sensor time stamp), on the clock of a gyroscope reading's
+    // stamp `readingUs` (QtSensors microseconds, of a reading made in the
+    // last minute): the turn at that moment, not at the shutter press, is
+    // the photo's. 0 when the photo has no time stamp or the clocks cannot
+    // be matched.
+    Q_INVOKABLE double exposureStamp(const QString &framePath, double readingUs) const;
+    // The same from the stamps themselves (nanoseconds, the clocks read
+    // now): exposureStamp() without the files and the clocks, for tests.
+    static double exposureStamp(double sensorTimestampNs, double exposureNs, double readingUs,
+                                qint64 bootNowNs, qint64 monoNowNs);
+
     // The focal length in pixels of a photo (upright, `size`) ProCam saved
     // with the JSON sidecar `sidecar`, from the camera's lens profile; 0 if
     // there is none. Corrected photos have the corrected focal length.
