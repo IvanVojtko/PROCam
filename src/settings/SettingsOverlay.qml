@@ -458,7 +458,7 @@ PinchArea {
                                 width: Theme.iconSizeSmallPlus
                                 height: width
                                 sourceSize: Qt.size(width, height)
-                                source: "../capture/panorama-cancel.svg"
+                                source: "image://theme/icon-m-cancel?" + Theme.lightPrimaryColor
                             }
                         }
                     }

@@ -47,8 +47,9 @@ between frames.
   merges bursts of full-resolution YUV frames instead, with the camera's own
   smoothing switched off.
 - **Panorama.** The PANORAMA tab: take the first photo with the phone upright
-  and level, then turn left or right to the blue dots and each next photo is
-  taken by itself. Exposure and focus stay as the first photo had them; the
+  and level, then turn left or right to the dots and each next photo is
+  taken by itself. The overlap between photos (1/3, 1/2 or 2/3) is
+  selectable; more overlap stitches small rooms better. Exposure and focus stay as the first photo had them; the
   check mark stitches the photos in the background into one spherical
   panorama, aligned on the photos themselves and evened out in brightness.
 - **4:3 or 16:9 photos**, and optional RAW (RAW16 + JSON) and DNG files next
@@ -158,6 +159,168 @@ The core is plain C++ in
 [`src/rawpipeline.cpp`](src/rawpipeline.cpp), and it runs on a desktop too:
 see [Tests](#tests).
 
+## How panorama works
+
+Panorama mode is point and shoot: the user takes the first photo straight
+ahead, then turns to dots on the horizon and each further photo is taken
+automatically. A panorama can grow either way from where it started (centre,
+then left, then right, in any order), so every photo can be framed and held
+still on its own. Stitching runs afterwards in the background, on the photos
+themselves; the sensors only have to be good to a few degrees.
+
+The code is in [`src/capture/PanoramaSession.qml`](src/capture/PanoramaSession.qml)
+(the session: sensors, photos, targets),
+[`src/capture/PanoramaMath.js`](src/capture/PanoramaMath.js) (its arithmetic),
+[`src/capture/PanoramaOverlay.qml`](src/capture/PanoramaOverlay.qml) (ring, dots
+and hints), [`src/panoramastitcher.cpp`](src/panoramastitcher.cpp) (session
+folders, the background job, files) and
+[`src/panoramastitch.cpp`](src/panoramastitch.cpp) (the stitcher: plain C++ on
+`QImage`, no OpenCV).
+
+### Taking the photos
+
+1. **Camera.** The PANORAMA tab uses the main camera at 1x, in portrait, 4:3,
+   which gives the most picture above and below the horizon. HDR bursts,
+   night mode, flash, RAW files and the QR and document scanners are off:
+   each photo is a single RAW frame rendered by the normal pipeline, so a
+   photo is ready about 3 s after it is taken.
+2. **First photo.** The shutter only works with the phone level: roll within
+   ±5° and pitch within ±2.5°. Pitch is stricter because a first photo
+   tilted down forces the user to raise the phone a long way to reach the
+   dots. Level and not level have 30 % hysteresis so the hint doesn't flicker
+   at the edge. The rotate/tilt icon in the ring shows which way to correct.
+   The first photo fixes the exposure (ISO and shutter time) and focus for
+   the whole panorama, so the photos match.
+3. **Targets.** The next photos are one step left of the leftmost photo and
+   one step right of the rightmost. A step is the photo's width angle (the
+   sensor's short side) times one minus the overlap. The overlap button (where
+   the ultra-wide button is in photo mode) chooses 1/3, 1/2 or 2/3 before the
+   first photo. 1/3 is enough for landscapes; in rooms, near objects shift
+   between photos (parallax), and 1/2 or 2/3 leave the stitcher more to match
+   and narrower seams. No more targets are offered once a further photo
+   would complete a full turn.
+4. **Auto capture.** A dot is taken when the phone is level, turning slower
+   than 4°/s and the dot is within 3° of the ring's centre, held for 300 ms.
+   "Hold still, capturing..." stays up until the frame is exposed.
+5. **Done or cancel.** The check mark is disabled until two photos are taken,
+   then always enabled, however the phone is held. The cross throws the
+   photos away. Leaving the mode, the camera or the app ends the panorama
+   (stitched with two photos or more, else discarded), because the turn can
+   no longer be followed. The screen stays on while a panorama is begun.
+
+The photos are kept in a hidden session folder next to the photos
+(`.panorama-<time>/frame_0.jpg`, `frame_l1.jpg`, `frame_r1.jpg`...: 0 is the
+first, `l`/`r` and the number count steps left and right of it), so they don't
+appear in the gallery.
+
+### Where the phone points
+
+- **Pitch and roll** come from the accelerometer (gravity), as in
+  RAWfish-ir's level.
+- **Yaw** (the turn) comes from the gyroscope, integrated at 100 Hz. Each
+  reading is projected on the accelerometer's "up", so the turn about the
+  vertical is counted correctly even with the phone a little tilted. The
+  accelerometer alone cannot measure a turn about the vertical.
+- **Yaw at the exposure, not at the press.** A photo is exposed about
+  250-300 ms after the shutter command, and the hand moves in between. In
+  real tests the first pair needed 1-5.6° of yaw correction, mostly from
+  the tap on the shutter. The session
+  keeps the last 12 s of yaw readings. When a photo is saved, its sensor
+  timestamp (in its JSON sidecar, on the same boot-time clock as the gyroscope)
+  gives the middle of its exposure, and the yaw there is the photo's. The
+  first photo's exposure becomes yaw 0, and the dots are placed from it.
+  Without a timestamp the yaw at the shutter is used.
+
+### Stitching
+
+[`PanoramaStitcher`](src/panoramastitcher.h) queues the panoramas and stitches
+one at a time on a worker thread, with progress in the top bar ("Saving
+panorama… 40%"). Each photo's focal length in pixels comes from the
+camera's lens profile ([Lens fix](tools/calibration/lens-distortion/README.md),
+the corrected focal length when the photo was corrected). Without a profile it
+comes from the camera's reported field of view. The panorama is a spherical
+(equirectangular) projection: longitude across, latitude up. This works for
+wide sweeps and keeps the horizon straight.
+
+1. **Align.** Every photo is projected onto the sphere at a small scale, and
+   each neighbour pair is matched by normalised cross-correlation (NCC) of
+   the high-passed brightness, searching around where the sensors put it:
+   ±8° in yaw and ±4° in pitch at about 320 px tall, then refined at about
+   720 px to a fraction of a pixel. Pairs are matched outwards from the first
+   photo, which stays where the sensors put it: its pitch and roll are the
+   accelerometer's horizon.
+2. **Tilt (roll).** A shift cannot fix a tilt. A photo turned a degree about
+   its lens is off by a few pixels sideways at the top and bottom of the tall
+   overlap, in opposite directions, and leaves a slant or ghosting at the
+   seam. A phone stopping after a turn was measured 3.6° off on the
+   accelerometer. At the fine scale each photo's tilt is therefore searched
+   within ±5° of the accelerometer's against its inner neighbour: 0.5° steps,
+   then a least-squares parabola through 11 tilts 0.1° apart. A three-point
+   parabola was too noisy (0.2-0.3° off). Each candidate only re-projects the
+   overlap's columns, to keep it fast. A fine pass then settles yaw and
+   pitch again.
+3. **Even out brightness and colour.** One gain per photo and channel, from
+   the mean colour of the overlaps (least squares kept near 1; Brown & Lowe
+   2007 gain compensation). Exposure is already locked; this takes up
+   what remains, such as vignetting and white balance.
+4. **Draw.** The full-size panorama is drawn in strips of 256 columns, with
+   only the photos under the strip in memory. Neighbours meet halfway
+   between their centres and blend over a narrow band (at most 6 % of a
+   photo's width) rather than across the whole overlap, so moving people
+   and near objects are not doubled over a wide area.
+5. **Stretch and crop.** The top and bottom of a spherical panorama are wavy
+   (each photo bows towards the horizon at its sides). Each column is
+   stretched vertically about the horizon by at most 5 %, smoothly along the
+   panorama, to fill part of the waves, and the result is cropped to the
+   largest rectangle with picture everywhere.
+
+The result is saved as `<time>_pano.jpg` with the first photo's EXIF, and its
+JSON sidecar gets a `panorama` report:
+
+- per photo: the sensor and the solved yaw, pitch and roll, focal length and
+  gains;
+- per pair: correlation, whether it matched, and the yaw, pitch and roll it
+  corrected;
+- canvas, crop, stretch and timing.
+
+The session folder is then removed, unless **Keep every burst frame** is on,
+which keeps the photos for analysis. If stitching fails, nothing is lost: the
+photos are saved as `<time>_pano_1.jpg`, `_pano_2.jpg`... from left to right.
+On the Jolla Phone 2 a 3-photo panorama took about 2.4 s to stitch and a
+5-photo one about 4.9 s.
+
+### Decisions and their reasons
+
+| Decision | Why |
+|---|---|
+| Point and shoot, centre first | Each photo is framed and held still, the panorama can grow either way, and it reuses the photo capture path |
+| Gyroscope for yaw, accelerometer for pitch and roll | Gravity says nothing about a turn about the vertical; the accelerometer gives an absolute horizon the gyroscope would drift from |
+| Exposure and focus locked at the first photo | Photos that match in brightness and sharpness; gain compensation only has to take up small differences |
+| Single RAW frame per photo, no HDR or night mode | A merged burst takes longer, and moving hands between burst frames would blur the overlaps |
+| Spherical projection | Handles wide and up to full-turn sweeps without stretching the ends; straight horizon |
+| Alignment on the photos, sensors only as a starting point | The sensors are a few degrees off; seams need a fraction of a pixel |
+| Minimum match correlation 0.15 | Rooms match right at low correlations (changing TV pictures, parallax); at 0.25, a correct match rejected at the coarse scale could not be found again at the fine one and the seam was doubled. A pair with nothing to match (sky, white wall) stays well below and keeps the sensors' place |
+| Shift turned into a rotation about the overlap's middle | Turning yaw and pitch about the photo's own centre also tilts the picture at the overlap; chaining corrections as whole rotations showed false roll in outer photos |
+| Narrow seam band | A wide blend doubles moving things and near objects across the whole overlap |
+| At most 5 % stretch | Fills part of the wavy edges without visible distortion; the rest is cropped |
+| Three overlaps, chosen by the user | Real tests: 1/3 stitches landscapes well, rooms showed seams that 1/2 and 2/3 fix |
+
+**Limits.** Objects close to the camera shift between photos (parallax),
+because the phone turns about the hand and not about the lens. They can stay
+soft or slightly doubled at a seam at any overlap. Things that move between
+photos can be cut at a seam. A pair with nothing to match keeps the sensors'
+place, good to a degree or two.
+
+**Debugging.** `~/Pictures/ProCam/procam-capture.log` logs every panorama
+photo, e.g. `panorama photo index=1 yaw=36.43 shutter_yaw=36.10 pitch=0.17
+roll=1.04`, and each stitch with its overlap. The `panorama` report in the
+result's JSON shows what alignment corrected. With **Keep every burst frame**
+on, the session folder with all photos and their sidecars stays for
+re-stitching on a desktop. `tests/tst_panoramastitch.cpp` stitches synthetic
+scenes with known sensor errors (see [Tests](#tests); build it like the
+others, from `tests/panoramastitch.pro`), and `tests/panorama.js` covers the
+session's arithmetic.
+
 ## Building
 
 You need the [Sailfish SDK](https://docs.sailfishos.org/Tools/Sailfish_SDK/)
@@ -190,8 +353,8 @@ qmake ../../tests/rawpipeline.pro && make -j"$(nproc)"
 QT_QPA_PLATFORM=offscreen ./tst_rawpipeline       # RAW pipeline on synthetic bursts
 ```
 
-`tests/rawbracket.pro`, `tests/previewaids.pro` and `tests/previewsize.pro`
-build the same way. The pipeline tests take a few environment variables:
+`tests/rawbracket.pro`, `tests/previewaids.pro`, `tests/previewsize.pro` and
+`tests/panoramastitch.pro` build the same way. The pipeline tests take a few environment variables:
 
 | Variable | Effect |
 |---|---|

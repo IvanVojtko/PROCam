@@ -408,7 +408,8 @@ SettingsOverlay {
             visible: captureButton.panoramaDone
             opacity: captureButton.enabled ? 1.0 : Theme.opacityLow
             color: Theme.rgba("black", captureButton.pressed ? 0.6 : 0.35)
-            border.width: Math.max(2, Math.round(Theme.paddingSmall / 2))
+            // As thick as the check mark's line (a 32nd of the icon).
+            border.width: Math.max(1, Math.round(Theme.iconSizeMedium / 32))
             border.color: Theme.lightPrimaryColor
 
             Image {
@@ -416,7 +417,7 @@ SettingsOverlay {
                 width: Theme.iconSizeMedium
                 height: width
                 sourceSize: Qt.size(width, height)
-                source: "panorama-done.svg"
+                source: "image://theme/icon-m-accept?" + Theme.lightPrimaryColor
             }
         }
 
