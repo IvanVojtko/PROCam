@@ -415,8 +415,12 @@ PinchArea {
                             height: width
                             enabled: !overlay.panoramaStarted && !!captureView && !captureView.captureBusy
                             opacity: enabled ? 1.0 : Theme.opacityLow
-                            onClicked: Settings.global.panoramaOverlap
-                                       = PanoramaMath.nextOverlap(Settings.global.panoramaOverlap)
+                            onClicked: {
+                                var next = PanoramaMath.nextOverlap(Settings.global.panoramaOverlap)
+                                Settings.global.panoramaOverlap = next
+                                //% "%1 photo overlap"
+                                videoNotice.show(qsTrId("procam-panorama-overlap").arg(PanoramaMath.overlapLabel(next)))
+                            }
 
                             Rectangle {
                                 anchors.fill: parent
@@ -424,11 +428,12 @@ PinchArea {
                                 color: Theme.rgba("black", panoramaOverlap.pressed ? 0.6 : 0.4)
                             }
 
-                            Label {
+                            Image {
                                 anchors.centerIn: parent
-                                text: PanoramaMath.overlapLabel(Settings.global.panoramaOverlap)
-                                font.pixelSize: Theme.fontSizeSmall
-                                color: panoramaOverlap.pressed ? Theme.highlightColor : Theme.lightPrimaryColor
+                                width: Theme.iconSizeSmallPlus
+                                height: width
+                                sourceSize: Qt.size(width, height)
+                                source: "../capture/" + PanoramaMath.overlapIcon(Settings.global.panoramaOverlap)
                             }
                         }
 
@@ -444,7 +449,8 @@ PinchArea {
                             Rectangle {
                                 anchors.fill: parent
                                 radius: width / 2
-                                color: Theme.rgba("black", panoramaCancel.pressed ? 0.6 : 0.4)
+                                // As a chosen lens's button: the ambience's colour.
+                                color: Theme.rgba(Theme.highlightBackgroundColor, panoramaCancel.pressed ? 0.8 : 0.6)
                             }
 
                             Image {
@@ -849,7 +855,7 @@ PinchArea {
     }
 
     // A short note under the top bar, for a few seconds (no stabilization
-    // at 60 fps and in slow motion).
+    // at 60 fps and in slow motion, the panorama overlap just chosen).
     FloatingChip {
         id: videoNotice
 
@@ -911,7 +917,8 @@ PinchArea {
 
         property bool justSaved
         readonly property int stitching: !!captureView && !!captureView.panorama ? captureView.panorama.stitching : 0
-        readonly property bool shown: (stitching > 0 || justSaved) && !overlay._exposed
+        // Gives way to a note in the same place.
+        readonly property bool shown: (stitching > 0 || justSaved) && !overlay._exposed && !videoNotice.shown
                                       && !(!!captureView && captureView.recording)
 
         x: floatingTopBar.x + (floatingTopBar.width - width) / 2

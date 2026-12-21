@@ -39,6 +39,8 @@ Item {
                                                         2 * PanoramaMath.AimTolerance * pixelsPerDegree))
     readonly property real ringSize: dotSize + Math.round(2 * PanoramaMath.AimTolerance * pixelsPerDegree)
     readonly property bool levelShown: !!session && session.levelValid && !session.level
+    // "Not yet": the ring while not level, a dot once aimed at.
+    readonly property color cueColor: "#ffcc00"
 
     // Aiming ring.
     Rectangle {
@@ -51,7 +53,7 @@ Item {
         radius: width / 2
         color: "transparent"
         border.width: Math.max(2, Math.round(Theme.paddingSmall / 2))
-        border.color: root.levelShown ? "#ffcc00" : Theme.lightPrimaryColor
+        border.color: root.levelShown ? root.cueColor : Theme.lightPrimaryColor
 
         // Which way to turn the phone: rotate (roll) first, then tilt.
         Image {
@@ -93,7 +95,8 @@ Item {
             // is always shown.
             x: Math.max(margin, Math.min(root.width - margin, root.centreX + offset.x)) - width / 2
             y: Math.max(margin, Math.min(root.height - margin, root.centreY + offset.y)) - height / 2
-            color: aimed ? Theme.rgba("#40c040", 0.75) : Theme.rgba("#2030ff", 0.7)
+            // The ambience's colour, the ring's yellow once aimed at.
+            color: aimed ? Theme.rgba(root.cueColor, 0.75) : Theme.rgba(Theme.highlightBackgroundColor, 0.7)
         }
     }
 

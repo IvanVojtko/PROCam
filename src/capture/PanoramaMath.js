@@ -28,6 +28,8 @@ function _overlapIndex(label)
 // An overlap button label as shown, and its share.
 function overlapLabel(label) { return Overlaps[_overlapIndex(label)].label }
 function overlapValue(label) { return Overlaps[_overlapIndex(label)].value }
+// The overlap button's icon: panorama-overlap-1-3.svg for 1/3.
+function overlapIcon(label) { return "panorama-overlap-" + overlapLabel(label).replace("/", "-") + ".svg" }
 
 // The overlap after label, as the button cycles: 1/3, 1/2, 2/3, 1/3...
 function nextOverlap(label)

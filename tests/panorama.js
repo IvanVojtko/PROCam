@@ -155,4 +155,14 @@ assert(/if \(frames\.length === 0\) \{\s*_rebaseYaw\(exposedYaw\)/.test(session)
 assert(session.includes('session._rememberYaw(t)'));
 const stitcherHeader = fs.readFileSync(path.join(__dirname, '../src/panoramastitcher.h'), 'utf8');
 assert(stitcherHeader.includes('Q_INVOKABLE double exposureStamp(const QString &framePath, double readingUs) const;'));
+// The overlap button shows an icon per overlap, each one there is.
+for (const o of math.Overlaps) {
+    const icon = math.overlapIcon(o.label);
+    assert(fs.existsSync(base + icon), icon);
+}
+assert.strictEqual(math.overlapIcon('1/2'), 'panorama-overlap-1-2.svg');
+assert.strictEqual(math.overlapIcon('bogus'), 'panorama-overlap-1-3.svg');
+const settingsOverlay = fs.readFileSync(path.join(__dirname, '../src/settings/SettingsOverlay.qml'), 'utf8');
+assert(settingsOverlay.includes('PanoramaMath.overlapIcon(Settings.global.panoramaOverlap)'));
+assert(settingsOverlay.includes('videoNotice.show(qsTrId("procam-panorama-overlap")'));
 console.log('panorama.js: all tests passed');
