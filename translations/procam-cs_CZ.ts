@@ -1305,5 +1305,54 @@
             <source>Thirds grid</source>
             <translation>Mřížka třetin</translation>
         </message>
+        <message id="procam-panorama-could-not-start">
+            <location filename="../src/capture/PanoramaSession.qml" line="133" />
+            <source>Could not start the panorama</source>
+            <translation>Nepodařilo se spustit režim panoramatických fotografií</translation>
+        </message>
+        <message id="procam-panorama-first-photo">
+            <location filename="../src/capture/PanoramaOverlay.qml" line="129" />
+            <source>Take the first photo, then turn to the dots</source>
+            <translation>Pořiďte první fotografii, poté se otočte k tečkám</translation>
+        </message>
+        <message id="procam-panorama-hold-still">
+            <location filename="../src/capture/PanoramaOverlay.qml" line="121" />
+            <source>Hold still, capturing…</source>
+            <translation>Nehýbejte se, pořizuji fotku…</translation>
+        </message>
+        <message id="procam-panorama-keep-level">
+            <location filename="../src/capture/PanoramaOverlay.qml" line="125" />
+            <source>Keep the phone in portrait orientation and level</source>
+            <translation>Držte telefon na výšku a vodorovně</translation>
+        </message>
+        <message id="procam-panorama-overlap">
+            <location filename="../src/settings/SettingsOverlay.qml" line="424" />
+            <source>%1 photo overlap</source>
+            <translation>Překrytí fotografií %1</translation>
+        </message>
+        <message id="procam-panorama-photo-count" numerus="yes">
+            <location filename="../src/capture/PanoramaOverlay.qml" line="148" />
+            <source>%n photo(s)</source>
+            <translation>
+                <numerusform>%n fotografie</numerusform>
+                <numerusform>%n fotografie</numerusform>
+                <numerusform>%n fotografií</numerusform>
+            </translation>
+        </message>
+        <message id="procam-panorama-saved">
+            <location filename="../src/settings/SettingsOverlay.qml" line="949" />
+            <source>Panorama saved</source>
+            <translation>Panoramatická fotografie uložena</translation>
+        </message>
+        <message id="procam-panorama-saving">
+            <location filename="../src/settings/SettingsOverlay.qml" line="947" />
+            <source>Saving panorama… %1%</source>
+            <translation>Ukládání panoramatické fotografie… %1 %</translation>
+        </message>
+        <message id="procam-panorama-stitch-failed">
+            <location filename="../src/capture/PanoramaSession.qml" line="457" />
+            <source>Could not stitch the panorama (%1); its photos are saved one by one</source>
+            <translation>Panorama se nepodařilo složit (%1); fotografie jsou uloženy jednotlivě</translation>
+        </message>
     </context>
 </TS>

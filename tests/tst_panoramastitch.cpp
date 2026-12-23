@@ -272,6 +272,42 @@ int main()
         assert(std::fabs(r.poses[1].roll) < 1e-12 && r.pairs[0].shiftRoll == 0);
     }
 
+    // As full a turn as is offered (PanoramaMath.targets: 1/3 overlap of a
+    // 50 degree field, ten photos, 350 degrees), its end photos tilted and
+    // aimed outwards within the tolerances: together they pass a full turn.
+    // The ends that show the same are trimmed, not the panorama refused.
+    {
+        const double one[3] = {1, 1, 1};
+        const double wide = 0.5 * w / std::tan(radians(25)), step = 50.0 * 2 / 3;
+        std::vector<QImage> ring;
+        std::vector<Frame> turn;
+        for (int i = -4; i <= 5; ++i) {
+            const double outwards = i == -4 ? -1 : i == 5 ? 1 : 0;
+            const Pose pose = {radians(i * step + 3 * outwards), 0, radians(5 * outwards)};
+            ring.push_back(photograph(scene, pose, wide, w, h, one));
+            Frame frame;
+            frame.size = QSize(w, h);
+            frame.focalPx = wide;
+            frame.index = i;
+            frame.pose = pose;
+            turn.push_back(frame);
+        }
+        const Result r = stitch(turn, [&](int i, const QSize &size) {
+            return ring[size_t(i)].scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }, options);
+        std::printf("full turn: %dx%d of canvas %d, fov %.1f deg %s\n", r.image.width(), r.image.height(),
+                    r.canvas.width(), r.fieldOfViewDegrees, qPrintable(r.error));
+        assert(r.error.isEmpty() && !r.image.isNull());
+        assert(r.fieldOfViewDegrees > 345 && r.fieldOfViewDegrees <= 360);
+        for (const PairReport &pair : r.pairs) assert(pair.matched);
+        // Picture everywhere, to the trimmed ends.
+        for (int y = 0; y < r.image.height(); ++y) {
+            const uchar *line = r.image.constScanLine(y);
+            for (int x = 0; x < r.image.width(); ++x)
+                assert(line[3 * x] + line[3 * x + 1] + line[3 * x + 2] > 15);
+        }
+    }
+
     // PANORAMA_BENCH=1: the sweep at the size of a phone's photos (the
     // photos enlarged 8 times), for the time and memory it takes.
     if (std::getenv("PANORAMA_BENCH")) {

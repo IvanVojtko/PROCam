@@ -165,4 +165,35 @@ assert.strictEqual(math.overlapIcon('bogus'), 'panorama-overlap-1-3.svg');
 const settingsOverlay = fs.readFileSync(path.join(__dirname, '../src/settings/SettingsOverlay.qml'), 'utf8');
 assert(settingsOverlay.includes('PanoramaMath.overlapIcon(Settings.global.panoramaOverlap)'));
 assert(settingsOverlay.includes('videoNotice.show(qsTrId("procam-panorama-overlap")'));
+// Exposure: automatic exposure applies no pair (0 is no lock), so the lock
+// is what the first photo was taken with, within the manual limits.
+{
+    const limits = { isoMin: 100, isoMax: 6400, timeMin: 100000, timeMax: 200000000 };
+    const plain = v => JSON.parse(JSON.stringify(v));
+    assert.deepStrictEqual(plain(math.lockedExposure(4848, 49992000, limits)), { iso: 4848, timeNs: 49992000 });
+    assert.deepStrictEqual(plain(math.lockedExposure(12800, 40000000, limits)), { iso: 6400, timeNs: 80000000 });
+    assert.deepStrictEqual(plain(math.lockedExposure(12800, 150000000, limits)), { iso: 6400, timeNs: 200000000 });
+    assert.strictEqual(math.lockedExposure(0, 0, limits), null);
+    assert.strictEqual(math.lockedExposure(100, 1e7, { isoMin: 0, isoMax: 0, timeMin: 0, timeMax: 0 }), null);
+}
+assert(session.includes('if (frames.length === 0) _lockExposure(path)'));
+assert(session.includes('if (!control.manualSupported) return'));
+assert(!/locked(Iso|TimeNs) = captureView/.test(session));
+// Main camera at 1x: no flip by swiping, no pinch zoom, and another camera
+// chosen elsewhere ends the panorama.
+assert(/function flipCamera\(\) \{[^}]*if \(panoramaMode\) return/.test(settingsOverlay));
+assert(/onZoomRequested: \{[^}]*if \(settingsOverlay\.panoramaMode\) return/.test(capture));
+assert(/onDeviceIdChanged: \{[^}]*session\._end\(\)\s*Settings\.panorama = false/.test(session));
+// Recorded before each photo is taken, and looked for at the next start.
+assert(session.indexOf('stitcher.recordSession(sessionDirectory, frames.concat(')
+       < session.indexOf('captureView.camera.captureImage()'));
+assert(session.includes('stitcher.recoverSessions(searched'));
+// Every text of panorama mode is in the Czech translation.
+{
+    const czech = fs.readFileSync(path.join(__dirname, '../translations/procam-cs_CZ.ts'), 'utf8');
+    const overlay = fs.readFileSync(base + 'PanoramaOverlay.qml', 'utf8');
+    const ids = (session + overlay + settingsOverlay).match(/procam-panorama-[a-z-]+(?=")/g);
+    assert(ids.length > 8);
+    for (const id of ids) assert(czech.includes(`<message id="${id}"`), id);
+}
 console.log('panorama.js: all tests passed');

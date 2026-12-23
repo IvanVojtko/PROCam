@@ -64,6 +64,8 @@ PinchArea {
     // switches photo and video.
     function flipCamera() {
         if (!camera2BottomDeck.active || !captureView || captureView.captureBusy || captureView.recording) return
+        // Panoramas are taken with the main camera only.
+        if (panoramaMode) return
         // The same flip as the deck's button, in photo and video.
         cameraSwitchButtons.flip()
     }

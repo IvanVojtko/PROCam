@@ -48,6 +48,8 @@ SettingsOverlay {
                  && !settingsOverlay._pinchActive
                  && !settingsOverlay.orientationTransitionRunning
         onZoomRequested: {
+            // Panoramas are taken at 1x (pinching does not ask `allowed`).
+            if (settingsOverlay.panoramaMode) return
             if (captureView._camera2PreviewActive) {
                 captureView.camera2Zoom = value
             } else {

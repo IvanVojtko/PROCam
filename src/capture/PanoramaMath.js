@@ -58,8 +58,8 @@ var SteadyMs = 300
 // A phone's main camera, when the camera does not say (degrees across the
 // long and short sides of the sensor).
 var DefaultFieldOfView = { "long": 65, "short": 50 }
-// Room left so the two ends of a full turn never overlap each other
-// (the stitcher does not wrap round).
+// Room left so that the two ends of a full turn hardly overlap (the
+// stitcher does not join them; what they both show it trims).
 var FullTurnMargin = 5
 
 function clamp(value, low, high) { return Math.max(low, Math.min(high, value)) }
@@ -149,6 +149,17 @@ function level(rollDegrees, pitchDegrees, wasLevel, rollTolerance, pitchToleranc
         "rotate": isLevel ? "" : rollDegrees > r ? "ccw" : rollDegrees < -r ? "cw" : "",
         "tilt": isLevel ? "" : pitchDegrees > p ? "down" : pitchDegrees < -p ? "up" : ""
     }
+}
+
+// The exposure to lock from the one a photo was taken with, within the
+// camera's manual limits (ExposureMath.limits): what the sensitivity cannot
+// give the time does. Null when there is none to lock.
+function lockedExposure(iso, timeNs, limits)
+{
+    if (!(iso > 0) || !(timeNs > 0) || !(limits.isoMax > 0) || !(limits.timeMax > 0)) return null
+    var i = Math.round(clamp(iso, limits.isoMin, limits.isoMax))
+    var time = iso === i ? timeNs : timeNs * iso / i
+    return { "iso": i, "timeNs": Math.round(clamp(time, limits.timeMin, limits.timeMax)) }
 }
 
 // The next photos: one step left of the leftmost taken and one right of the

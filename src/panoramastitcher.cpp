@@ -6,9 +6,9 @@
 #include "gyrotrace.h"
 #include "lenscorrection.h"
 #include "panoramastitch.h"
+#include "panoramastore.h"
 #include "photostage.h"
 
-#include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
@@ -18,7 +18,6 @@
 #include <QImageWriter>
 #include <QJsonArray>
 #include <QJsonDocument>
-#include <QLocale>
 #include <QSaveFile>
 #include <QtConcurrent>
 
@@ -27,26 +26,12 @@
 
 namespace {
 
-// Session folders: hidden, so the gallery and media scanners skip them, and
-// named so that discardSession() never removes anything else.
-const QLatin1String SessionPrefix(".panorama-");
-
-QString sidecarPath(const QString &photoPath)
-{
-    const QFileInfo info(photoPath);
-    return info.absolutePath() + QLatin1Char('/') + info.completeBaseName() + QLatin1String(".json");
-}
+using PanoramaStore::sidecarPath;
 
 QJsonObject readJson(const QString &path)
 {
     QFile file(path);
     return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
-}
-
-bool isSessionDirectory(const QString &path)
-{
-    const QFileInfo info(path);
-    return !path.isEmpty() && info.isDir() && info.fileName().startsWith(SessionPrefix);
 }
 
 // The size a reader delivers once it has turned the picture upright.
@@ -70,6 +55,8 @@ PanoramaStitcher::PanoramaStitcher(QObject *parent)
         const Outcome outcome = m_watcher.result();
         m_running = false;
         m_progress = 0;
+        unlockSession(m_runningSession);
+        m_runningSession.clear();
         emit progressChanged();
         emit pendingChanged();
         emit stitched(outcome.path, outcome.error, outcome.rescued);
@@ -81,23 +68,86 @@ PanoramaStitcher::~PanoramaStitcher()
 {
     // The worker reports progress to this object.
     m_watcher.waitForFinished();
+    // Panoramas still queued stay recorded, for the next start.
+    for (int handle : m_locks) PanoramaStore::unlock(handle);
 }
 
 QString PanoramaStitcher::createSession(const QString &photoDirectory)
 {
-    if (photoDirectory.isEmpty()) return QString();
-    const QString stamp = QLocale::c().toString(QDateTime::currentDateTime(), QStringLiteral("yyyyMMdd_HHmmss_zzz"));
-    const QString path = QDir(photoDirectory).filePath(SessionPrefix + stamp);
-    if (!QDir().mkpath(path) || !QFileInfo(path).isWritable()) {
-        qWarning() << "Panorama: cannot create the session folder" << path;
-        return QString();
-    }
+    const QString path = PanoramaStore::create(photoDirectory);
+    if (!path.isEmpty()) m_locks.insert(path, PanoramaStore::lock(path));
     return path;
+}
+
+void PanoramaStitcher::unlockSession(const QString &sessionDirectory)
+{
+    if (m_locks.contains(sessionDirectory)) PanoramaStore::unlock(m_locks.take(sessionDirectory));
 }
 
 void PanoramaStitcher::discardSession(const QString &sessionDirectory)
 {
-    if (isSessionDirectory(sessionDirectory)) QDir(sessionDirectory).removeRecursively();
+    PanoramaStore::remove(sessionDirectory);
+    unlockSession(sessionDirectory);
+}
+
+bool PanoramaStitcher::recordSession(const QString &sessionDirectory, const QVariantList &frames,
+                                     qreal fallbackFieldOfView)
+{
+    PanoramaStore::Record record;
+    record.frames = frames;
+    record.fieldOfView = fallbackFieldOfView;
+    return PanoramaStore::write(sessionDirectory, record);
+}
+
+void PanoramaStitcher::recoverSessions(const QString &photoDirectory, int jpegQuality, bool keepFrames)
+{
+    for (const QString &session : PanoramaStore::sessions(photoDirectory)) {
+        const int handle = PanoramaStore::lock(session);
+        if (handle < 0) continue; // in use
+        const PanoramaStore::Plan plan = PanoramaStore::plan(session);
+        const PanoramaStore::Record &record = plan.record;
+        Job job;
+        job.frames = record.frames;
+        job.sessionDirectory = session;
+        job.fallbackFieldOfView = record.fieldOfView;
+        // Not complete yet when it was left: as the settings are now.
+        const bool queued = !record.target.isEmpty();
+        job.targetPath = queued ? record.target : PanoramaStore::targetFor(session, QStringLiteral("_pano"));
+        job.jpegQuality = queued && record.jpegQuality > 0 ? record.jpegQuality : jpegQuality;
+        job.keepFrames = queued ? record.keepFrames : keepFrames;
+        job.attempts = record.attempts;
+        switch (plan.action) {
+        case PanoramaStore::Plan::Skip:
+            break;
+        case PanoramaStore::Plan::Remove:
+            PanoramaStore::remove(session);
+            break;
+        case PanoramaStore::Plan::Forget:
+            PanoramaStore::forget(session);
+            break;
+        case PanoramaStore::Plan::Photos: {
+            QStringList photos;
+            if (job.frames.size() == 1) {
+                const QString path = keepPhoto(job.frames.first().toMap().value(QStringLiteral("path")).toString(),
+                                               PanoramaStore::targetFor(session, QString()));
+                if (!path.isEmpty()) photos.append(path);
+            } else {
+                photos = rescue(job);
+            }
+            // Only once every photo is out of it.
+            if (photos.size() == job.frames.size()) PanoramaStore::remove(session);
+            qWarning() << "Panorama: recovered" << photos.size() << "photos of" << session;
+            if (!photos.isEmpty()) emit recovered(photos);
+            break;
+        }
+        case PanoramaStore::Plan::Stitch:
+            qWarning() << "Panorama: finishing" << session << "with" << job.frames.size() << "photos";
+            m_locks.insert(session, handle);
+            enqueue(job);
+            continue; // stays locked
+        }
+        PanoramaStore::unlock(handle);
+    }
 }
 
 bool PanoramaStitcher::stitch(const QVariantList &frames, const QString &sessionDirectory,
@@ -112,17 +162,38 @@ bool PanoramaStitcher::stitch(const QVariantList &frames, const QString &session
     job.jpegQuality = jpegQuality;
     job.fallbackFieldOfView = fallbackFieldOfView;
     job.keepFrames = keepFrames;
+    enqueue(job);
+    return true;
+}
+
+bool PanoramaStitcher::record(const Job &job)
+{
+    PanoramaStore::Record record;
+    record.frames = job.frames;
+    record.fieldOfView = job.fallbackFieldOfView;
+    record.target = job.targetPath;
+    record.jpegQuality = job.jpegQuality;
+    record.keepFrames = job.keepFrames;
+    record.attempts = job.attempts;
+    return PanoramaStore::write(job.sessionDirectory, record);
+}
+
+void PanoramaStitcher::enqueue(const Job &job)
+{
+    record(job);
     m_queue.append(job);
     emit pendingChanged();
     startNext();
-    return true;
 }
 
 void PanoramaStitcher::startNext()
 {
     if (m_running || m_queue.isEmpty()) return;
-    const Job job = m_queue.takeFirst();
+    Job job = m_queue.takeFirst();
     m_running = true;
+    m_runningSession = job.sessionDirectory;
+    ++job.attempts;
+    record(job);
     m_watcher.setFuture(QtConcurrent::run(&PanoramaStitcher::run, job, this));
 }
 
@@ -144,6 +215,19 @@ bool PanoramaStitcher::movePhoto(const QString &from, const QString &to)
 QString PanoramaStitcher::keepPhoto(const QString &framePath, const QString &targetPath)
 {
     return movePhoto(framePath, targetPath) ? targetPath : QString();
+}
+
+QVariantMap PanoramaStitcher::photoExposure(const QString &framePath) const
+{
+    const QJsonObject sidecar = readJson(sidecarPath(framePath));
+    const double iso = sidecar.value(QStringLiteral("iso")).toDouble();
+    const double time = sidecar.value(QStringLiteral("exposure_time_ns")).toDouble();
+    QVariantMap result;
+    if (iso > 0 && time > 0) {
+        result.insert(QStringLiteral("iso"), iso);
+        result.insert(QStringLiteral("timeNs"), time);
+    }
+    return result;
 }
 
 double PanoramaStitcher::exposureStamp(double sensorTimestampNs, double exposureNs, double readingUs,
@@ -171,10 +255,9 @@ double PanoramaStitcher::exposureStamp(const QString &framePath, double readingU
 
 // Nothing is lost when the stitch fails: the photos become photos of their
 // own, named after the panorama, from left to right.
-PanoramaStitcher::Outcome PanoramaStitcher::failed(const Job &job, const QString &error)
+QStringList PanoramaStitcher::rescue(const Job &job)
 {
-    Outcome outcome;
-    outcome.error = error;
+    QStringList rescued;
     QList<QPair<int, QString>> frames;
     for (const QVariant &value : job.frames) {
         const QVariantMap map = value.toMap();
@@ -191,9 +274,18 @@ PanoramaStitcher::Outcome PanoramaStitcher::failed(const Job &job, const QString
             path = target.absolutePath() + QLatin1Char('/') + target.completeBaseName()
                     + QStringLiteral("_%1.").arg(number++) + target.suffix();
         } while (QFileInfo::exists(path));
-        if (QFileInfo::exists(frame.second) && movePhoto(frame.second, path)) outcome.rescued.append(path);
+        if (QFileInfo::exists(frame.second) && movePhoto(frame.second, path)) rescued.append(path);
     }
-    if (!job.keepFrames && isSessionDirectory(job.sessionDirectory)) QDir(job.sessionDirectory).removeRecursively();
+    return rescued;
+}
+
+PanoramaStitcher::Outcome PanoramaStitcher::failed(const Job &job, const QString &error)
+{
+    Outcome outcome;
+    outcome.error = error;
+    outcome.rescued = rescue(job);
+    if (job.keepFrames) PanoramaStore::forget(job.sessionDirectory);
+    else PanoramaStore::remove(job.sessionDirectory);
     qWarning() << "Panorama:" << error << "- saved" << outcome.rescued.size() << "photos instead";
     return outcome;
 }
@@ -365,9 +457,8 @@ PanoramaStitcher::Outcome PanoramaStitcher::run(const Job &job, PanoramaStitcher
         json.write(QJsonDocument(info).toJson(QJsonDocument::Indented));
         json.commit();
     }
-    if (!job.keepFrames) {
-        if (isSessionDirectory(job.sessionDirectory)) QDir(job.sessionDirectory).removeRecursively();
-    }
+    if (job.keepFrames) PanoramaStore::forget(job.sessionDirectory);
+    else PanoramaStore::remove(job.sessionDirectory);
     qDebug() << "Panorama:" << job.targetPath << result.image.size() << "from" << frames.size() << "photos in"
              << timer.elapsed() << "ms";
     outcome.path = job.targetPath;

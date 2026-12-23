@@ -190,7 +190,10 @@ folders, the background job, files) and
    dots. Level and not level have 30 % hysteresis so the hint doesn't flicker
    at the edge. The rotate/tilt icon in the ring shows which way to correct.
    The first photo fixes the exposure (ISO and shutter time) and focus for
-   the whole panorama, so the photos match.
+   the whole panorama, so the photos match. With automatic exposure, the pair
+   it was taken with is read from its JSON and set as a manual exposure for
+   the others; a camera without manual exposure stays automatic. Zoom and
+   camera switching are off.
 3. **Targets.** The next photos are one step left of the leftmost photo and
    one step right of the rightmost. A step is the photo's width angle (the
    sensor's short side) times one minus the overlap. The overlap button (where
@@ -198,7 +201,9 @@ folders, the background job, files) and
    first photo. 1/3 is enough for landscapes; in rooms, near objects shift
    between photos (parallax), and 1/2 or 2/3 leave the stitcher more to match
    and narrower seams. No more targets are offered once a further photo
-   would complete a full turn.
+   would complete a full turn. If the end photos still pass it (aimed a
+   little outwards, or tilted), both ends show the same and the stitcher
+   trims them to one turn.
 4. **Auto capture.** A dot is taken when the phone is level, turning slower
    than 4°/s and the dot is within 3° of the ring's centre, held for 300 ms.
    "Hold still, capturing..." stays up until the frame is exposed.
@@ -223,8 +228,8 @@ appear in the gallery.
   accelerometer alone cannot measure a turn about the vertical.
 - **Yaw at the exposure, not at the press.** A photo is exposed about
   250-300 ms after the shutter command, and the hand moves in between. In
-  real tests the first pair needed 1-5.6° of yaw correction, mostly from
-  the tap on the shutter. The session
+  real tests that was up to 0.9° for the first photo, which the shutter tap
+  moves most. The session
   keeps the last 12 s of yaw readings. When a photo is saved, its sensor
   timestamp (in its JSON sidecar, on the same boot-time clock as the gyroscope)
   gives the middle of its exposure, and the yaw there is the photo's. The
@@ -288,6 +293,16 @@ which keeps the photos for analysis. If stitching fails, nothing is lost: the
 photos are saved as `<time>_pano_1.jpg`, `_pano_2.jpg`... from left to right.
 On the Jolla Phone 2 a 3-photo panorama took about 2.4 s to stitch and a
 5-photo one about 4.9 s.
+
+A panorama survives ProCam being ended. Before each photo, `session.json` in
+the session folder records the photos, their directions and (once complete)
+the target name; it goes when the panorama is saved. At the next start a
+folder that still has one is stitched as far as it was taken. A single photo
+is saved as a photo, and so are the photos of a panorama whose stitching has
+ended ProCam twice. A session in use, also by the lock screen camera, is
+locked (`flock`) and left alone. This is in
+[`src/panoramastore.cpp`](src/panoramastore.cpp), tested by
+`tests/panoramastore.pro`.
 
 ### Decisions and their reasons
 
@@ -353,8 +368,9 @@ qmake ../../tests/rawpipeline.pro && make -j"$(nproc)"
 QT_QPA_PLATFORM=offscreen ./tst_rawpipeline       # RAW pipeline on synthetic bursts
 ```
 
-`tests/rawbracket.pro`, `tests/previewaids.pro`, `tests/previewsize.pro` and
-`tests/panoramastitch.pro` build the same way. The pipeline tests take a few environment variables:
+`tests/rawbracket.pro`, `tests/previewaids.pro`, `tests/previewsize.pro`,
+`tests/panoramastitch.pro` and `tests/panoramastore.pro` build the same way.
+The pipeline tests take a few environment variables:
 
 | Variable | Effect |
 |---|---|

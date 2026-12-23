@@ -5,6 +5,7 @@ import QtQuick 2.0
 import QtSensors 5.0
 import com.procam.camera 1.0
 import "PanoramaMath.js" as PanoramaMath
+import "ExposureMath.js" as ExposureMath
 
 // Panorama mode (the PANORAMA tab): point and shoot, then turn to the next
 // dot. The first photo is taken with the shutter, with the phone upright and
@@ -75,13 +76,15 @@ Item {
     // Panoramas being stitched, and the progress of the current one.
     readonly property int stitching: stitcher.pending
     readonly property real stitchProgress: stitcher.progress
-    // The first photo's exposure, which every other photo is taken at.
+    // The first photo's exposure, which every other photo is taken at (0
+    // while the first is being taken, or without manual exposure).
     property int lockedIso: 0
     property real lockedTimeNs: 0
 
     property int _pendingIndex: 0
     property var _pendingPose: null
     property string _pendingPath
+    property var _pendingExposure: null
     property bool _finishRequested: false
     property bool _cancelRequested: false
     property bool _focusHeld: false
@@ -160,9 +163,9 @@ Item {
     function frameSaved(path) {
         if (!ownsPath(path)) return
         capturing = false
+        if (frames.length === 0) _lockExposure(path)
         // The turn when the photo was exposed, a quarter of a second or so
-        // after the shutter: the phone may have moved in between (the first
-        // photo by the press itself, by degrees).
+        // after the shutter: the phone may have moved in between.
         var pressYaw = _pendingPose.yaw
         var stamp = _lastGyroUs > 0 ? stitcher.exposureStamp(path, _lastGyroUs) : 0
         var exposedYaw = stamp > 0 ? PanoramaMath.valueAt(_yawTimes, _yawValues, stamp) : NaN
@@ -176,6 +179,7 @@ Item {
         }
         frames = frames.concat([{ "path": path, "index": _pendingIndex, "yaw": _pendingPose.yaw,
                                   "pitch": _pendingPose.pitch, "roll": _pendingPose.roll }])
+        stitcher.recordSession(sessionDirectory, frames, fieldOfView["long"])
         minIndex = Math.min(minIndex, _pendingIndex)
         maxIndex = Math.max(maxIndex, _pendingIndex)
         captureView.cameraExtensions.logCaptureEvent("panorama photo index=" + _pendingIndex
@@ -213,6 +217,13 @@ Item {
         _pendingIndex = index
         _pendingPose = { "yaw": yaw, "pitch": pitch, "roll": roll }
         _pendingPath = sessionDirectory + "/" + PanoramaMath.frameName(index)
+        // For recovery, should ProCam end before the photo is saved.
+        stitcher.recordSession(sessionDirectory, frames.concat([{ "path": _pendingPath, "index": index,
+                                   "yaw": yaw, "pitch": pitch, "roll": roll }]), fieldOfView["long"])
+        var exposure = captureView.exposureControl
+        _pendingExposure = exposure.appliedIso > 0 && exposure.appliedTime > 0
+                ? { "iso": exposure.appliedIso, "timeNs": exposure.appliedTime, "manual": true }
+                : { "iso": exposure.actualIso, "timeNs": exposure.actualTime, "manual": false }
         capturing = true
         if (first) captureView._holdPanoramaFocus(true)
         captureView.camera.captureImage()
@@ -222,13 +233,27 @@ Item {
             if (first) _unlock()
             return false
         }
-        if (first) {
-            // From now on every photo at the first one's exposure (taken
-            // above at the applied pair).
-            lockedIso = captureView.exposureControl.appliedIso
-            lockedTimeNs = captureView.exposureControl.appliedTime
-        }
         return true
+    }
+
+    // From now on every photo at the first one's exposure: the pair set in
+    // Pro mode, or with automatic exposure (nothing applied) the one the
+    // photo says it was taken with; the viewfinder's reading at the shutter
+    // can be a step off.
+    function _lockExposure(path) {
+        var control = captureView.exposureControl
+        if (!control.manualSupported) return
+        var taken = _pendingExposure
+        if (!taken.manual) {
+            var saved = stitcher.photoExposure(path)
+            if (saved.iso > 0 && saved.timeNs > 0) taken = saved
+        }
+        var pair = PanoramaMath.lockedExposure(taken.iso, taken.timeNs, ExposureMath.limits(control.capabilities))
+        if (!pair) return
+        lockedIso = pair.iso
+        lockedTimeNs = pair.timeNs
+        captureView.cameraExtensions.logCaptureEvent("panorama exposure lock iso=" + pair.iso
+                                               + " shutter=" + pair.timeNs)
     }
 
     // Counts the turn from `offset` (degrees) on, the remembered one too.
@@ -272,6 +297,7 @@ Item {
         _cancelRequested = false
         _pendingPath = ""
         _pendingPose = null
+        _pendingExposure = null
         _unlock()
     }
 
@@ -288,16 +314,27 @@ Item {
     // followed, so the panorama ends with what was taken.
     onSensingChanged: {
         levelValid = false
-        if (!sensing && started) {
-            if (frames.length >= 2) finish()
-            else cancel()
-        }
+        if (!sensing) _end()
+    }
+    function _end() {
+        if (!started) return
+        if (frames.length >= 2) finish()
+        else cancel()
     }
 
     // Panoramas are taken with the main camera at 1x, without night mode.
     Connections {
         target: Settings
         onPanoramaChanged: session._enterMode()
+        // Another camera chosen (the front camera's shortcut): its photos
+        // do not belong in the panorama, and it takes none.
+        onDeviceIdChanged: {
+            if (!Settings.panorama) return
+            var main = Settings.camera2CameraRoles().main
+            if (!main || Settings.deviceId === main) return
+            session._end()
+            Settings.panorama = false
+        }
     }
     function _enterMode() {
         if (!Settings.panorama) return
@@ -385,8 +422,27 @@ Item {
         }
     }
 
+    // Panoramas an earlier run was ended in, once the viewfinder is up.
+    Timer {
+        property string searched
+
+        interval: 3000
+        running: !!captureView && captureView.effectiveActive && !!Settings.photoDirectory
+                 && searched !== Settings.photoDirectory
+        onTriggered: {
+            searched = Settings.photoDirectory
+            stitcher.recoverSessions(searched, Settings.photoJpegQuality(), Settings.global.keepBurstFrames)
+        }
+    }
+
     PanoramaStitcher {
         id: stitcher
+
+        onRecovered: {
+            for (var i = 0; i < photos.length; ++i)
+                session.captureView._publishPhoto(session.captureView._localFileUrl(photos[i]), "image/jpeg")
+            session.captureView.cameraExtensions.logCaptureEvent("panorama recovered photos=" + photos.length)
+        }
 
         onStitched: {
             for (var i = 0; i < rescued.length; ++i)

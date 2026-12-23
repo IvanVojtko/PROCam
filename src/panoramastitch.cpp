@@ -923,9 +923,13 @@ Result stitch(const std::vector<Frame> &frames, const Loader &load, const Option
             latMin = std::min(latMin, extents[size_t(i)].latMin);
             latMax = std::max(latMax, extents[size_t(i)].latMax);
         }
-        if (lonMax - lonMin >= 2 * M_PI) {
-            result.error = QStringLiteral("The panorama covers more than a full turn");
-            return result;
+        // Past a full turn (the last photos aimed a little outwards, or
+        // tilted) both ends show the same: trimmed evenly to one turn, less
+        // a pixel for the rounding outwards below.
+        const double excess = lonMax - lonMin - (2 * M_PI - 2 / fc);
+        if (excess > 0) {
+            lonMin += excess / 2;
+            lonMax -= excess / 2;
         }
         X0 = int(std::floor(lonMin * fc));
         Y0 = int(std::floor(-latMax * fc));
