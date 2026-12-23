@@ -345,10 +345,14 @@ public:
     // metering regions: undoes the draw scale/crop, mirroring and rotation.
     // Returns (-1, -1) outside the drawn frame.
     Q_INVOKABLE QPointF mapToSensor(qreal x, qreal y) const;
+    // autoExposure: taken by the camera's exposure control, locked at the
+    // viewfinder's exposure (the bridge's capture-raw-burst-auto); ISO and
+    // exposure time are then the metered ones.
     Q_INVOKABLE bool captureRawBurst(const QVariantList &rawPaths,
                                      const QVariantList &metadataPaths,
                                      int sensorSensitivity,
-                                     const QString &exposureTime);
+                                     const QString &exposureTime,
+                                     bool autoExposure = false);
     // Why the last capture call returned false, if its folder was the
     // reason ("Cannot write to folder ..."); empty otherwise.
     Q_INVOKABLE QString captureStartError() const { return m_captureStartError; }

@@ -103,6 +103,8 @@ procam-capture.log
 *.xapk
 *.zip
 *.tar.*
+# Unpacked third-party apps, extracted kernels and decompiled code.
+/gcam-research/
 
 # --- Python / tools ---------------------------------------------------------
 __pycache__/

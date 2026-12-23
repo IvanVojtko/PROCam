@@ -136,6 +136,51 @@ double sharpness(const std::vector<float> &gray, int width, int height);
 Alignment align(const std::vector<float> &reference, const std::vector<float> &alternate,
                 int width, int height);
 
+// What steadyAlignment() found in a frame.
+struct AlignmentSupport {
+    int structured = 0; // tiles with clear structure
+    int fitted = 0;     // of those, the ones the affine fit rests on
+    int replaced = 0;   // tiles whose offset was replaced
+    // The frame's largest shift over the picture by that fit (plane
+    // pixels); < 0 without a fit.
+    double shift = -1.0;
+};
+// The noise variance of the green image (greenImage()) per merge tile, for
+// steadyAlignment(): greenLevels are tileLevels() of the reference's.
+std::vector<float> greenTileVariance(const std::vector<float> &greenLevels, const NoiseModel &noise, int cfa);
+// Replaces the offsets of tiles that have no structure to align by.
+//
+// align() gives every tile the offset that matches the reference best, at
+// every pyramid level. Where a tile holds little but noise that is the
+// offset that best matches the reference's noise: on tripod bursts at ISO
+// 5373 the offsets average 5 plane pixels in a lit room and 20 in a dark
+// one, the affine motion model fitted to them is nonsense in the dark, and
+// the merge loses 15 % of the finest low-contrast detail in the lit room
+// and 40 % in the dark one, since the Wiener weights only protect detail
+// that stands clear of the noise.
+//
+// Structure is judged by the smaller eigenvalue of the reference's gradient
+// tensor (TileOffset::confidence) against what noise alone gives it, a
+// quarter of the green image's noise variance (greenVariance, per tile). The
+// tiles with structure give the frame's motion: an affine fit (hand shake;
+// from their median, dropping what disagrees) and, around every tile, the
+// weighted median of their offsets within four tiles (shake is not quite
+// affine, and a near object moves by its own amount), refined by the mean
+// of those within 1.5 pixels of it. A tile without clear structure of its
+// own takes that local motion, or the fit where no tile with structure is
+// near, as whole pixels plus the sub-pixel rest; the others keep theirs. The
+// fit replaces the alignment's motion model. With fewer than 12 tiles of
+// clear structure nothing is known about the frame and it is left as it
+// was.
+void steadyAlignment(Alignment *alignment, const std::vector<float> &greenVariance,
+                     AlignmentSupport *support = nullptr);
+// MergeOptions::steadyStrength for frames aligned by steadyAlignment(): up
+// to SteadyBoost for a frame that sits within 0.1 plane pixels of the
+// reference all over the picture (a tripod), 1 from 0.3 pixels and for
+// frames without a fit.
+constexpr float SteadyBoost = 8.0f;
+std::vector<float> steadyStrength(const std::vector<AlignmentSupport> &support);
+
 NoiseModel estimateNoise(const Planes &planes);
 // Accepts 2 (shared) or 8 (per phase) values; returns false if unusable.
 bool noiseFromProfile(const std::vector<double> &profile, NoiseModel *model);
@@ -174,6 +219,20 @@ struct MergeOptions {
     // weights apply by half). Null, a wrong size, or no frame beyond
     // MergeBlurFloor: all frames count equally.
     const std::vector<float> *frameBlur = nullptr;
+    // Optional factor on temporalStrength per alternate frame, at least 1
+    // (steadyStrength()), for frames that did not move against the
+    // reference. The Wiener weights pull every coefficient of an alternate
+    // towards the reference by how far it differs, noise included, so in a
+    // 15 frame burst of a still scene the reference keeps 40 % of the
+    // weight and the merge is worth 5.4 frames. A frame that did not move
+    // needs no protection against misplaced detail; what is left to guard
+    // against is the scene changing. So per tile the frame's difference to
+    // the reference is pooled over three frequency bands and the four
+    // planes: where its power is what noise alone gives, the factor applies
+    // in that band (strength 64 with SteadyBoost: 14 frames' worth of 15);
+    // where something differs clearly, in that band and the finer ones the
+    // weights stay as they are. Null or a wrong size: 1 for all.
+    const std::vector<float> *steadyStrength = nullptr;
 };
 constexpr float MergeBlurFloor = 0.25f;
 constexpr float MergeBlurDetail = 0.3f;
@@ -240,6 +299,21 @@ Planes merge(const std::vector<const BayerFrame *> &frames, const std::vector<do
 // tileNoise optionally scales `residual` per tile (MergeOptions::tileNoise).
 void shadowCleanup(Planes *planes, const NoiseModel &residual, double strength, double fullBelow,
                    double noneAbove, const std::vector<float> *tileNoise = nullptr);
+
+// Gives a denoised picture back `amount` of the fine brightness grain the
+// denoiser took out of `before`, which makes it look crisper without the
+// colour speckle and blotches that keeping a share of all the noise brings
+// back. Of what was removed (before - denoised) only the part the four
+// colour planes of a quad share once white balanced (phaseGains: the white
+// balance gain of each CFA phase), so it stays neutral, and of that only
+// what a Gaussian of GrainScale plane pixels leaves out, so nothing coarser
+// than grain returns. It also returns that share of any fine detail the
+// denoiser removed. With noneAbove > fullBelow (plane units) it fades in by
+// local brightness, none below fullBelow and all from noneAbove: for the
+// lifted night shadows that shadowCleanup() clears.
+constexpr double GrainScale = 1.0;
+void restoreFineGrain(Planes *denoised, const Planes &before, const std::array<double, 4> &phaseGains,
+                      double amount, double fullBelow = 0.0, double noneAbove = 0.0);
 
 // Multi-frame super-resolution of green at the full mosaic resolution
 // (Wronski et al. 2019, simplified): every green sample of every frame is
@@ -328,7 +402,9 @@ struct FinishOptions {
     const Raisr::Filters *upscaleFilters = nullptr;
     double sharpening = 1.0;
     double chromaDenoise = 1.0;
-    double saturation = 1.3;
+    // Boost of medium colours; weak ones get more of it, strong ones and
+    // skin less. Below 1 it applies evenly.
+    double saturation = 1.125;
     double contrast = 0.3;
     // Tone refinements (off by default while being evaluated):
     // blackPoint maps the darkest 0.2% down to about 5/255 when the image has
@@ -442,6 +518,10 @@ struct BurstPlan {
     // Night mode on a tripod or a table (BurstScene::stillSeconds): long
     // frames, fewer of them.
     bool tripod = false;
+    // The frames are to be taken with the camera's own exposure control,
+    // locked (BurstScene::autoExposure); exposureNs and iso are the metered
+    // ones.
+    bool autoExposure = false;
 };
 // clippedFraction: share of preview pixels in the top histogram bin; only
 // used where the scene has no RAW measurement (BurstScene::rawPeak).
@@ -489,6 +569,13 @@ struct BurstScene {
     // or a window, where the peak already follows a lamp. Night mode
     // exposes for it.
     double rawBright = -1.0;
+    // The metered exposure is the camera's own (no manual ISO or shutter
+    // set), so its exposure control may take the frames (BurstPlan::
+    // autoExposure). Some cameras' control reaches further than the manual
+    // range they declare: the Jolla Phone's ultra-wide declares ISO 100-2400
+    // and 100 ms at most and clamps manual requests to that, but meters a
+    // dark room at ISO 15537, so its night bursts came out 2 EV dark.
+    bool autoExposure = false;
 };
 // With a RAW measurement, where the brightest 0.1% of the frame is exposed
 // to (share of the sensor's range), and how far above the metered exposure

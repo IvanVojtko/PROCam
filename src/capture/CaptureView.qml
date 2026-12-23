@@ -670,11 +670,16 @@ FocusScope {
     }
 
     function _camera2PlanBurst() {
+        var scene = _camera2SceneInfo()
+        // The metered exposure is the camera's own: its exposure control may
+        // take the burst where it reaches beyond the manual range.
+        scene.autoExposure = !(Number(Settings.mode.rawCaptureShutterNs) > 0)
+                && !(Number(Settings.mode.rawCaptureIso) > 0)
         var plan = extensions.camera2BurstPlan(_camera2ResolvedCameraId,
                                                String(_camera2CurrentShutterNs()),
                                                _camera2CurrentIso(),
                                                camera2Viewfinder ? camera2Viewfinder.histogram : [],
-                                               _camera2NightCapture, _camera2SceneInfo())
+                                               _camera2NightCapture, scene)
         return plan && plan.frames >= 2 ? plan : null
     }
 
@@ -1659,7 +1664,8 @@ FocusScope {
                         var burst = captureView._camera2BurstPlan
                         captureStarted = burst
                                 ? camera2Viewfinder.captureRawBurst(
-                                      rawPaths, metadataPaths, burst.iso, burst.shutterNs)
+                                      rawPaths, metadataPaths, burst.iso, burst.shutterNs,
+                                      burst.autoExposure === true)
                                 : camera2Viewfinder.captureRawBracket(
                                       rawPaths, metadataPaths, bracketIso, exposures)
                         if (!captureStarted) {
@@ -1883,6 +1889,7 @@ FocusScope {
                                                + " motion=" + scene.motion + " subject=" + scene.subjectMotion
                                                + " gyro=" + burstPlan.gyroMotion + " still=" + burstPlan.stillSeconds
                                                + " tripod=" + (burstPlan.tripod === true)
+                                               + " auto=" + (burstPlan.autoExposure === true)
                                                + " faces=" + scene.faceCount + " faceLuma=" + scene.faceLuma
                                                + " under=" + Number(burstPlan.underexposureEv).toFixed(2)
                                                + " rawPeak=" + Number(burstPlan.rawPeak).toFixed(3)

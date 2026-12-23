@@ -996,6 +996,8 @@ private slots:
         // RAWPIPELINE_RENDER=<sidecar.json>[,<sidecar.json>...] (a burst,
         // reference first) [RAWPIPELINE_OUT=<file.jpg>]
         // [RAWPIPELINE_CALIBRATION=<dir> RAWPIPELINE_MODEL=<model>]
+        // [RAWPIPELINE_LEARNED=1 [RAWPIPELINE_GRAIN=<share>]]
+        // [RAWPIPELINE_PLAIN_MERGE=1] [RAWPIPELINE_LEARNED_FROM=<severity>]
         // [RAWPIPELINE_NO_SR=1] [RAWPIPELINE_TARGET_GAIN=<the photo's
         // target_gain>] [RAWPIPELINE_NO_LIFT=1] [RAWPIPELINE_NO_CAST=1]:
         // render a device capture on the host (not run by default).
@@ -1026,6 +1028,12 @@ private slots:
         // As on the phone for noisy bursts (needs a GPU here too).
         if (qEnvironmentVariableIsSet("RAWPIPELINE_LEARNED"))
             settings.learnedDenoise = true;
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_LEARNED_FROM"))
+            settings.learnedMinSeverity = qEnvironmentVariable("RAWPIPELINE_LEARNED_FROM").toDouble();
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_PLAIN_MERGE"))
+            settings.steadyMerge = false;
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_GRAIN"))
+            settings.learnedGrain = qEnvironmentVariable("RAWPIPELINE_GRAIN").toDouble();
         QImage image;
         QJsonObject info;
         QString error;
@@ -1133,6 +1141,30 @@ private slots:
     {
         const int64_t minT = 10000, maxT = 2000000000;
         // Bright, heavily clipped daylight: deep underexposure at base ISO.
+        // A camera that meters beyond its manual range (ISO 15537 at 60 ms
+        // against ISO 2400 and 100 ms at most): the frames at the metered
+        // exposure by its own exposure control, when that may take them.
+        {
+            BurstScene own;
+            own.autoExposure = true;
+            const BurstPlan clamped = planBurst(60000000, 15537, 0.0, 100000, 100000000, 100, 2400, 16, true, true);
+            QVERIFY(!clamped.autoExposure);
+            QCOMPARE(clamped.iso, 2400);
+            QVERIFY(clamped.underexposureEv > 1.9);
+            const BurstPlan automatic = planBurst(60000000, 15537, 0.0, 100000, 100000000, 100, 2400, 16, true, true, own);
+            QVERIFY(automatic.autoExposure);
+            QCOMPARE(automatic.iso, 15537);
+            QCOMPARE(automatic.exposureNs, int64_t(60000000));
+            QCOMPARE(automatic.frames, 16);
+            QVERIFY(std::abs(automatic.underexposureEv) < 1e-9);
+            QCOMPARE(automatic.targetGain, 1.0);
+            // Within the manual range nothing changes.
+            const BurstPlan inside = planBurst(60000000, 1200, 0.0, 100000, 100000000, 100, 2400, 8, true, false, own);
+            QVERIFY(!inside.autoExposure);
+            const BurstPlan manual = planBurst(60000000, 1200, 0.0, 100000, 100000000, 100, 2400, 8, true, false);
+            QCOMPARE(inside.iso, manual.iso);
+            QCOMPARE(inside.exposureNs, manual.exposureNs);
+        }
         BurstPlan day = planBurst(4000000, 50, 0.15, minT, maxT, 50, 6400, 8);
         QCOMPARE(day.iso, 50);
         QVERIFY(day.exposureNs < 4000000 / 4);
@@ -1700,6 +1732,210 @@ private slots:
         qInfo("single-frame spatial denoise rms %.5f -> %.5f (two-step %.5f)", before, after, pilot);
         QVERIFY(after < before * 0.8);
         QVERIFY2(pilot < after * 0.9, "two-step Wiener should beat the light single pass");
+    }
+
+    // A still scene for the alignment tests: flat grey with a band of
+    // irregular texture across the middle, plus noise.
+    static Planes stillScene(int w, int h, double level, double sigma, unsigned seed, int shiftX = 0)
+    {
+        // The same texture in every frame, two pixels coarse.
+        const int margin = 32, tw = w / 2 + margin, th = h / 2;
+        std::vector<float> texture(std::size_t(tw) * th);
+        std::mt19937 fixed(99);
+        std::uniform_real_distribution<double> uniform(-1.0, 1.0);
+        for (float &v : texture) v = float(uniform(fixed));
+        Planes planes;
+        planes.width = w;
+        planes.height = h;
+        std::mt19937 random(seed);
+        std::normal_distribution<double> normal(0.0, sigma);
+        for (int p = 0; p < 4; ++p) {
+            planes.phase[p].resize(std::size_t(w) * h);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const bool textured = y >= h / 2 - 24 && y < h / 2 + 24;
+                    const int sx = (x - shiftX + 2 * margin) / 2;
+                    const double detail = textured ? 0.5 * level * texture[std::size_t(y / 2) * tw + sx] : 0.0;
+                    planes.phase[p][std::size_t(y) * w + x] = float(level + detail + normal(random));
+                }
+        }
+        return planes;
+    }
+
+    void steadyAlignmentIgnoresNoise()
+    {
+        // Two frames of a still scene: align() scatters the flat tiles'
+        // offsets after the noise; steadyAlignment() puts them back on the
+        // motion of the textured band (none), keeps that band, and reports
+        // a frame that did not move.
+        const int w = 384, h = 256;
+        const double level = 0.2, sigma = 0.02;
+        const Planes a = stillScene(w, h, level, sigma, 1), b = stillScene(w, h, level, sigma, 2);
+        Alignment alignment = align(grayImage(a), grayImage(b), w, h);
+        auto scatter = [&](const Alignment &al, bool band) {
+            double sum = 0;
+            int n = 0;
+            for (int ty = 2; ty < al.tilesY - 2; ++ty) {
+                const int y = ty * MergeTileStride;
+                const bool inBand = y >= h / 2 - 8 && y < h / 2 + 8;
+                if (inBand != band) continue;
+                for (int tx = 2; tx < al.tilesX - 2; ++tx, ++n)
+                    sum += std::abs(al.at(tx, ty).dx) + std::abs(al.at(tx, ty).dy);
+            }
+            return sum / std::max(1, n);
+        };
+        const double flatBefore = scatter(alignment, false);
+        NoiseModel noise;
+        noise.offset.fill(sigma * sigma);
+        // grayImage: the mean of four planes, half the green image's noise
+        // variance; the test's tiles are far from the margin either way.
+        const std::vector<float> variance = greenTileVariance(tileLevels(grayImage(a), w, h), noise, 0);
+        AlignmentSupport support;
+        steadyAlignment(&alignment, variance, &support);
+        qInfo("steady alignment: flat tiles' mean |offset| %.2f -> %.2f, band %.2f, %d structured, %d fitted, %d replaced, shift %.3f",
+              flatBefore, scatter(alignment, false), scatter(alignment, true), support.structured, support.fitted,
+              support.replaced, support.shift);
+        QVERIFY(flatBefore > 0.5);
+        QCOMPARE(scatter(alignment, false), 0.0);
+        QCOMPARE(scatter(alignment, true), 0.0);
+        QVERIFY(support.structured >= 100);
+        QVERIFY(support.shift >= 0 && support.shift < 0.1);
+        QVERIFY(alignment.hasModel);
+        const std::vector<float> strength = steadyStrength({support});
+        QCOMPARE(strength[0], SteadyBoost);
+        // A frame shifted by three pixels: found, and not steady.
+        const Planes c = stillScene(w, h, level, sigma, 3, 3);
+        Alignment shifted = align(grayImage(a), grayImage(c), w, h);
+        AlignmentSupport shiftedSupport;
+        steadyAlignment(&shifted, variance, &shiftedSupport);
+        qInfo("shifted frame: shift %.3f, flat tile offset %d", shiftedSupport.shift, shifted.at(10, 4).dx);
+        QVERIFY(std::abs(shiftedSupport.shift - 3.0) < 0.2);
+        QCOMPARE(shifted.at(10, 4).dx, 3);
+        QCOMPARE(steadyStrength({shiftedSupport})[0], 1.0f);
+        // Nothing to go by: left alone.
+        Alignment blank = align(grayImage(a), grayImage(b), w, h);
+        const Alignment before = blank;
+        const std::vector<float> loud(variance.size(), 100.0f);
+        AlignmentSupport none;
+        steadyAlignment(&blank, loud, &none);
+        QCOMPARE(none.structured, 0);
+        QVERIFY(none.shift < 0);
+        for (std::size_t i = 0; i < blank.offsets.size(); ++i) QCOMPARE(blank.offsets[i].dx, before.offsets[i].dx);
+    }
+
+    void steadyFramesAverageFurther()
+    {
+        // Eight frames of a still scene: the plain merge is worth about
+        // five, with the steady strength nearly all eight. A patch that
+        // changes in the alternates (something moved) stays the reference's
+        // either way.
+        const int w = 256, h = 192, count = 8;
+        const double level = 0.2, sigma = 0.02;
+        std::vector<Planes> frames;
+        for (int i = 0; i < count; ++i) {
+            frames.push_back(stillScene(w, h, level, sigma, 10 + i));
+            if (i > 0)
+                for (int p = 0; p < 4; ++p)
+                    for (int y = 16; y < 48; ++y)
+                        for (int x = 16; x < 48; ++x) frames[i].phase[p][std::size_t(y) * w + x] += float(8 * sigma);
+        }
+        std::vector<const Planes *> pointers;
+        for (const Planes &f : frames) pointers.push_back(&f);
+        const std::vector<Alignment> alignments(count - 1, Alignment());
+        NoiseModel noise;
+        noise.offset.fill(sigma * sigma);
+        MergeOptions options;
+        options.spatialStrength = 0;
+        MergeStats plainStats, steadyStats;
+        const Planes plain = merge(pointers, alignments, noise, options, &plainStats);
+        const std::vector<float> strength(count - 1, SteadyBoost);
+        options.steadyStrength = &strength;
+        const Planes steady = merge(pointers, alignments, noise, options, &steadyStats);
+        auto variance = [&](const Planes &p, int x0, int y0, int x1, int y1, double *mean) {
+            double sum = 0, sum2 = 0;
+            int n = 0;
+            for (int y = y0; y < y1; ++y)
+                for (int x = x0; x < x1; ++x, ++n) {
+                    const double v = p.phase[0][std::size_t(y) * w + x];
+                    sum += v;
+                    sum2 += v * v;
+                }
+            *mean = sum / n;
+            return sum2 / n - (sum / n) * (sum / n);
+        };
+        double mean = 0;
+        const double plainFrames = sigma * sigma / variance(plain, 96, 8, 240, 64, &mean);
+        const double steadyFrames = sigma * sigma / variance(steady, 96, 8, 240, 64, &mean);
+        double patchPlain = 0, patchSteady = 0;
+        variance(plain, 24, 24, 40, 40, &patchPlain);
+        variance(steady, 24, 24, 40, 40, &patchSteady);
+        qInfo("steady merge: flat area worth %.2f -> %.2f frames of %d; changed patch at %.3f / %.3f of the change",
+              plainFrames, steadyFrames, count, (patchPlain - level) / (8 * sigma), (patchSteady - level) / (8 * sigma));
+        QVERIFY(plainFrames > 4.0 && plainFrames < 6.0);
+        QVERIFY(steadyFrames > 7.0);
+        // The reference's patch has not changed: the alternates' may not show.
+        QVERIFY(std::abs(patchPlain - level) < 0.1 * 8 * sigma);
+        QVERIFY(std::abs(patchSteady - level) < 0.1 * 8 * sigma);
+        QVERIFY(steadyStats.rejection < 0.5 * plainStats.rejection);
+    }
+
+    void fineGrainIsNeutralAndFine()
+    {
+        // A flat grey "denoised" picture; what the denoiser removed has a
+        // part all four planes share (brightness grain), a part each plane
+        // has alone (colour speckle) and a coarse blotch. Only the fine
+        // shared part comes back, in the proportions of the white balance.
+        const int w = 192, h = 128;
+        const std::array<double, 4> gains{{2.0, 1.0, 1.0, 1.6}};
+        std::mt19937 random(5);
+        std::normal_distribution<double> normal(0.0, 1.0);
+        Planes denoised, before;
+        denoised.width = before.width = w;
+        denoised.height = before.height = h;
+        std::vector<float> shared(std::size_t(w) * h);
+        for (float &v : shared) v = float(0.01 * normal(random));
+        for (int p = 0; p < 4; ++p) {
+            denoised.phase[p].assign(std::size_t(w) * h, float(0.2 / gains[p]));
+            before.phase[p] = denoised.phase[p];
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const std::size_t i = std::size_t(y) * w + x;
+                    const double blotch = 0.02 * std::sin(x * 0.05) * std::sin(y * 0.05);
+                    before.phase[p][i] += float((shared[i] + 0.01 * normal(random) + blotch) / gains[p]);
+                }
+        }
+        Planes out = denoised;
+        restoreFineGrain(&out, before, gains, 0.0);
+        for (int p = 0; p < 4; ++p) QCOMPARE(out.phase[p], denoised.phase[p]);
+        restoreFineGrain(&out, before, gains, 0.2);
+        double sum2 = 0, cross = 0, blotchCross = 0, colour = 0;
+        int n = 0;
+        for (int y = 8; y < h - 8; ++y)
+            for (int x = 8; x < w - 8; ++x) {
+                const std::size_t i = std::size_t(y) * w + x;
+                const double g = (out.phase[1][i] - denoised.phase[1][i]) * gains[1];
+                sum2 += g * g;
+                cross += g * shared[i];
+                blotchCross += g * std::sin(x * 0.05) * std::sin(y * 0.05);
+                // The same grain in every plane once white balanced.
+                for (int p = 0; p < 4; ++p)
+                    colour = std::max(colour, std::abs((out.phase[p][i] - denoised.phase[p][i]) * gains[p] - g));
+                ++n;
+            }
+        const double back = cross / n / 1e-4, coarse = blotchCross / n / 0.25 / 0.02;
+        qInfo("fine grain: std %.5f, %.3f of the shared grain, %.4f of the blotch, colour %.2g",
+              std::sqrt(sum2 / n), back, coarse, colour);
+        QVERIFY(colour < 1e-6);
+        // 0.2 of the shared grain less its coarse part (a Gaussian of one
+        // pixel has 0.16 of its weight on the pixel itself).
+        QVERIFY(back > 0.16 && back < 0.18);
+        QVERIFY(std::abs(coarse) < 0.002);
+        // The planes' own speckle averages down to a quarter in power.
+        QVERIFY(std::sqrt(sum2 / n) < 0.2 * 0.01 * 1.15);
+        // Faded out in the dark: nothing below fullBelow.
+        Planes dark = denoised;
+        restoreFineGrain(&dark, before, gains, 0.2, 1.0, 2.0);
+        for (int p = 0; p < 4; ++p) QCOMPARE(dark.phase[p], denoised.phase[p]);
     }
 
     void shadowCleanupOnlyInShadows()
@@ -2978,8 +3214,8 @@ private slots:
         const double litPlain = mean(plain, 238, 170, 256, 210, 0), litFace = mean(withFace, 238, 170, 256, 210, 0);
         const double shadeFace = mean(withFace, 268, 170, 284, 210, 1);
         // Skin chroma (R - B) in the face's shaded half, at equal brightness
-        // (no fusion): the face gets less of the boost; the patch outside
-        // keeps all of it.
+        // (no fusion): the face gets less of the boost than skin hues get
+        // elsewhere; the patch outside does not change.
         const RgbImage flatPlain = render(false, nullptr, false), flatFace = render(true, nullptr, false);
         auto chroma = [&](const RgbImage &image, int x0, int y0, int x1, int y1) {
             return mean(image, x0, y0, x1, y1, 0) - mean(image, x0, y0, x1, y1, 2);
@@ -2992,7 +3228,7 @@ private slots:
               shadeFace, skinFace, skinPatch);
         QVERIFY(litPlain >= 250 && litFace < 245);
         QVERIFY(shadeFace > 40);
-        QVERIFY(skinFace < 0.9 && std::abs(skinPatch - 1.0) < 0.01);
+        QVERIFY(skinFace < 0.98 && std::abs(skinPatch - 1.0) < 0.01);
     }
 
     void toneEndsAddNoGrain()
@@ -3235,7 +3471,8 @@ private slots:
               blueOverRed(corrected), dusk.castRed, dusk.castBlue, dusk.castCool, dusk.castNeutralShare);
         QCOMPARE(off.castRed, 1.0);
         QVERIFY(dusk.castRed > 1.15 && dusk.castRed <= 1.3 && std::abs(dusk.castRed * dusk.castBlue - 1) < 1e-6);
-        QVERIFY(blueOverRed(corrected) < 0.8 * blueOverRed(blue));
+        // About half of the visible cast is gone.
+        QVERIFY(blueOverRed(corrected) - 1 < 0.55 * (blueOverRed(blue) - 1));
         // Still on the cool side: a pull, not a reversal.
         QVERIFY(blueOverRed(corrected) > 1.05);
         render(1.5f, 0.61f, 0, 0.6, &warm);
@@ -3274,6 +3511,7 @@ private slots:
         }
         const Planes planes = toPlanes(mosaicFrame(scene, 0, 0, 0, 1.0, 1e-5, 1e-7, 25), 1.0);
         FinishOptions options = finishOptions(0);
+        options.saturation = 1.3; // well above the default, to reach the limit
         FinishOptions plain = options;
         plain.saturation = 1.0;
         const RgbImage boosted = finish(planes, options, nullptr);
@@ -3299,6 +3537,45 @@ private slots:
               100.0 * pinned / total, chromaBoosted / chromaPlain);
         QVERIFY(pinned < total / 100);
         QVERIFY(chromaBoosted > 1.2 * chromaPlain);
+    }
+
+    void boostFavoursWeakColours()
+    {
+        // Flat patches: the default boost lifts a weak colour more than a
+        // strong one, and skin hues less than others even without a face.
+        const int w = 512, h = 128, patch = w / 4;
+        const float colours[4][3] = {
+            {0.20f, 0.30f, 0.23f},  // weak green-grey
+            {0.05f, 0.30f, 0.08f},  // strong green
+            {0.40f, 0.27f, 0.20f},  // skin
+            {0.20f, 0.27f, 0.40f},  // as strong as the skin, but blue
+        };
+        Scene scene;
+        scene.width = w;
+        scene.height = h;
+        scene.rgb.resize(std::size_t(w) * h * 3);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                for (int c = 0; c < 3; ++c)
+                    scene.rgb[(std::size_t(y) * w + x) * 3 + c] = colours[x / patch][c];
+        const Planes planes = toPlanes(mosaicFrame(scene, 0, 0, 0, 1.0, 1e-6, 1e-8, 26), 1.0);
+        const FinishOptions options = finishOptions(0);
+        FinishOptions plain = options;
+        plain.saturation = 1.0;
+        const RgbImage a = finish(planes, options, nullptr), b = finish(planes, plain, nullptr);
+        auto chroma = [&](const RgbImage &image, int k) {
+            double mean[3] = {0, 0, 0};
+            for (int y = 32; y < h - 32; ++y)
+                for (int x = k * patch + 32; x < (k + 1) * patch - 32; ++x)
+                    for (int c = 0; c < 3; ++c) mean[c] += image.rgb[(std::size_t(y) * w + x) * 3 + c];
+            return std::max({mean[0], mean[1], mean[2]}) - std::min({mean[0], mean[1], mean[2]});
+        };
+        double boost[4];
+        for (int k = 0; k < 4; ++k) boost[k] = chroma(a, k) / chroma(b, k);
+        qInfo("boost: weak x%.3f, strong x%.3f, skin x%.3f, blue x%.3f", boost[0], boost[1], boost[2], boost[3]);
+        QVERIFY(boost[0] > boost[3] && boost[3] > boost[1]);
+        QVERIFY(boost[1] >= 0.99 && boost[1] < 1.1);
+        QVERIFY(boost[2] > 1.0 && boost[2] - 1 < 0.75 * (boost[3] - 1));
     }
 
     void smallHighlightInDarkScene()

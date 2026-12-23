@@ -154,6 +154,14 @@ int main(void) {
     assert(command.bracket_sensor_sensitivity[3] == 800);
     assert(command.bracket_exposure_time_ns[0] == 33333333);
     assert(command.bracket_exposure_time_ns[3] == 33333333);
+    assert(!command.bracket_auto);
+    const char *automatic="capture-raw-burst-auto 2 15537 60000000 /tmp/0.yuv /tmp/0.json /tmp/1.yuv /tmp/1.json";
+    assert(preview_parse_capture_command(automatic, &command));
+    assert(command.type == PREVIEW_COMMAND_CAPTURE_RAW_BRACKET);
+    assert(command.bracket_count == 2 && command.bracket_auto);
+    assert(command.bracket_sensor_sensitivity[1] == 15537);
+    invalid("capture-raw-burst-auto 2 0 1000 a b c d");
+    assert(preview_parse_capture_command(burst, &command) && !command.bracket_auto);
     char longest[4096];
     int used = snprintf(longest, sizeof(longest), "capture-raw-burst 16 100 1000000");
     for (int i = 0; i < 16; ++i)

@@ -2282,6 +2282,7 @@ QVariantMap DeclarativeCameraExtensions::camera2BurstPlan(
             burstScene.rawClipped = scene.value(QStringLiteral("rawClipped"), 0.0).toDouble();
         }
     }
+    burstScene.autoExposure = scene.value(QStringLiteral("autoExposure"), false).toBool();
     const RawPipeline::BurstPlan plan = RawPipeline::planBurst(
                 meteredShutterNs.toLongLong(), meteredIso, clipped, qint64(range[0].toDouble()),
                 maxShutter, int(camera2IsoMin(m_camera2SelectedCamera)),
@@ -2301,6 +2302,7 @@ QVariantMap DeclarativeCameraExtensions::camera2BurstPlan(
     result.insert(QStringLiteral("rawBright"), burstScene.rawBright);
     result.insert(QStringLiteral("night"), night);
     result.insert(QStringLiteral("tripod"), plan.tripod);
+    result.insert(QStringLiteral("autoExposure"), plan.autoExposure);
     result.insert(QStringLiteral("gyroMotion"), burstScene.gyroMotion);
     result.insert(QStringLiteral("stillSeconds"), burstScene.stillSeconds);
     return result;

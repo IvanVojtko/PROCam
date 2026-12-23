@@ -41,6 +41,25 @@ std::vector<std::array<int, 3>> layerShapes(int w)
 
 } // namespace
 
+namespace {
+const float SrgbKnee = 0.0031308f;
+}
+
+float toSrgb(float v)
+{
+    return v < SrgbKnee ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+}
+
+float srgbSlope(float v)
+{
+    return v < SrgbKnee ? 12.92f : (1.055f / 2.4f) * std::pow(v, 1.0f / 2.4f - 1.0f);
+}
+
+float fromSrgb(float c)
+{
+    return c < 12.92f * SrgbKnee ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
 bool loadModel(const QString &path, Model *model, QString *error)
 {
     QFile file(path);
@@ -51,13 +70,24 @@ bool loadModel(const QString &path, Model *model, QString *error)
     char magic[4];
     quint32 version = 0, width = 0;
     if (file.read(magic, 4) != 4 || std::memcmp(magic, "PCDN", 4) != 0 || !readValue(file, &version)
-            || version != 1 || !readValue(file, &width) || width < 4 || width > 64 || width % 4) {
+            || version < 1 || version > 2 || !readValue(file, &width) || width < 4 || width > 64 || width % 4) {
         *error = QStringLiteral("%1 is not a denoiser model").arg(path);
         return false;
     }
     Model m;
     m.width = int(width);
     m.path = path;
+    if (version >= 2) {
+        quint32 transfer = 0;
+        float residualScale = 0;
+        if (!readValue(file, &transfer) || transfer > 1 || !readValue(file, &residualScale)
+                || !(residualScale >= 0.5f && residualScale <= 1.0f)) {
+            *error = QStringLiteral("%1: unknown transfer or residual scale").arg(path);
+            return false;
+        }
+        m.transfer = Transfer(transfer);
+        m.residualScale = residualScale;
+    }
     for (const auto &shape : layerShapes(m.width)) {
         quint32 dims[4];
         if (file.read(reinterpret_cast<char *>(dims), sizeof dims) != qint64(sizeof dims)
@@ -89,13 +119,13 @@ bool loadModel(const QString &path, Model *model, QString *error)
     return true;
 }
 
-const Model *modelFrom(const QStringList &dirs)
+const Model *modelFrom(const QStringList &dirs, const QString &name)
 {
     static std::mutex mutex;
     static std::map<QString, std::unique_ptr<Model>> cache;
     std::lock_guard<std::mutex> lock(mutex);
     for (const QString &dir : dirs) {
-        const QString path = QDir(dir).filePath(QStringLiteral("denoise.bin"));
+        const QString path = QDir(dir).filePath(name);
         auto found = cache.find(path);
         if (found != cache.end()) {
             if (found->second) return found->second.get();
@@ -159,13 +189,37 @@ NoiseEstimate estimateNoise(const Tensor &planes, const std::array<double, 4> &s
     return result;
 }
 
+double networkNorm(const Tensor &planes, const std::array<double, 4> &scale, const std::array<double, 4> &offset,
+                   const NoiseEstimate &noise, double gain, Transfer transfer)
+{
+    if (transfer == Transfer::Identity) return noise.level * gain;
+    // The samples estimateNoise() uses, the variance weighted by the curve's
+    // slope squared at each sample.
+    const int w = planes.width, h = planes.height;
+    double sum = 0;
+    std::size_t count = 0;
+    for (int c = 0; c < 4 && c < planes.channels; ++c) {
+        const float *x = planes.plane(c);
+        for (int y = 1; y < h - 1; y += 4)
+            for (int i = 1; i < w - 1; i += 4) {
+                const double v = std::max(0.0f, x[std::size_t(y) * w + i]);
+                const double slope = srgbSlope(float(gain * v));
+                sum += slope * slope * (scale[c] * v + offset[c]);
+                ++count;
+            }
+    }
+    if (count == 0) return 0;
+    return noise.ratio * gain * std::sqrt(std::max(sum / double(count), 1e-20));
+}
+
 Tensor networkInput(const Tensor &planes, const std::array<double, 4> &scale, const std::array<double, 4> &offset,
-                    const NoiseEstimate &noise, double gain, double *norm, const std::vector<float> *noiseScale)
+                    const NoiseEstimate &noise, double gain, double norm, const std::vector<float> *noiseScale,
+                    Transfer transfer)
 {
     const int w = planes.width, h = planes.height;
     const float *relative = noiseScale && noiseScale->size() == std::size_t(w) * h ? noiseScale->data() : nullptr;
-    *norm = noise.level * gain;
-    const float toZ = float(gain / *norm);
+    const bool srgb = transfer == Transfer::Srgb;
+    const float toZ = float(gain / norm), g = float(gain), invNorm = float(1.0 / norm);
     Tensor z;
     z.channels = 8;
     z.width = w;
@@ -174,7 +228,10 @@ Tensor networkInput(const Tensor &planes, const std::array<double, 4> &scale, co
     RawPipeline::parallelFor(0, 4, [&](int c) {
         const float *x = planes.plane(c);
         float *zx = z.plane(c), *zs = z.plane(4 + c);
-        for (std::size_t i = 0; i < std::size_t(w) * h; ++i) zx[i] = x[i] * toZ;
+        if (srgb)
+            for (std::size_t i = 0; i < std::size_t(w) * h; ++i) zx[i] = toSrgb(x[i] * g) * invNorm;
+        else
+            for (std::size_t i = 0; i < std::size_t(w) * h; ++i) zx[i] = x[i] * toZ;
         // 5x5 box mean over the valid part of the window (avg_pool2d with
         // count_include_pad=False), separable.
         std::vector<float> rows(std::size_t(w) * h);
@@ -197,7 +254,9 @@ Tensor networkInput(const Tensor &planes, const std::array<double, 4> &scale, co
                 const float mean = std::max(0.0f, sum / float(b - a + 1));
                 const float variance = std::max(s * mean + o, 1e-10f)
                         * (relative ? relative[std::size_t(y) * w + i] : 1.0f);
-                zs[std::size_t(y) * w + i] = std::sqrt(variance) * ratio * toZ;
+                // Through the curve: sigma' = f'(signal) sigma.
+                zs[std::size_t(y) * w + i] = srgb ? std::sqrt(variance) * ratio * g * srgbSlope(mean * g) * invNorm
+                                                  : std::sqrt(variance) * ratio * toZ;
             }
         }
     });
@@ -770,22 +829,41 @@ bool denoisePlanes(const Model &model, Tensor *planes, const std::array<double, 
         *error = QStringLiteral("Cannot estimate the noise level");
         return false;
     }
-    double norm = 1;
-    const Tensor z = networkInput(crop, scale, offset, noise, gain, &norm, scaleMap);
+    const double norm = networkNorm(crop, scale, offset, noise, gain, model.transfer);
+    if (!(norm > 0) || !std::isfinite(norm)) {
+        *error = QStringLiteral("Cannot estimate the noise level");
+        return false;
+    }
+    const Tensor z = networkInput(crop, scale, offset, noise, gain, norm, scaleMap, model.transfer);
     const qint64 prepareMs = timer.restart();
     Tensor result;
     GpuStats stats;
     if (!runGpu(model, z, norm, &result, &stats, error)) return false;
-    const float toPlanes = float(1.0 / gain);
-    for (int c = 0; c < 4; ++c)
+    const float toPlanes = float(1.0 / gain), keep = model.residualScale, n = float(norm);
+    const bool srgb = model.transfer == Transfer::Srgb, plain = !srgb && keep == 1.0f;
+    RawPipeline::parallelFor(0, 4, [&](int c) {
         for (int y = 0; y < h; ++y) {
             float *dst = planes->plane(c) + std::size_t(y) * planes->width;
             const float *src = result.plane(c) + std::size_t(y) * w;
-            for (int x = 0; x < w; ++x) dst[x] = src[x] * toPlanes;
+            const float *in = z.plane(c) + std::size_t(y) * w;
+            for (int x = 0; x < w; ++x) {
+                if (plain) {
+                    dst[x] = src[x] * toPlanes;
+                    continue;
+                }
+                // Only residualScale of the correction, in the network's
+                // domain (Pecan scales its residual before the inverse curve).
+                const float before = in[x] * n;
+                const float v = before + keep * (src[x] - before);
+                dst[x] = (srgb ? fromSrgb(v) : v) * toPlanes;
+            }
         }
+    });
     if (info) {
         info->insert(QStringLiteral("model"), QFileInfo(model.path).fileName());
         info->insert(QStringLiteral("width"), model.width);
+        info->insert(QStringLiteral("transfer"), srgb ? QStringLiteral("srgb") : QStringLiteral("identity"));
+        info->insert(QStringLiteral("residual_scale"), double(keep));
         info->insert(QStringLiteral("noise_ratio"), noise.ratio);
         info->insert(QStringLiteral("noise_level"), noise.level);
         info->insert(QStringLiteral("gain"), gain);

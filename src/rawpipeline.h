@@ -32,6 +32,16 @@ struct RenderSettings {
     // Learned denoise on the GPU (mldenoise.h, model denoise.bin in
     // calibrationDirs) in place of the spatial shrinkage for noisy merges.
     bool learnedDenoise = false;
+    // Severity from which the learned denoiser replaces the shrinkage; < 0:
+    // the default (to compare).
+    double learnedMinSeverity = -1.0;
+    // Tiles without structure follow the tiles around them and frames that
+    // did not move are averaged in further (steadyAlignment(),
+    // MergeOptions::steadyStrength); false only to compare.
+    bool steadyMerge = true;
+    // Share of the fine brightness grain the learned denoiser removed that
+    // is given back (restoreFineGrain); < 0: the default.
+    double learnedGrain = -1.0;
     // Multi-frame super-resolution of fine detail for bursts of 3+ frames.
     bool superResolution = true;
     // Viewfinder zoom: the centre 1/zoom of the frame is rendered, up to 2x

@@ -71,6 +71,10 @@ struct preview_command {
     char bracket_metadata_paths[PREVIEW_MAX_RAW_BRACKET][4096];
     int32_t bracket_sensor_sensitivity[PREVIEW_MAX_RAW_BRACKET];
     int64_t bracket_exposure_time_ns[PREVIEW_MAX_RAW_BRACKET];
+    // capture-raw-burst-auto: the frames are taken with the camera's own
+    // exposure control, locked; ISO and exposure are the viewfinder's, for
+    // the records only.
+    bool bracket_auto;
 };
 
 struct preview_command_buffer {
@@ -118,6 +122,7 @@ static bool preview_parse_capture_command(const char *line, struct preview_comma
     while (*start == ' ' || *start == '\t' || *start == '\r') ++start;
     if (strncmp(start, "capture-", 8)) return false;
     command->type = PREVIEW_COMMAND_CAPTURE_INVALID;
+    command->bracket_auto = false;
     if (strlen(start) >= sizeof(((struct preview_command_buffer *)0)->data)) return true;
     char copy[sizeof(((struct preview_command_buffer *)0)->data)];
     strcpy(copy, start);
@@ -167,9 +172,17 @@ static bool preview_parse_capture_command(const char *line, struct preview_comma
             if (!strcmp(paths[i], paths[j])) return true;
         command->bracket_count = 2;
         command->type = PREVIEW_COMMAND_CAPTURE_RAW_BRACKET;
-    } else if (!strcmp(name, "capture-raw-burst") && n >= 3) {
+    } else if ((!strcmp(name, "capture-raw-burst") || !strcmp(name, "capture-raw-burst-auto")) && n >= 3) {
         // capture-raw-burst <count> <iso> <exposure_ns> (<raw> <metadata>){count}
         // Equal exposures for merging; shares the bracket capture slots.
+        // capture-raw-burst-auto, same arguments: the camera's exposure
+        // control stays on, locked at what the viewfinder settled on (ISO
+        // and exposure given are that, as the frames' requested values). For
+        // cameras whose auto exposure reaches further than the manual range
+        // they declare: the Jolla Phone's ultra-wide declares ISO 100-2400
+        // and 100 ms at most, clamps manual requests to that, and meters a
+        // dark room at ISO 15537.
+        command->bracket_auto = !strcmp(name, "capture-raw-burst-auto");
         int64_t count, iso, exposure;
         if (!preview_capture_integer(args[0], PREVIEW_MAX_RAW_BRACKET, &count) || count < 2 ||
                 n != 3 + 2 * count ||
