@@ -236,13 +236,17 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
     assert(bridge.includes('"raw-meter=1 iso=%d shutter=%lld peak=%.4f bright=%.4f clipped=%.5f'));
     const extensions = read('src/declarativecameraextensions.cpp');
     // Scaled to the metered exposure; a clipped reading stays clipped.
-    assert(extensions.includes('burstScene.rawPeak = RawPipeline::scaledRawLevel(scene.value(QStringLiteral("rawPeak")).toDouble(), ratio);'));
+    assert(extensions.includes('RawPipeline::applyRawReading(&burstScene, scene.value(QStringLiteral("rawPeak")).toDouble(),'));
+    assert(extensions.includes('meteredExposure / rawExposure, night);'));
+    const pipelineMath = read('src/rawpipelinemath.cpp');
+    assert(pipelineMath.includes('scene->rawPeak = scaledRawLevel(peak, ratio);'));
     assert(read('camera.qml').includes('rawMetering: Settings.global.rawMetering && hdrCapture && rawCaptureFormat === "raw16"'));
     assert(settings.includes('property bool rawMetering: true'));
     // Night mode meters too (the brightest 1% keeps lit walls unclipped).
     assert(!read('camera.qml').includes('&& !videoMode && !Settings.nightMode'));
     assert(preview.includes('info.insert(QStringLiteral("rawBright"), m_rawMeter.bright);'));
-    assert(extensions.includes('burstScene.rawBright = RawPipeline::scaledRawLevel('));
+    assert(extensions.includes('scene.value(QStringLiteral("rawBright"), -1.0).toDouble(),'));
+    assert(pipelineMath.includes('scene->rawBright = scaledRawLevel(bright, ratio);'));
     // A torch changes the light: the measurement is dropped.
     assert(preview.includes('m_rawMeterStale = m_rawMeterRequestMs >= 0;'));
   }

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace RawPipeline {
@@ -69,11 +70,28 @@ struct Image {
     float at(int x, int y) const { return data[std::size_t(clampIndex(y, height)) * width + clampIndex(x, width)]; }
 };
 
-Image boxDown(const Image &source, int factor)
+// An image somebody else holds.
+struct ImageView {
+    int width = 0, height = 0;
+    const float *data = nullptr;
+    ImageView() {}
+    ImageView(int w, int h, const float *d) : width(w), height(h), data(d) {}
+    ImageView(const Image &image) : width(image.width), height(image.height), data(image.data.data()) {}
+    float at(int x, int y) const { return data[std::size_t(clampIndex(y, height)) * width + clampIndex(x, width)]; }
+};
+
+Image boxDown(const ImageView &source, int factor)
 {
     Image out(std::max(1, source.width / factor), std::max(1, source.height / factor));
     const float scale = 1.0f / float(factor * factor);
     parallelFor(0, out.height, [&](int y) {
+        if (factor == 2 && source.width >= 2 && source.height >= 2) {
+            const float *top = source.data + std::size_t(2 * y) * source.width, *bottom = top + source.width;
+            float *row = &out.data[std::size_t(y) * out.width];
+            for (int x = 0; x < out.width; ++x)
+                row[x] = (top[2 * x] + top[2 * x + 1] + bottom[2 * x] + bottom[2 * x + 1]) * scale;
+            return;
+        }
         for (int x = 0; x < out.width; ++x) {
             float sum = 0.0f;
             for (int dy = 0; dy < factor; ++dy) {
@@ -122,6 +140,10 @@ inline float expandAt(const Image &coarse, int x, int y)
 
 // --- FFT ---------------------------------------------------------------------
 
+// Four floats, added and multiplied together (GCC vector extension: NEON on
+// the phone, SSE on a PC).
+typedef float Lanes __attribute__((vector_size(16)));
+
 struct Fft16 {
     float cosTable16[10], sinTable16[10]; // W16^m for m = n2 * k1 <= 9
     Fft16()
@@ -131,22 +153,24 @@ struct Fft16 {
             sinTable16[m] = float(std::sin(2 * Pi * m / 16));
         }
     }
-    // 16-point DFT as 4x4 (two radix-4 stages with constant twiddles).
-    void run(float *re, float *im, int stride, bool inverse) const
+    // 16-point DFT as 4x4 (two radix-4 stages with constant twiddles); T is
+    // float, or Lanes for four transforms at once.
+    template <typename T>
+    void run(T *re, T *im, int stride, bool inverse) const
     {
         const float sign = inverse ? 1.0f : -1.0f;
-        float yr[4][4], yi[4][4];
+        T yr[4][4], yi[4][4];
         // Stage 1: 4-point DFTs over n1 of x[4 n1 + n2], times W16^(n2 k1).
         for (int n2 = 0; n2 < 4; ++n2) {
-            const float x0r = re[n2 * stride], x0i = im[n2 * stride];
-            const float x1r = re[(n2 + 4) * stride], x1i = im[(n2 + 4) * stride];
-            const float x2r = re[(n2 + 8) * stride], x2i = im[(n2 + 8) * stride];
-            const float x3r = re[(n2 + 12) * stride], x3i = im[(n2 + 12) * stride];
-            const float a0r = x0r + x2r, a0i = x0i + x2i, a1r = x0r - x2r, a1i = x0i - x2i;
-            const float b0r = x1r + x3r, b0i = x1i + x3i, b1r = x1r - x3r, b1i = x1i - x3i;
+            const T x0r = re[n2 * stride], x0i = im[n2 * stride];
+            const T x1r = re[(n2 + 4) * stride], x1i = im[(n2 + 4) * stride];
+            const T x2r = re[(n2 + 8) * stride], x2i = im[(n2 + 8) * stride];
+            const T x3r = re[(n2 + 12) * stride], x3i = im[(n2 + 12) * stride];
+            const T a0r = x0r + x2r, a0i = x0i + x2i, a1r = x0r - x2r, a1i = x0i - x2i;
+            const T b0r = x1r + x3r, b0i = x1i + x3i, b1r = x1r - x3r, b1i = x1i - x3i;
             // X1 = a1 + sign*i*b1, X3 = a1 - sign*i*b1.
-            float outr[4] = {a0r + b0r, a1r - sign * b1i, a0r - b0r, a1r + sign * b1i};
-            float outi[4] = {a0i + b0i, a1i + sign * b1r, a0i - b0i, a1i - sign * b1r};
+            T outr[4] = {a0r + b0r, a1r - sign * b1i, a0r - b0r, a1r + sign * b1i};
+            T outi[4] = {a0i + b0i, a1i + sign * b1r, a0i - b0i, a1i - sign * b1r};
             for (int k1 = 0; k1 < 4; ++k1) {
                 const int m = n2 * k1;
                 const float wr = cosTable16[m], wi = sign * sinTable16[m];
@@ -156,10 +180,10 @@ struct Fft16 {
         }
         // Stage 2: 4-point DFTs over n2 give X[k1 + 4 k2].
         for (int k1 = 0; k1 < 4; ++k1) {
-            const float a0r = yr[0][k1] + yr[2][k1], a0i = yi[0][k1] + yi[2][k1];
-            const float a1r = yr[0][k1] - yr[2][k1], a1i = yi[0][k1] - yi[2][k1];
-            const float b0r = yr[1][k1] + yr[3][k1], b0i = yi[1][k1] + yi[3][k1];
-            const float b1r = yr[1][k1] - yr[3][k1], b1i = yi[1][k1] - yi[3][k1];
+            const T a0r = yr[0][k1] + yr[2][k1], a0i = yi[0][k1] + yi[2][k1];
+            const T a1r = yr[0][k1] - yr[2][k1], a1i = yi[0][k1] - yi[2][k1];
+            const T b0r = yr[1][k1] + yr[3][k1], b0i = yi[1][k1] + yi[3][k1];
+            const T b1r = yr[1][k1] - yr[3][k1], b1i = yi[1][k1] - yi[3][k1];
             re[k1 * stride] = a0r + b0r;
             im[k1 * stride] = a0i + b0i;
             re[(k1 + 4) * stride] = a1r - sign * b1i;
@@ -229,11 +253,42 @@ void loadTile(const std::vector<float> &plane, int width, int height, int origin
     }
 }
 
+// `in` with rows and columns swapped.
+void transpose16(const Lanes *in, Lanes *out)
+{
+    typedef int32_t Order __attribute__((vector_size(16)));
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const Lanes *r = in + y * 16 + x;
+            const Lanes p = __builtin_shuffle(r[0], r[4], Order{0, 4, 1, 5});
+            const Lanes q = __builtin_shuffle(r[0], r[4], Order{2, 6, 3, 7});
+            const Lanes s = __builtin_shuffle(r[8], r[12], Order{0, 4, 1, 5});
+            const Lanes t = __builtin_shuffle(r[8], r[12], Order{2, 6, 3, 7});
+            Lanes *o = out + x * 16 + y;
+            o[0] = __builtin_shuffle(p, s, Order{0, 1, 4, 5});
+            o[4] = __builtin_shuffle(p, s, Order{2, 3, 6, 7});
+            o[8] = __builtin_shuffle(q, t, Order{0, 1, 4, 5});
+            o[12] = __builtin_shuffle(q, t, Order{2, 3, 6, 7});
+        }
+    }
+}
+
+// Rows, then columns, four at a time: the same operations as one by one
+// (fftFourAtATime compares them), nearly three times as fast.
 void forward2d(float *re, float *im)
 {
     const Fft16 &f = fft();
-    for (int y = 0; y < 16; ++y) f.run(re + y * 16, im + y * 16, 1, false);
-    for (int x = 0; x < 16; ++x) f.run(re + x, im + x, 16, false);
+    Lanes ar[64], ai[64], br[64], bi[64];
+    std::memcpy(ar, re, sizeof(ar));
+    std::memcpy(ai, im, sizeof(ai));
+    transpose16(ar, br);
+    transpose16(ai, bi);
+    for (int i = 0; i < 4; ++i) f.run(br + i, bi + i, 4, false);
+    transpose16(br, ar);
+    transpose16(bi, ai);
+    for (int i = 0; i < 4; ++i) f.run(ar + i, ai + i, 4, false);
+    std::memcpy(re, ar, sizeof(ar));
+    std::memcpy(im, ai, sizeof(ai));
 }
 
 } // namespace
@@ -308,6 +363,103 @@ void fft16x16(float *re, float *im, bool inverse)
     for (int x = 0; x < 16; ++x) f.run(re + x, im + x, 16, inverse);
 }
 
+int repairHotPixels(const std::vector<BayerFrame *> &frames)
+{
+    const int count = int(frames.size());
+    if (count < HotPixelMinFrames) return 0;
+    const int width = frames[0]->width, height = frames[0]->height;
+    if (width < 8 || height < 8) return 0;
+    const double range = frames[0]->white - *std::max_element(frames[0]->black.begin(), frames[0]->black.end());
+    // Smaller ones stay under the grain; on a bright background they do too.
+    const float floor = float(0.01 * range), share = 0.15f;
+    // Same-colour neighbours: their median is what the pixel should read.
+    static const int ring[8][2] = {{-2, -2}, {0, -2}, {2, -2}, {-2, 0}, {2, 0}, {-2, 2}, {0, 2}, {2, 2}};
+    const auto ringMedian = [](std::array<float, 8> v) {
+        std::nth_element(v.begin(), v.begin() + 4, v.end());
+        return 0.5f * (*std::max_element(v.begin(), v.begin() + 4) + v[4]);
+    };
+    // Candidates, from the mean of four frames across the burst.
+    constexpr int Probes = 4, Band = 32, Margin = 3;
+    const BayerFrame *probe[Probes];
+    for (int i = 0; i < Probes; ++i) probe[i] = frames[std::size_t(i) * (count - 1) / (Probes - 1)];
+    const int bands = (height - 2 * Margin + Band - 1) / Band;
+    std::vector<std::vector<std::size_t>> found(bands);
+    parallelFor(0, bands, [&](int band) {
+        const int first = Margin + band * Band, last = std::min(height - Margin, first + Band);
+        const int top = first - Margin, rows = last + Margin - top;
+        std::vector<float> mean(std::size_t(rows) * width);
+        for (const BayerFrame *f : probe) {
+            const uint16_t *in = &f->pixels[std::size_t(top) * width];
+            for (std::size_t i = 0; i < mean.size(); ++i) mean[i] += (1.0f / Probes) * float(in[i]);
+        }
+        for (int y = first; y < last; ++y) {
+            const float *row = &mean[std::size_t(y - top) * width];
+            const auto at = [&](int x, int dx, int dy) { return row[x + dx + dy * width]; };
+            for (int x = Margin; x < width - Margin; ++x) {
+                const float v = row[x];
+                // Most pixels end here.
+                if (v - std::min(row[x - 2], row[x + 2]) <= 0.7f * floor) continue;
+                std::array<float, 8> around;
+                for (int k = 0; k < 8; ++k) around[k] = at(x, ring[k][0], ring[k][1]);
+                const float level = ringMedian(around), excess = v - level;
+                if (excess <= 0.7f * floor) continue;
+                // One neighbour may be hot as well (they come in pairs).
+                std::nth_element(around.begin(), around.begin() + 6, around.end());
+                if (around[6] - level > 0.35f * excess) continue;
+                // The four pixels next to it, each against its own colour
+                // further out: light spreads to them, a defect does not.
+                const float beside = 0.25f * (at(x, -1, 0) + at(x, 1, 0) + at(x, 0, -1) + at(x, 0, 1))
+                        - (at(x, -1, -2) + at(x, -1, 2) + at(x, -3, 0) + at(x, 1, -2) + at(x, 1, 2) + at(x, 3, 0)
+                           + at(x, -2, -1) + at(x, 2, -1) + at(x, 0, -3) + at(x, -2, 1) + at(x, 2, 1) + at(x, 0, 3))
+                          / 12.0f;
+                if (beside > 0.1f * excess + 0.1f * floor) continue;
+                found[band].push_back(std::size_t(y) * width + x);
+            }
+        }
+    });
+    // Kept where the frames agree: well above the floor on average and
+    // steady from frame to frame. Strong ones may blink (real ones were on
+    // in 9 and 11 of 15 frames).
+    const auto levelIn = [&](const BayerFrame &f, std::size_t i) {
+        std::array<float, 8> around;
+        for (int k = 0; k < 8; ++k)
+            around[k] = float(f.pixels[std::size_t(std::ptrdiff_t(i) + ring[k][0] + std::ptrdiff_t(ring[k][1]) * width)]);
+        return ringMedian(around);
+    };
+    parallelFor(0, bands, [&](int band) {
+        std::vector<std::size_t> kept;
+        for (std::size_t i : found[band]) {
+            const int phase = int(((i / width) & 1) * 2 + ((i % width) & 1));
+            double sum = 0, squares = 0, signal = 0;
+            for (const BayerFrame *f : frames) {
+                const double level = levelIn(*f, i), excess = double(f->pixels[i]) - level;
+                sum += excess;
+                squares += excess * excess;
+                signal += level - f->black[phase];
+            }
+            const double mean = sum / count, variance = std::max(0.0, squares / count - mean * mean) / (count - 1);
+            const double steady = mean > 4.0 * floor ? 4.0 : 6.0;
+            if (mean > std::max(double(floor), share * signal / count) && mean > steady * std::sqrt(variance))
+                kept.push_back(i);
+        }
+        found[band].swap(kept);
+    });
+    std::vector<std::size_t> hot;
+    for (const std::vector<std::size_t> &band : found) hot.insert(hot.end(), band.begin(), band.end());
+    if (hot.empty()) return 0;
+    parallelFor(0, count, [&](int n) {
+        std::vector<uint16_t> level(hot.size());
+        for (std::size_t k = 0; k < hot.size(); ++k) level[k] = uint16_t(std::lround(levelIn(*frames[n], hot[k])));
+        for (std::size_t k = 0; k < hot.size(); ++k) frames[n]->pixels[hot[k]] = level[k];
+    });
+    return int(hot.size());
+}
+
+void fft16x16Forward(float *re, float *im)
+{
+    forward2d(re, im);
+}
+
 Planes toPlanes(const BayerFrame &frame, double exposureGain)
 {
     Planes planes;
@@ -349,23 +501,21 @@ double sharpness(const std::vector<float> &gray, int width, int height)
     // edges and texture, while flat areas (walls, sky) only carry noise,
     // which at high ISO swamped a whole-frame average (real 8-frame burst:
     // 0.4% spread over the frame, 4% on the detailed rack).
-    Image image;
-    image.width = width;
-    image.height = height;
-    image.data = gray;
-    const Image small = boxDown(image, 2);
+    const Image small = boxDown(ImageView(width, height, gray.data()), 2);
     const int tile = 32;
     const int tilesX = std::max(1, (small.width - 1) / tile), tilesY = std::max(1, (small.height - 1) / tile);
     std::vector<double> energy(std::size_t(tilesX) * tilesY, 0.0);
-    for (int y = 1; y < small.height; ++y) {
-        const int ty = std::min(tilesY - 1, (y - 1) / tile);
-        for (int x = 1; x < small.width; ++x) {
-            const float c = small.data[std::size_t(y) * small.width + x];
-            energy[std::size_t(ty) * tilesX + std::min(tilesX - 1, (x - 1) / tile)]
-                    += std::abs(c - small.data[std::size_t(y) * small.width + x - 1])
-                    + std::abs(c - small.data[std::size_t(y - 1) * small.width + x]);
+    parallelFor(0, tilesY, [&](int ty) {
+        const int last = ty == tilesY - 1 ? small.height : 1 + (ty + 1) * tile;
+        for (int y = 1 + ty * tile; y < last; ++y) {
+            for (int x = 1; x < small.width; ++x) {
+                const float c = small.data[std::size_t(y) * small.width + x];
+                energy[std::size_t(ty) * tilesX + std::min(tilesX - 1, (x - 1) / tile)]
+                        += std::abs(c - small.data[std::size_t(y) * small.width + x - 1])
+                        + std::abs(c - small.data[std::size_t(y - 1) * small.width + x]);
+            }
         }
-    }
+    });
     const std::size_t top = std::max<std::size_t>(1, energy.size() / 10);
     std::nth_element(energy.begin(), energy.begin() + (energy.size() - top), energy.end());
     double sum = 0;
@@ -392,7 +542,7 @@ struct Field {
     }
 };
 
-double tileCost(const Image &ref, const Image &alt, int ox, int oy, int tile, int dx, int dy,
+double tileCost(const ImageView &ref, const ImageView &alt, int ox, int oy, int tile, int dx, int dy,
                 bool l1, double limit)
 {
     const bool inside = ox >= 0 && oy >= 0 && ox + tile <= ref.width && oy + tile <= ref.height
@@ -423,20 +573,54 @@ double tileCost(const Image &ref, const Image &alt, int ox, int oy, int tile, in
     return cost;
 }
 
+// tileCost() of the four offsets dx .. dx + 3 at once, for tiles inside both
+// images: the same sums in the same order.
+void tileCost4(const ImageView &ref, const ImageView &alt, int ox, int oy, int tile, int dx, int dy,
+               bool l1, double limit, double *cost)
+{
+    std::fill(cost, cost + 4, 0.0);
+    for (int y = 0; y < tile; ++y) {
+        const float *r = ref.data + std::size_t(oy + y) * ref.width + ox;
+        const float *a = alt.data + std::size_t(oy + y + dy) * alt.width + ox + dx;
+        Lanes row = {0, 0, 0, 0};
+        for (int x = 0; x < tile; ++x) {
+            Lanes there;
+            std::memcpy(&there, a + x, sizeof(there));
+            const Lanes d = r[x] - there;
+            row += l1 ? (d < 0 ? -d : d) : d * d;
+        }
+        for (int k = 0; k < 4; ++k) cost[k] += double(row[k]);
+        if (cost[0] >= limit && cost[1] >= limit && cost[2] >= limit && cost[3] >= limit) return;
+    }
+}
+
 // Lucas-Kanade refinement of a whole-pixel tile offset: solves for the
 // fractional shift from the reference gradients, resampling the alternate
 // bilinearly, a few iterations.
-void refineSubpixel(const Image &ref, const Image &alt, int ox, int oy, int tile, TileOffset *offset)
+void refineSubpixel(const ImageView &ref, const ImageView &alt, int ox, int oy, int tile, TileOffset *offset)
 {
     // Reference values and gradients once (tile <= 16).
     float value[256], gradX[256], gradY[256];
     double xx = 0, xy = 0, yy = 0;
+    const bool refInside = ox >= 1 && oy >= 1 && ox + tile < ref.width && oy + tile < ref.height;
     for (int y = 0; y < tile; ++y) {
+        if (refInside) {
+            const float *row = ref.data + std::size_t(oy + y) * ref.width + ox;
+            const float *above = row - ref.width, *below = row + ref.width;
+            float *v = value + y * tile, *gx = gradX + y * tile, *gy = gradY + y * tile;
+            for (int x = 0; x < tile; ++x) {
+                v[x] = row[x];
+                gx[x] = 0.5f * (row[x + 1] - row[x - 1]);
+                gy[x] = 0.5f * (below[x] - above[x]);
+            }
+        }
         for (int x = 0; x < tile; ++x) {
             const int i = y * tile + x;
-            value[i] = ref.at(ox + x, oy + y);
-            gradX[i] = 0.5f * (ref.at(ox + x + 1, oy + y) - ref.at(ox + x - 1, oy + y));
-            gradY[i] = 0.5f * (ref.at(ox + x, oy + y + 1) - ref.at(ox + x, oy + y - 1));
+            if (!refInside) {
+                value[i] = ref.at(ox + x, oy + y);
+                gradX[i] = 0.5f * (ref.at(ox + x + 1, oy + y) - ref.at(ox + x - 1, oy + y));
+                gradY[i] = 0.5f * (ref.at(ox + x, oy + y + 1) - ref.at(ox + x, oy + y - 1));
+            }
             xx += double(gradX[i]) * gradX[i];
             xy += double(gradX[i]) * gradY[i];
             yy += double(gradY[i]) * gradY[i];
@@ -454,14 +638,21 @@ void refineSubpixel(const Image &ref, const Image &alt, int ox, int oy, int tile
         for (int y = 0; y < tile; ++y) {
             const float *top = inside ? &alt.data[std::size_t(sy0 + y) * alt.width + sx0] : nullptr;
             const float *bottom = inside ? top + alt.width : nullptr;
-            for (int x = 0; x < tile; ++x) {
-                float a, b, c, d;
-                if (inside) {
-                    a = top[x]; b = top[x + 1]; c = bottom[x]; d = bottom[x + 1];
-                } else {
-                    a = alt.at(sx0 + x, sy0 + y); b = alt.at(sx0 + x + 1, sy0 + y);
-                    c = alt.at(sx0 + x, sy0 + y + 1); d = alt.at(sx0 + x + 1, sy0 + y + 1);
+            if (inside) {
+                const float *at = value + y * tile;
+                float errors[16];
+                for (int x = 0; x < tile; ++x)
+                    errors[x] = (top[x] + (top[x + 1] - top[x]) * ax) * (1 - ay)
+                            + (bottom[x] + (bottom[x + 1] - bottom[x]) * ax) * ay - at[x];
+                for (int x = 0; x < tile; ++x) {
+                    bx += double(gradX[y * tile + x]) * errors[x];
+                    by += double(gradY[y * tile + x]) * errors[x];
                 }
+                continue;
+            }
+            for (int x = 0; x < tile; ++x) {
+                const float a = alt.at(sx0 + x, sy0 + y), b = alt.at(sx0 + x + 1, sy0 + y);
+                const float c = alt.at(sx0 + x, sy0 + y + 1), d = alt.at(sx0 + x + 1, sy0 + y + 1);
                 const int i = y * tile + x;
                 const float error = (a + (b - a) * ax) * (1 - ay) + (c + (d - c) * ax) * ay - value[i];
                 bx += double(gradX[i]) * error;
@@ -539,7 +730,7 @@ void fitMotionModel(Alignment *alignment)
     alignment->hasModel = true;
 }
 
-Field alignLevel(const Image &ref, const Image &alt, const LevelSpec &spec, const Field *coarse,
+Field alignLevel(const ImageView &ref, const ImageView &alt, const LevelSpec &spec, const Field *coarse,
                  int factor)
 {
     Field field;
@@ -564,16 +755,30 @@ Field alignLevel(const Image &ref, const Image &alt, const LevelSpec &spec, cons
             }
             TileOffset best = guess;
             double bestCost = tileCost(ref, alt, ox, oy, field.tile, guess.dx, guess.dy, spec.l1, 1e300);
+            const auto take = [&](double cost, int dx, int dy) {
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    best.dx = guess.dx + dx;
+                    best.dy = guess.dy + dy;
+                }
+            };
+            // Four at a time where every offset (and the lanes past the
+            // last one) stays inside.
+            const int reach = spec.radius + 3;
+            const bool inside = ox >= 0 && oy >= 0 && ox + field.tile <= ref.width && oy + field.tile <= ref.height
+                    && ox + guess.dx - spec.radius >= 0 && oy + guess.dy - spec.radius >= 0
+                    && ox + guess.dx + reach + field.tile <= alt.width
+                    && oy + guess.dy + spec.radius + field.tile <= alt.height;
             for (int dy = -spec.radius; dy <= spec.radius; ++dy) {
-                for (int dx = -spec.radius; dx <= spec.radius; ++dx) {
+                for (int dx = -spec.radius; inside && dx <= spec.radius; dx += 4) {
+                    double cost[4];
+                    tileCost4(ref, alt, ox, oy, field.tile, guess.dx + dx, guess.dy + dy, spec.l1, bestCost, cost);
+                    for (int k = 0; k < 4 && dx + k <= spec.radius; ++k) take(cost[k], dx + k, dy);
+                }
+                for (int dx = -spec.radius; !inside && dx <= spec.radius; ++dx) {
                     if (!dx && !dy) continue;
-                    const double cost = tileCost(ref, alt, ox, oy, field.tile, guess.dx + dx, guess.dy + dy,
-                                                 spec.l1, bestCost);
-                    if (cost < bestCost) {
-                        bestCost = cost;
-                        best.dx = guess.dx + dx;
-                        best.dy = guess.dy + dy;
-                    }
+                    take(tileCost(ref, alt, ox, oy, field.tile, guess.dx + dx, guess.dy + dy, spec.l1, bestCost),
+                         dx, dy);
                 }
             }
             if (spec.subpixel) refineSubpixel(ref, alt, ox, oy, field.tile, &best);
@@ -585,29 +790,48 @@ Field alignLevel(const Image &ref, const Image &alt, const LevelSpec &spec, cons
 
 } // namespace
 
+// The image and its copies at factors 2, 4, 4 as in HDR+: about +-128 plane
+// pixels of search.
+struct AlignmentReference::Levels {
+    static constexpr int Count = 4;
+    Image smaller[Count];
+    ImageView view[Count];
+    int count = 1;
+    static int factor(int level) { return level == 0 ? 2 : 4; }
+    Levels(const std::vector<float> &image, int width, int height)
+    {
+        view[0] = ImageView(width, height, image.data());
+        for (int l = 1; l < Count; ++l) {
+            if (view[l - 1].width / factor(l - 1) < 16 || view[l - 1].height / factor(l - 1) < 16) break;
+            smaller[l] = boxDown(view[l - 1], factor(l - 1));
+            view[l] = smaller[l];
+            count = l + 1;
+        }
+    }
+};
+
+AlignmentReference::AlignmentReference(const std::vector<float> &image, int width, int height)
+    : m_levels(std::make_shared<Levels>(image, width, height))
+{
+}
+
 Alignment align(const std::vector<float> &reference, const std::vector<float> &alternate, int width,
                 int height)
 {
-    // Pyramid factors 2, 4, 4 as in HDR+: about +-128 plane pixels of search.
-    static const int factors[3] = {2, 4, 4};
+    return AlignmentReference(reference, width, height).align(alternate);
+}
+
+Alignment AlignmentReference::align(const std::vector<float> &alternate) const
+{
     static const LevelSpec specs[4] = {{16, 1, true, true}, {8, 4, false, false}, {8, 4, false, false}, {8, 4, false, false}};
-    Image refLevels[4], altLevels[4];
-    refLevels[0].width = altLevels[0].width = width;
-    refLevels[0].height = altLevels[0].height = height;
-    refLevels[0].data = reference;
-    altLevels[0].data = alternate;
-    int levels = 1;
-    for (int l = 1; l < 4; ++l) {
-        if (refLevels[l - 1].width / factors[l - 1] < 16 || refLevels[l - 1].height / factors[l - 1] < 16) break;
-        refLevels[l] = boxDown(refLevels[l - 1], factors[l - 1]);
-        altLevels[l] = boxDown(altLevels[l - 1], factors[l - 1]);
-        levels = l + 1;
-    }
+    const Levels &ref = *m_levels;
+    const Levels alt(alternate, ref.view[0].width, ref.view[0].height);
+    const int levels = ref.count;
     Field field;
     for (int l = levels - 1; l >= 0; --l) {
         const bool hasCoarse = l < levels - 1;
-        field = alignLevel(refLevels[l], altLevels[l], specs[l], hasCoarse ? &field : nullptr,
-                           hasCoarse ? factors[l] : 1);
+        field = alignLevel(ref.view[l], alt.view[l], specs[l], hasCoarse ? &field : nullptr,
+                           hasCoarse ? Levels::factor(l) : 1);
     }
     Alignment alignment;
     alignment.tilesX = field.tilesX;
@@ -936,8 +1160,16 @@ void loadMosaicTiles(const BayerFrame &frame, const float *black, const float *s
             float *even = tiles[2 * half] + y * MergeTileSize, *odd = tiles[2 * half + 1] + y * MergeTileSize;
             const float blackEven = black[2 * half], blackOdd = black[2 * half + 1];
             const float scaleEven = scale[2 * half], scaleOdd = scale[2 * half + 1];
+            if (insideX) {
+                const uint16_t *from = row + 2 * originX;
+                for (int x = 0; x < MergeTileSize; ++x) {
+                    even[x] = (float(from[2 * x]) - blackEven) * scaleEven;
+                    odd[x] = (float(from[2 * x + 1]) - blackOdd) * scaleOdd;
+                }
+                continue;
+            }
             for (int x = 0; x < MergeTileSize; ++x) {
-                const int px = insideX ? originX + x : reflect(originX + x, width);
+                const int px = reflect(originX + x, width);
                 even[x] = (float(row[2 * px]) - blackEven) * scaleEven;
                 odd[x] = (float(row[2 * px + 1]) - blackOdd) * scaleOdd;
             }
@@ -1135,11 +1367,12 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                     if (boost > 1.0f) {
                         float pooled[3] = {0, 0, 0};
                         for (int p = 0; p < 4; ++p) {
-                            float band[3] = {0, 0, 0};
+                            float band[3] = {0, 0, 0}, excess[256];
                             for (int i = 0; i < 256; ++i) {
                                 const float dr = rr[p][i] - ar[p][i], di = ri[p][i] - ai[p][i];
-                                band[steadyBand[i]] += (dr * dr + di * di) / sigma2[p][i];
+                                excess[i] = (dr * dr + di * di) / sigma2[p][i];
                             }
+                            for (int i = 0; i < 256; ++i) band[steadyBand[i]] += excess[i];
                             for (int b = 0; b < 3; ++b) pooled[b] += band[b];
                         }
                         float agree = 1.0f;
@@ -1153,26 +1386,37 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                             bandStrength[b] = 1.0f + (boost - 1.0f) * agree;
                         }
                     }
+                    float strength[256];
+                    for (int i = 0; i < 256; ++i) strength[i] = bandStrength[steadyBand[i]];
+                    // This loop is most of the merge's time: sums in double
+                    // and table lookups are kept out of it, so that the
+                    // compiler takes four coefficients at once.
                     for (int p = 0; p < 4; ++p) {
-                        double weightSum = 0;
+                        float weight[256];
                         for (int i = 0; i < 256; ++i) {
                             const float dr = rr[p][i] - ar[p][i], di = ri[p][i] - ai[p][i];
                             const float d2 = dr * dr + di * di;
-                            const float a = d2 / (d2 + threshold[p][i] * bandStrength[steadyBand[i]] + 1e-30f);
+                            const float a = d2 / (d2 + threshold[p][i] * strength[i] + 1e-30f);
                             const float re = ar[p][i] + a * dr, im = ai[p][i] + a * di;
                             mr[p][i] += re;
                             mi[p][i] += im;
-                            weightSum += a;
+                            weight[i] = a;
                             pulled[p][i] += a;
                             kept2[p][i] += (1.0f - a) * (1.0f - a);
-                            if (frameWeights) {
-                                const float w = frameWeights[i];
+                        }
+                        if (frameWeights) {
+                            for (int i = 0; i < 256; ++i) {
+                                const float a = weight[i], w = frameWeights[i];
+                                const float re = ar[p][i] + a * (rr[p][i] - ar[p][i]);
+                                const float im = ai[p][i] + a * (ri[p][i] - ai[p][i]);
                                 wr[p][i] += w * re;
                                 wi[p][i] += w * im;
                                 wpulled[p][i] += w * a;
                                 wkept2[p][i] += w * (1.0f - a) * w * (1.0f - a);
                             }
                         }
+                        double weightSum = 0;
+                        for (int i = 0; i < 256; ++i) weightSum += weight[i];
                         rejection += weightSum / 256;
                     }
                 }
@@ -1240,6 +1484,12 @@ Planes mergeFrames(int width, int height, float clip, int frameCount, Load load,
                         if (py < 0 || py >= height) continue;
                         const float wy = tables.window[y] / 256.0f;
                         float *row = &plane[std::size_t(py) * width];
+                        if (ox >= 0 && ox + MergeTileSize <= width) {
+                            float *to = row + ox;
+                            const float *from = tile[p] + y * MergeTileSize;
+                            for (int x = 0; x < MergeTileSize; ++x) to[x] += from[x] * wy * tables.window[x];
+                            continue;
+                        }
                         for (int x = 0; x < MergeTileSize; ++x) {
                             const int px = ox + x;
                             if (px < 0 || px >= width) continue;
@@ -1698,6 +1948,16 @@ std::vector<float> grayImage(const BayerFrame &frame, double exposureGain)
     return gray;
 }
 
+void applyRawReading(BurstScene *scene, double peak, double bright, double clipped, double ratio, bool night)
+{
+    if (!(ratio > 0) || ratio >= 1.42) return;
+    if (ratio <= 0.7 && !(night && bright >= RawClipLevel && ratio >= StaleClippedRatio)) return;
+    scene->rawPeak = scaledRawLevel(peak, ratio);
+    if (bright >= 0) scene->rawBright = scaledRawLevel(bright, ratio);
+    scene->rawClipped = clipped;
+    scene->rawAboveMeteredEv = -std::log2(ratio);
+}
+
 BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFraction,
                     int64_t minExposureNs, int64_t maxExposureNs, int minIso, int maxIso,
                     int maxFrames, bool equalExposure, bool night, const BurstScene &scene)
@@ -1722,22 +1982,26 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
     // would clip, up to RawOverMeteredEv more where there is room. A frame
     // that clips at the metered exposure cannot say by how much: steps by
     // the clipped share, as before but of sensor pixels.
+    const double clippedHeadroom = scene.rawClipped < 0.005 ? 0.7 : scene.rawClipped < 0.02 ? 1.0
+            : scene.rawClipped < 0.08 ? 1.7 : 2.5;
     if (!equalExposure && night && scene.rawPeak >= 0 && scene.rawBright >= 0) {
         // Night mode: its 2 EV over the metered exposure only as far as the
         // brightest 1% keeps clear of the clip level (lamps, smaller, may
-        // clip); with that much clipped at the metered exposure already,
-        // no more than metered.
+        // clip). With that much clipped already, the headroom a normal
+        // photo takes by the clipped share (below), counted from the
+        // exposure of the reading, and never more than metered: 0.2 EV
+        // under metered blew out lamplit subjects that a normal photo
+        // 1.7 EV under kept. Twice the frames, for longer, make up for it.
         under = scene.rawBright < RawClipLevel
                 ? std::max(0.5, 2.0 + std::log2(std::max(scene.rawBright, 0.02) / NightBrightTarget))
-                : scene.rawClipped < 0.08 ? 2.2 : 2.5;
+                : 2.0 + std::max(0.0, clippedHeadroom - scene.rawAboveMeteredEv);
     } else if (!equalExposure && scene.rawPeak >= 0) {
         if (scene.rawPeak < RawClipLevel) {
             under = std::log2(std::max(scene.rawPeak, 0.02) / RawPeakTarget);
             // Night mode already collects 2 EV more than metered.
             under = std::max(night ? 0.5 : -RawOverMeteredEv, under);
         } else {
-            under = scene.rawClipped < 0.005 ? 0.7 : scene.rawClipped < 0.02 ? 1.0
-                    : scene.rawClipped < 0.08 ? 1.7 : 2.5;
+            under = clippedHeadroom;
         }
     }
     // A face in hard light: keep its highlights (a blown forehead cannot be
@@ -1891,7 +2155,14 @@ std::vector<float> boxMean3(const std::vector<float> &source, int width, int hei
 {
     std::vector<float> out(source.size());
     parallelFor(0, height, [&](int y) {
-        for (int x = 0; x < width; ++x) {
+        if (y > 0 && y < height - 1 && width > 2) {
+            const float *a = &source[std::size_t(y - 1) * width], *b = a + width, *c = b + width;
+            float *row = &out[std::size_t(y) * width];
+            for (int x = 1; x < width - 1; ++x)
+                row[x] = (a[x - 1] + a[x] + a[x + 1] + b[x - 1] + b[x] + b[x + 1] + c[x - 1] + c[x] + c[x + 1]) / 9;
+        }
+        const bool done = y > 0 && y < height - 1 && width > 2;
+        for (int x = 0; x < width; x += done ? width - 1 : 1) {
             float sum = 0;
             for (int j = -1; j <= 1; ++j)
                 for (int i = -1; i <= 1; ++i)
@@ -1904,11 +2175,35 @@ std::vector<float> boxMean3(const std::vector<float> &source, int width, int hei
 
 } // namespace
 
+std::vector<std::vector<float>> alignedGreenMeans(const std::vector<const BayerFrame *> &frames,
+                                                  const std::vector<double> &exposureGains,
+                                                  const std::vector<Alignment> &alignments)
+{
+    std::vector<std::vector<float>> means(frames.size());
+    const int planeWidth = frames[0]->width / 2, planeHeight = frames[0]->height / 2;
+    for (std::size_t z = 1; z < frames.size(); ++z) {
+        const Alignment &alignment = alignments[z - 1];
+        const std::vector<float> green = greenImage(*frames[z], exposureGains[z]);
+        std::vector<float> aligned(green.size());
+        parallelFor(0, planeHeight, [&](int y) {
+            for (int x = 0; x < planeWidth; ++x) {
+                float dx, dy;
+                tileOffsetAt(alignment, float(x), float(y), &dx, &dy);
+                const int sx = clampIndex(x + int(std::lround(dx / 2)), planeWidth);
+                const int sy = clampIndex(y + int(std::lround(dy / 2)), planeHeight);
+                aligned[std::size_t(y) * planeWidth + x] = green[std::size_t(sy) * planeWidth + sx];
+            }
+        });
+        means[z] = boxMean3(aligned, planeWidth, planeHeight);
+    }
+    return means;
+}
+
 std::vector<float> superResolveGreen(const std::vector<const BayerFrame *> &frames,
                                      const std::vector<double> &exposureGains,
                                      const std::vector<Alignment> &alignments, const Planes &guide,
                                      const NoiseModel &noise, const ZoomRegion *region,
-                                     std::vector<float> *coverage)
+                                     std::vector<float> *coverage, std::vector<std::vector<float>> *alignedMeans)
 {
     const BayerFrame &reference = *frames.front();
     const int width = reference.width, height = reference.height;
@@ -1933,22 +2228,14 @@ std::vector<float> superResolveGreen(const std::vector<const BayerFrame *> &fram
         for (std::size_t i = 0; i < squared.size(); ++i)
             guideVariance[i] = std::max(0.0f, squared[i] - guideMean[i] * guideMean[i]);
     }
+    std::vector<std::vector<float>> means;
+    if (!alignedMeans) means = alignedGreenMeans(frames, exposureGains, alignments);
+    std::vector<std::vector<float>> &frameMeans = alignedMeans ? *alignedMeans : means;
     std::vector<std::vector<float>> robustness(frameCount);
     for (int z = 1; z < frameCount; ++z) {
-        const Alignment &alignment = alignments[z - 1];
-        const std::vector<float> green = greenImage(*frames[z], exposureGains[z]);
-        std::vector<float> aligned(green.size());
-        parallelFor(0, planeHeight, [&](int y) {
-            for (int x = 0; x < planeWidth; ++x) {
-                float dx, dy;
-                tileOffsetAt(alignment, float(x), float(y), &dx, &dy);
-                const int sx = clampIndex(x + int(std::lround(dx / 2)), planeWidth);
-                const int sy = clampIndex(y + int(std::lround(dy / 2)), planeHeight);
-                aligned[std::size_t(y) * planeWidth + x] = green[std::size_t(sy) * planeWidth + sx];
-            }
-        });
-        const std::vector<float> alignedMean = boxMean3(aligned, planeWidth, planeHeight);
-        std::vector<float> weight(green.size());
+        std::vector<float> alignedMean;
+        alignedMean.swap(frameMeans[z]);
+        std::vector<float> weight(alignedMean.size());
         parallelFor(0, planeHeight, [&](int y) {
             for (int x = 0; x < planeWidth; ++x) {
                 const std::size_t i = std::size_t(y) * planeWidth + x;
@@ -1961,7 +2248,19 @@ std::vector<float> superResolveGreen(const std::vector<const BayerFrame *> &fram
         });
         robustness[z].resize(weight.size());
         parallelFor(0, planeHeight, [&](int y) {
-            for (int x = 0; x < planeWidth; ++x) {
+            const bool inside = y > 0 && y < planeHeight - 1 && planeWidth > 2;
+            if (inside) {
+                const float *a = &weight[std::size_t(y - 1) * planeWidth], *b = a + planeWidth, *c = b + planeWidth;
+                float *out = &robustness[z][std::size_t(y) * planeWidth];
+                const auto least = [](float p, float q) { return q < p ? q : p; };
+                for (int x = 1; x < planeWidth - 1; ++x) {
+                    const float left = least(least(a[x - 1], b[x - 1]), c[x - 1]);
+                    const float middle = least(least(a[x], b[x]), c[x]);
+                    const float right = least(least(a[x + 1], b[x + 1]), c[x + 1]);
+                    out[x] = least(1.0f, least(least(left, middle), right));
+                }
+            }
+            for (int x = 0; x < planeWidth; x += inside ? planeWidth - 1 : 1) {
                 float minimum = 1.0f;
                 for (int j = -1; j <= 1; ++j)
                     for (int i = -1; i <= 1; ++i)
@@ -2072,12 +2371,19 @@ std::vector<float> superResolveGreen(const std::vector<const BayerFrame *> &fram
                         // negligible, so the nearest pixels carry it all.
                         const int px0 = int(std::ceil(ox - scale)), py0 = std::max(y0, int(std::ceil(oy - scale)));
                         const int px1 = int(std::floor(ox + scale)), py1 = std::min(y1 - 1, int(std::floor(oy + scale)));
+                        // Weights across, once for all rows (few enough
+                        // columns except at extreme zoom).
+                        const int first = std::max(0, px0), last = std::min(outWidth - 1, px1);
+                        float across[32];
+                        const bool ready = last - first < 32;
+                        if (ready)
+                            for (int px = first; px <= last; ++px) across[px - first] = gauss((px - ox) / scale);
                         for (int py = py0; py <= py1; ++py) {
                             const float wy = gauss((py - oy) / scale) * r;
                             if (wy <= 0) continue;
                             float *num = &numerator[std::size_t(py) * outWidth], *den = &denominator[std::size_t(py) * outWidth];
-                            for (int px = std::max(0, px0); px <= std::min(outWidth - 1, px1); ++px) {
-                                const float w = wy * gauss((px - ox) / scale);
+                            for (int px = first; px <= last; ++px) {
+                                const float w = wy * (ready ? across[px - first] : gauss((px - ox) / scale));
                                 num[px] += w * value;
                                 den[px] += w;
                             }
@@ -2399,11 +2705,30 @@ std::vector<float> gaussianBlur(const std::vector<float> &source, int width, int
     parallelFor(0, height, [&](int y) {
         const float *row = &source[std::size_t(y) * width];
         float *dst = &temp[std::size_t(y) * width];
-        for (int x = 0; x < width; ++x) {
-            float v = 0;
-            for (int i = -radius; i <= radius; ++i) v += kernel[i + radius] * row[reflect(x + i, width)];
-            dst[x] = v;
+        const auto edge = [&](int from, int to) {
+            for (int x = from; x < to; ++x) {
+                float v = 0;
+                for (int i = -radius; i <= radius; ++i) v += kernel[i + radius] * row[reflect(x + i, width)];
+                dst[x] = v;
+            }
+        };
+        if (width <= 2 * radius) {
+            edge(0, width);
+            return;
         }
+        edge(0, radius);
+        // Inside, tap by tap over short stretches: the same sums, many
+        // pixels at once.
+        for (int from = radius; from < width - radius; from += 256) {
+            const int to = std::min(width - radius, from + 256);
+            for (int x = from; x < to; ++x) dst[x] = 0;
+            for (int i = -radius; i <= radius; ++i) {
+                const float k = kernel[i + radius];
+                const float *in = row + i;
+                for (int x = from; x < to; ++x) dst[x] += k * in[x];
+            }
+        }
+        edge(width - radius, width);
     });
     parallelFor(0, height, [&](int y) {
         float *dst = &out[std::size_t(y) * width];
@@ -3863,7 +4188,8 @@ RgbImage renderYuvBurst(const std::vector<const YuvFrame *> &frames, const YuvOp
 
     const std::vector<float> referenceGray = grayOf(reference);
     std::vector<Alignment> alignments;
-    for (int z = 1; z < count; ++z) alignments.push_back(align(referenceGray, grayOf(*usable[z]), hw, hh));
+    const AlignmentReference alignTo(referenceGray, hw, hh);
+    for (int z = 1; z < count; ++z) alignments.push_back(alignTo.align(grayOf(*usable[z])));
     lap(0);
 
     // Noise: luma from the brightness-dependent fit, chroma flat. Spatial

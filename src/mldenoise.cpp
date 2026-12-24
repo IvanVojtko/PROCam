@@ -776,11 +776,18 @@ bool runGpu(const Model &model, const Tensor &z, double norm, Tensor *out, GpuSt
         ok = false;
     } else {
         *out = makeTensor(4, w, h);
-        RawPipeline::parallelFor(0, 4, [&](int c) {
-            float *o = out->plane(c);
-            const float *x = z.plane(c);
-            for (std::size_t i = 0; i < std::size_t(w) * h; ++i)
-                o[i] = float((x[i] + data[i * 4 + std::size_t(c)]) * norm);
+        // Row by row through a small buffer: the mapped memory is slow to
+        // read (not cached on phones), so once, in long copies.
+        RawPipeline::parallelFor(0, h, [&](int y) {
+            thread_local std::vector<float> row;
+            row.resize(std::size_t(w) * 4);
+            const std::size_t start = std::size_t(y) * w;
+            std::memcpy(row.data(), data + start * 4, row.size() * sizeof(float));
+            for (int c = 0; c < 4; ++c) {
+                float *o = out->plane(c) + start;
+                const float *x = z.plane(c) + start, *r = row.data() + c;
+                for (int i = 0; i < w; ++i) o[i] = float((x[i] + r[i * 4]) * norm);
+            }
         });
         glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
     }
@@ -839,6 +846,7 @@ bool denoisePlanes(const Model &model, Tensor *planes, const std::array<double, 
     Tensor result;
     GpuStats stats;
     if (!runGpu(model, z, norm, &result, &stats, error)) return false;
+    timer.restart(); // the rest counts as download, below
     const float toPlanes = float(1.0 / gain), keep = model.residualScale, n = float(norm);
     const bool srgb = model.transfer == Transfer::Srgb, plain = !srgb && keep == 1.0f;
     RawPipeline::parallelFor(0, 4, [&](int c) {

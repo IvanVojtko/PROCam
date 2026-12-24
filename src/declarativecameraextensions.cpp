@@ -2289,20 +2289,14 @@ QVariantMap DeclarativeCameraExtensions::camera2BurstPlan(
     }
     // The sensor's headroom from the viewfinder's RAW measurement
     // (Camera2Preview::rawMetering), scaled from the exposure it was taken
-    // with to the one metered now (a clipped reading stays clipped); ignored
-    // when they are more than half a stop apart (the light changed since).
+    // with to the one metered now (RawPipeline::applyRawReading).
     const double rawExposure = scene.value(QStringLiteral("rawExposure"), 0.0).toDouble();
     const double meteredExposure = meteredShutterNs.toDouble() * meteredIso;
-    if (!yuv && rawExposure > 0 && meteredExposure > 0 && scene.contains(QStringLiteral("rawPeak"))) {
-        const double ratio = meteredExposure / rawExposure;
-        if (ratio > 0.7 && ratio < 1.42) {
-            burstScene.rawPeak = RawPipeline::scaledRawLevel(scene.value(QStringLiteral("rawPeak")).toDouble(), ratio);
-            if (scene.contains(QStringLiteral("rawBright")))
-                burstScene.rawBright = RawPipeline::scaledRawLevel(
-                            scene.value(QStringLiteral("rawBright")).toDouble(), ratio);
-            burstScene.rawClipped = scene.value(QStringLiteral("rawClipped"), 0.0).toDouble();
-        }
-    }
+    if (!yuv && rawExposure > 0 && meteredExposure > 0 && scene.contains(QStringLiteral("rawPeak")))
+        RawPipeline::applyRawReading(&burstScene, scene.value(QStringLiteral("rawPeak")).toDouble(),
+                                     scene.value(QStringLiteral("rawBright"), -1.0).toDouble(),
+                                     scene.value(QStringLiteral("rawClipped"), 0.0).toDouble(),
+                                     meteredExposure / rawExposure, night);
     burstScene.autoExposure = scene.value(QStringLiteral("autoExposure"), false).toBool();
     const RawPipeline::BurstPlan plan = RawPipeline::planBurst(
                 meteredShutterNs.toLongLong(), meteredIso, clipped, qint64(range[0].toDouble()),
