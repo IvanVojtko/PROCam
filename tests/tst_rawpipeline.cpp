@@ -306,6 +306,24 @@ private slots:
         for (int i = 0; i < 256; ++i) QVERIFY(std::abs(re[i] / 256 - original[i]) < 1e-5);
     }
 
+    void fftFourAtATime()
+    {
+        std::mt19937 random(2);
+        std::normal_distribution<float> normal;
+        float re[256], im[256], re4[256], im4[256];
+        for (int i = 0; i < 256; ++i) {
+            re[i] = re4[i] = normal(random);
+            im[i] = im4[i] = normal(random);
+        }
+        fft16x16(re, im, false);
+        fft16x16Forward(re4, im4);
+        // Equal but for rounding (where multiply and add are fused).
+        for (int i = 0; i < 256; ++i) {
+            QVERIFY(std::abs(re[i] - re4[i]) < 2e-5f);
+            QVERIFY(std::abs(im[i] - im4[i]) < 2e-5f);
+        }
+    }
+
     void demosaicFlatAndGradient()
     {
         for (int cfa = 0; cfa < 4; ++cfa) {
@@ -991,6 +1009,61 @@ private slots:
         QVERIFY(!rawFrameDamage(pixels.data(), width, height, black).isEmpty());
     }
 
+    void hotPixelsRemoved()
+    {
+        // A dark, noisy scene on a tripod with a small light and an edge;
+        // hot pixels of several strengths, one next to the edge, two side by
+        // side and one that blinks.
+        Scene scene;
+        scene.width = 256;
+        scene.height = 192;
+        const auto fill = [&](double level) { scene.rgb.assign(std::size_t(scene.width) * scene.height * 3, float(level)); };
+        fill(0.03);
+        for (int y = 0; y < scene.height; ++y)
+            for (int x = 200; x < scene.width; ++x)
+                for (int c = 0; c < 3; ++c) scene.rgb[(std::size_t(y) * scene.width + x) * 3 + c] = 0.3f;
+        // A distant lamp: a point as the lens draws it.
+        for (int y = 96; y <= 104; ++y)
+            for (int x = 96; x <= 104; ++x)
+                for (int c = 0; c < 3; ++c)
+                    scene.rgb[(std::size_t(y) * scene.width + x) * 3 + c]
+                            += float(0.8 * std::exp(-0.5 * (std::pow(x - 100, 2) + std::pow(y - 100, 2)) / (0.7 * 0.7)));
+        const std::vector<std::array<int, 3>> hot{{{40, 40, 30}}, {{71, 50, 100}}, {{120, 33, 900}}, {{197, 60, 60}},
+                                                 {{150, 120, 700}}, {{152, 120, 650}}, {{60, 140, 380}}};
+        for (const bool handheld : {false, true}) {
+            std::vector<BayerFrame> frames, clean;
+            for (int i = 0; i < 8; ++i) {
+                const int shift = handheld ? 2 * (i % 3) : 0;
+                clean.push_back(mosaicFrame(scene, 0, shift, shift, 1.0, 3e-4, 1e-5, 300 + i));
+                frames.push_back(clean.back());
+                for (const auto &h : hot) {
+                    // The last one blinks.
+                    if (h == hot.back() && i % 4 == 1) continue;
+                    uint16_t &p = frames.back().pixels[std::size_t(h[1]) * scene.width + h[0]];
+                    p = uint16_t(std::min(1023, p + h[2]));
+                }
+            }
+            std::vector<BayerFrame *> pointers, cleanPointers;
+            for (int i = 0; i < 8; ++i) {
+                pointers.push_back(&frames[i]);
+                cleanPointers.push_back(&clean[i]);
+            }
+            const std::vector<BayerFrame> untouched = clean;
+            QCOMPARE(repairHotPixels(cleanPointers), 0);
+            QCOMPARE(repairHotPixels({pointers[0], pointers[1], pointers[2]}), 0);
+            QCOMPARE(repairHotPixels(pointers), int(hot.size()));
+            for (int i = 0; i < 8; ++i) {
+                QVERIFY(clean[i].pixels == untouched[i].pixels);
+                for (std::size_t p = 0; p < clean[i].pixels.size(); ++p) {
+                    bool isHot = false;
+                    for (const auto &h : hot) isHot = isHot || p == std::size_t(h[1]) * scene.width + h[0];
+                    if (isHot) QVERIFY(std::abs(int(frames[i].pixels[p]) - int(clean[i].pixels[p])) < 40);
+                    else QCOMPARE(frames[i].pixels[p], clean[i].pixels[p]);
+                }
+            }
+        }
+    }
+
     void renderCapturedFile()
     {
         // RAWPIPELINE_RENDER=<sidecar.json>[,<sidecar.json>...] (a burst,
@@ -998,7 +1071,7 @@ private slots:
         // [RAWPIPELINE_CALIBRATION=<dir> RAWPIPELINE_MODEL=<model>]
         // [RAWPIPELINE_LEARNED=1 [RAWPIPELINE_GRAIN=<share>]]
         // [RAWPIPELINE_PLAIN_MERGE=1] [RAWPIPELINE_LEARNED_FROM=<severity>]
-        // [RAWPIPELINE_NO_SR=1] [RAWPIPELINE_TARGET_GAIN=<the photo's
+        // [RAWPIPELINE_KEEP_HOT=1] [RAWPIPELINE_NO_SR=1] [RAWPIPELINE_TARGET_GAIN=<the photo's
         // target_gain>] [RAWPIPELINE_NO_LIFT=1] [RAWPIPELINE_NO_CAST=1]:
         // render a device capture on the host (not run by default).
         const QString metadata = qEnvironmentVariable("RAWPIPELINE_RENDER");
@@ -1025,6 +1098,8 @@ private slots:
             settings.castCorrection = false;
         if (qEnvironmentVariableIsSet("RAWPIPELINE_NO_SHAKE"))
             settings.shakeWeights = false;
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_KEEP_HOT"))
+            settings.hotPixelRepair = false;
         // As on the phone for noisy bursts (needs a GPU here too).
         if (qEnvironmentVariableIsSet("RAWPIPELINE_LEARNED"))
             settings.learnedDenoise = true;
@@ -1384,7 +1459,29 @@ private slots:
         shopWindow.rawClipped = 0.03;
         const BurstPlan nightWindow = planBurst(66666667, 4052, 0.0, minT, 660000000, 100, 19200, 16, false, true,
                                                 shopWindow);
-        QVERIFY(nightWindow.underexposureEv > 0.1 && nightWindow.underexposureEv < 0.3);
+        // As much headroom as a normal photo of the same scene.
+        QVERIFY(std::abs(nightWindow.underexposureEv - 1.7) < 0.05);
+        QVERIFY(std::abs(planBurst(66666667, 4052, 0.0, minT, 660000000, 100, 19200, 16, false, false, shopWindow)
+                         .underexposureEv - nightWindow.underexposureEv) < 0.05);
+        // A clipped reading from a longer exposure (a real desk with a
+        // lamp: metered at 0.54 of it, was ignored and exposed 0.3 EV over
+        // metered) counts from the exposure it was taken at.
+        BurstScene desk = litRoom;
+        desk.rawPeak = desk.rawBright = -1;
+        applyRawReading(&desk, 1.0, 1.0, 0.0308, 0.54, true);
+        const BurstPlan nightDesk = planBurst(66666667, 1036, 0.021, minT, 660000000, 100, 19200, 16, false, true, desk);
+        QVERIFY(std::abs(nightDesk.underexposureEv - (1.7 + std::log2(0.54))) < 0.05);
+        // Not outside night mode, not unclipped, not from much further off;
+        // never more than metered with a clipped reading.
+        for (int k = 0; k < 4; ++k) {
+            BurstScene ignored;
+            applyRawReading(&ignored, 1.0, k == 1 ? 0.5 : 1.0, 0.03, k == 2 ? 0.3 : k == 3 ? 1.5 : 0.54, k != 0);
+            QVERIFY(ignored.rawPeak < 0 && ignored.rawBright < 0);
+        }
+        BurstScene edge = litRoom;
+        applyRawReading(&edge, 1.0, 1.0, 0.012, 0.36, true);
+        QVERIFY(std::abs(planBurst(66666667, 1036, 0.0, minT, 660000000, 100, 19200, 16, false, true, edge)
+                         .underexposureEv) < 0.05);
         // A cellar (a real shot: preview 70 ms at ISO 17912, the auto
         // exposure at its limit; the gyroscope read 0.0093 frame widths/s
         // at the press, the frames then moved a third as fast; 16 frames of

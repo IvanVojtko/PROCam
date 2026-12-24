@@ -39,6 +39,9 @@ struct RenderSettings {
     // did not move are averaged in further (steadyAlignment(),
     // MergeOptions::steadyStrength); false only to compare.
     bool steadyMerge = true;
+    // Hot pixels are replaced before the merge (repairHotPixels()); false
+    // only to compare.
+    bool hotPixelRepair = true;
     // Share of the fine brightness grain the learned denoiser removed that
     // is given back (restoreFineGrain); < 0: the default.
     double learnedGrain = -1.0;

@@ -24,6 +24,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -472,9 +474,24 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         // left, the camera's RAW output is unusable and the caller is told.
         int damagedFrames = 0;
         QString damage;
-        for (const QString &path : metadataPaths) {
-            frames.emplace_back(new BayerFrame);
-            const QJsonObject m = loadFrame(path, frames.back().get());
+        // Read side by side; what goes wrong is reported in frame order.
+        const int paths = metadataPaths.size();
+        std::vector<std::unique_ptr<BayerFrame>> loaded(paths);
+        std::vector<QJsonObject> loadedMetadata(paths);
+        std::vector<std::exception_ptr> failed(paths);
+        parallelFor(0, paths, [&](int i) {
+            try {
+                loaded[i].reset(new BayerFrame);
+                loadedMetadata[i] = loadFrame(metadataPaths.at(i), loaded[i].get());
+            } catch (...) {
+                failed[i] = std::current_exception();
+            }
+        });
+        for (int index = 0; index < paths; ++index) {
+            if (failed[index]) std::rethrow_exception(failed[index]);
+            const QString &path = metadataPaths.at(index);
+            frames.push_back(std::move(loaded[index]));
+            const QJsonObject &m = loadedMetadata[index];
             const BayerFrame &f = *frames.back();
             const QString why = rawFrameDamage(f.pixels.data(), f.width, f.height, f.black.data());
             if (!why.isEmpty()) {
@@ -536,6 +553,16 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             exposures.resize(count);
         }
 
+        // Hot pixels sit in the same place in every frame: out before the
+        // frames are aligned and merged.
+        int hotPixels = 0;
+        if (settings.hotPixelRepair) {
+            std::vector<BayerFrame *> raw;
+            for (const auto &f : frames) raw.push_back(f.get());
+            hotPixels = repairHotPixels(raw);
+        }
+        const qint64 hotPixelMs = timer.restart();
+
         // How far the picture moved during each frame's exposure, by the
         // gyroscope (sensor pixels; the app writes gyro_blur_px into the
         // frames' metadata): all frames or none.
@@ -586,10 +613,13 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         if (count > 1 && grays[0].empty()) grays[0] = greenImage(*frames[0], 1.0);
 
         std::vector<Alignment> alignments;
-        for (int i = 1; i < count; ++i) {
-            if (grays[i].empty()) grays[i] = greenImage(*frames[i], gains[i]);
-            alignments.push_back(align(grays[0], grays[i], planeWidth, planeHeight));
-            std::vector<float>().swap(grays[i]);
+        if (count > 1) {
+            const AlignmentReference alignTo(grays[0], planeWidth, planeHeight);
+            for (int i = 1; i < count; ++i) {
+                if (grays[i].empty()) grays[i] = greenImage(*frames[i], gains[i]);
+                alignments.push_back(alignTo.align(grays[i]));
+                std::vector<float>().swap(grays[i]);
+            }
         }
         // For steadyAlignment() below, once the noise is known.
         const std::vector<float> greenLevels = count > 1 ? tileLevels(grays[0], planeWidth, planeHeight)
@@ -625,8 +655,9 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         std::vector<AlignmentSupport> alignmentSupport(alignments.size());
         if (!alignments.empty() && settings.steadyMerge) {
             const std::vector<float> greenVariance = greenTileVariance(greenLevels, noise, frames[0]->cfa);
-            for (std::size_t i = 0; i < alignments.size(); ++i)
-                steadyAlignment(&alignments[i], greenVariance, &alignmentSupport[i]);
+            parallelFor(0, int(alignments.size()), [&](int i) {
+                steadyAlignment(&alignments[std::size_t(i)], greenVariance, &alignmentSupport[std::size_t(i)]);
+            });
         }
         const std::vector<float> steady = steadyStrength(alignmentSupport);
         alignMs += timer.restart();
@@ -675,6 +706,16 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         Planes merged = merge(pointers, gains, alignments, noise, learned ? temporalOnly : mergeOptions, &mergeStats);
         // Fewer than count where shaken frames were weighted down.
         const double mergedFrames = mergeStats.weightedFrames > 0 ? mergeStats.weightedFrames : double(count);
+        // The super-resolved detail (below) fades out with severity. What
+        // it needs of the frames alone is prepared while the GPU works.
+        const double detailStrength = settings.superResolution && count >= 3 ? 1.0 - severity : 0.0;
+        const bool detailWanted = detailStrength > 0.05;
+        std::vector<std::vector<float>> greenMeans;
+        std::future<std::vector<std::vector<float>>> greenMeansAhead;
+        if (learned && detailWanted)
+            greenMeansAhead = std::async(std::launch::async, [&]() {
+                return alignedGreenMeans(pointers, gains, alignments);
+            });
         QJsonObject learnedInfo;
         if (learned) {
             // Planes in units of the white level, as the network was trained.
@@ -768,10 +809,11 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         std::vector<float> detail, detailCoverage;
         const double zoomRatio = settings.zoom > 0 ? settings.zoom : number(m, "zoom_ratio");
         const ZoomRegion zoom = zoomRegion(zoomRatio, frames[0]->width, frames[0]->height);
-        const double detailStrength = settings.superResolution && count >= 3 ? 1.0 - severity : 0.0;
-        if (detailStrength > 0.05)
+        if (detailWanted) {
+            if (greenMeansAhead.valid()) greenMeans = greenMeansAhead.get();
             detail = superResolveGreen(pointers, gains, alignments, merged, noise, zoom.active() ? &zoom : nullptr,
-                                       &detailCoverage);
+                                       &detailCoverage, greenMeans.empty() ? nullptr : &greenMeans);
+        }
         const qint64 superResolutionMs = timer.restart();
         pointers.clear();
         const int cfa = frames[0]->cfa;
@@ -900,6 +942,7 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             }
             p.insert(QStringLiteral("noise_scale"), scale);
             p.insert(QStringLiteral("noise_offset"), offset);
+            p.insert(QStringLiteral("hot_pixels"), hotPixels);
             p.insert(QStringLiteral("merge_rejection"), mergeStats.rejection);
             if (!alignmentSupport.empty()) {
                 // Over the alternates: tiles with structure, tiles whose
@@ -971,6 +1014,7 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             p.insert(QStringLiteral("lens_shading"), shadingSource.isEmpty() ? QJsonValue(false) : QJsonValue(shadingSource));
             QJsonObject timing;
             timing.insert(QStringLiteral("load"), double(loadMs));
+            timing.insert(QStringLiteral("hot_pixels"), double(hotPixelMs));
             timing.insert(QStringLiteral("align"), double(alignMs));
             timing.insert(QStringLiteral("merge"), double(mergeMs));
             timing.insert(QStringLiteral("super_resolution"), double(superResolutionMs));

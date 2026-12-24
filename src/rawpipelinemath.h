@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -52,6 +53,17 @@ struct BayerFrame {
     std::array<double, 4> black{{0, 0, 0, 0}}; // per CFA phase, raster order
     std::vector<uint16_t> pixels;
 };
+
+// Hot pixels: single photosites that read too bright in every frame, most
+// of all in long or high-gain exposures. Merging frames cannot average them
+// out, and in a lifted night sky they show as coloured dots. Finds those
+// that stand out alone, in the same place and by about the same amount in
+// all frames (detail moves with the hand; a point of light, even on a
+// tripod, also reaches the pixels next to it) and replaces them in each
+// frame by the median of their neighbours of the same colour. Returns how
+// many; none with fewer than HotPixelMinFrames frames.
+constexpr int HotPixelMinFrames = 4;
+int repairHotPixels(const std::vector<BayerFrame *> &frames);
 
 // The four CFA phases of a mosaic (raster order of the 2x2 quad) as separate
 // half-resolution planes, black-subtracted and scaled so the white level is
@@ -135,6 +147,16 @@ double sharpness(const std::vector<float> &gray, int width, int height);
 // images of plane size).
 Alignment align(const std::vector<float> &reference, const std::vector<float> &alternate,
                 int width, int height);
+// The same for a whole burst: what the search needs of the reference is
+// prepared once. `image` must outlive it.
+class AlignmentReference {
+public:
+    AlignmentReference(const std::vector<float> &image, int width, int height);
+    Alignment align(const std::vector<float> &alternate) const;
+private:
+    struct Levels;
+    std::shared_ptr<const Levels> m_levels;
+};
 
 // What steadyAlignment() found in a frame.
 struct AlignmentSupport {
@@ -333,11 +355,18 @@ struct ZoomRegion {
 // coverage (optional): per 2x2 output cell, how many alternate frames'
 // worth of samples landed there (0 where only the reference contributed);
 // FinishOptions::detailCoverage.
+// alignedMeans (optional): alignedGreenMeans() of the same frames, computed
+// ahead (it does not need the merge); emptied.
 std::vector<float> superResolveGreen(const std::vector<const BayerFrame *> &frames,
                                      const std::vector<double> &exposureGains,
                                      const std::vector<Alignment> &alignments, const Planes &guide,
                                      const NoiseModel &noise, const ZoomRegion *region = nullptr,
-                                     std::vector<float> *coverage = nullptr);
+                                     std::vector<float> *coverage = nullptr,
+                                     std::vector<std::vector<float>> *alignedMeans = nullptr);
+// Each alternate frame's green moved onto the reference, averaged over 3x3.
+std::vector<std::vector<float>> alignedGreenMeans(const std::vector<const BayerFrame *> &frames,
+                                                  const std::vector<double> &exposureGains,
+                                                  const std::vector<Alignment> &alignments);
 
 // Lens shading gains per CFA phase (raster order), grid points spanning the
 // full mosaic from the first to the last pixel.
@@ -569,6 +598,9 @@ struct BurstScene {
     // or a window, where the peak already follows a lamp. Night mode
     // exposes for it.
     double rawBright = -1.0;
+    // How far (EV) above the metered exposure the reading was taken. Night
+    // mode counts its headroom for a clipped reading from that exposure.
+    double rawAboveMeteredEv = 0.0;
     // The metered exposure is the camera's own (no manual ISO or shutter
     // set), so its exposure control may take the frames (BurstPlan::
     // autoExposure). Some cameras' control reaches further than the manual
@@ -594,6 +626,16 @@ inline double scaledRawLevel(double level, double ratio)
 {
     return level >= RawClipLevel ? std::max(1.0, level * ratio) : level * ratio;
 }
+// Puts a RAW meter reading into the scene, for a metered exposure `ratio`
+// times the one it was taken at. More than half a stop apart it is ignored
+// (the light changed since), but in night mode a clipped one still counts
+// where the camera has since metered down to StaleClippedRatio of it: the
+// view is the same (the caller checks that) and has something bright in it.
+// Without it night mode went by the viewfinder and took 0.3 EV more than
+// metered (real shots with a lamp in view, metered at 0.54 and 0.57 of the
+// reading's exposure, came out blown).
+constexpr double StaleClippedRatio = 0.35;
+void applyRawReading(BurstScene *scene, double peak, double bright, double clipped, double ratio, bool night);
 // Night mode collects up to 2 EV more than metered, but only as far as the
 // brightest 1% of the frame stays below this share of the sensor's range:
 // lamps may clip, a lit wall may not (real shots in a lit room clipped 3-5%
@@ -625,6 +667,8 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
 
 // Exposed for tests.
 void fft16x16(float *re, float *im, bool inverse);
+// As the merge runs it: four rows or columns at a time.
+void fft16x16Forward(float *re, float *im);
 std::vector<float> demosaic(const std::vector<float> &mosaic, int width, int height, int cfa);
 std::vector<float> fuseExposures(const std::vector<float> &luma, int width, int height,
                                  double shortGain, double longGain);
