@@ -10,6 +10,7 @@ import com.procam.camera 1.0
 import Nemo.Configuration 1.0
 import "../capture"
 import "../capture/WifiQr.js" as WifiQr
+import "../capture/PanoramaMath.js" as PanoramaMath
 
 PinchArea {
     id: overlay
@@ -63,14 +64,27 @@ PinchArea {
     // switches photo and video.
     function flipCamera() {
         if (!camera2BottomDeck.active || !captureView || captureView.captureBusy || captureView.recording) return
+        // Panoramas are taken with the main camera only.
+        if (panoramaMode) return
         // The same flip as the deck's button, in photo and video.
         cameraSwitchButtons.flip()
     }
 
+    // "image", "video" or "panorama" (photo mode taking a panorama).
     function selectCaptureMode(mode) {
-        if (!captureView || captureView.captureBusy || captureView.recording) return
-        if (Settings.global.captureMode !== mode) Settings.global.captureMode = mode
+        if (!captureView || captureView.captureBusy || captureView.recording || panoramaStarted) return
+        var panorama = mode === "panorama"
+        var captureMode = panorama ? "image" : mode
+        if (Settings.panorama !== panorama) Settings.panorama = panorama
+        if (Settings.global.captureMode !== captureMode) Settings.global.captureMode = captureMode
     }
+
+    // The tab shown: PHOTO, VIDEO or PANORAMA.
+    readonly property string captureTab: Settings.global.captureMode === "image" && Settings.panorama
+                                         ? "panorama" : Settings.global.captureMode
+    // Panorama mode, and a panorama under way (camera settings fixed).
+    readonly property bool panoramaMode: Settings.panorama && Settings.global.captureMode === "image"
+    readonly property bool panoramaStarted: !!captureView && !!captureView.panorama && captureView.panorama.started
 
     function evChoices() {
         if (!exposureControl) return [0]
@@ -309,7 +323,7 @@ PinchArea {
             vertical: !overlay.isPortrait
             exposureControl: overlay.exposureControl
             camera2Viewfinder: captureView ? captureView.camera2Viewfinder : null
-            captureBusy: !!captureView && captureView.captureBusy
+            captureBusy: !!captureView && captureView.captureBusy || overlay.panoramaStarted
             evChoices: overlay.evChoices()
         }
 
@@ -378,8 +392,77 @@ PinchArea {
                         availableHeight: parent.height
                         captureBusy: captureView.captureBusy || !overlay.deviceToggleEnabled
                         flipOnly: camera2BottomDeck.video && !Settings.global.camera2Video
-                        visible: !captureView.recording
+                        // Panoramas are taken with the main camera only.
+                        visible: !captureView.recording && !overlay.panoramaMode
                         onSwitched: captureView.resetZoom()
+                    }
+
+                    // Panorama: the overlap between neighbouring photos where
+                    // the ultra-wide button is in photo mode (fixed once the
+                    // first photo is taken), and below it, once begun, the
+                    // button throwing away the photos taken so far.
+                    Column {
+                        id: panoramaButtons
+
+                        readonly property real buttonSize: cameraSwitchButtons.buttonSize
+
+                        anchors.centerIn: parent
+                        spacing: cameraSwitchButtons.spacing
+                        visible: overlay.panoramaMode
+
+                        MouseArea {
+                            id: panoramaOverlap
+
+                            width: panoramaButtons.buttonSize
+                            height: width
+                            enabled: !overlay.panoramaStarted && !!captureView && !captureView.captureBusy
+                            opacity: enabled ? 1.0 : Theme.opacityLow
+                            onClicked: {
+                                var next = PanoramaMath.nextOverlap(Settings.global.panoramaOverlap)
+                                Settings.global.panoramaOverlap = next
+                                //% "%1 photo overlap"
+                                videoNotice.show(qsTrId("procam-panorama-overlap").arg(PanoramaMath.overlapLabel(next)))
+                            }
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: width / 2
+                                color: Theme.rgba("black", panoramaOverlap.pressed ? 0.6 : 0.4)
+                            }
+
+                            Image {
+                                anchors.centerIn: parent
+                                width: Theme.iconSizeSmallPlus
+                                height: width
+                                sourceSize: Qt.size(width, height)
+                                source: "../capture/" + PanoramaMath.overlapIcon(Settings.global.panoramaOverlap)
+                            }
+                        }
+
+                        MouseArea {
+                            id: panoramaCancel
+
+                            width: panoramaButtons.buttonSize
+                            height: width
+                            enabled: overlay.panoramaStarted
+                            opacity: enabled ? 1.0 : 0.0
+                            onClicked: captureView.panorama.cancel()
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: width / 2
+                                // As a chosen lens's button: the ambience's colour.
+                                color: Theme.rgba(Theme.highlightBackgroundColor, panoramaCancel.pressed ? 0.8 : 0.6)
+                            }
+
+                            Image {
+                                anchors.centerIn: parent
+                                width: Theme.iconSizeSmallPlus
+                                height: width
+                                sourceSize: Qt.size(width, height)
+                                source: "image://theme/icon-m-cancel?" + Theme.lightPrimaryColor
+                            }
+                        }
                     }
                 }
             }
@@ -415,6 +498,7 @@ PinchArea {
         visible: camera2BottomDeck.active && !!captureView
                  && (captureView._camera2ViewfinderActive || camera2BottomDeck.video)
                  && overlay.maximumZoom >= 2 && overlay.settingsOpacity < 0.5
+                 && !overlay.panoramaMode
         enabled: !!captureView && !captureView.captureBusy
         zoom: overlay.currentZoom
         presets: overlay.maximumZoom >= 4 ? [1, 2, 4] : [1, 2]
@@ -438,8 +522,8 @@ PinchArea {
         visible: opacity > 0.0 && !!captureView && !captureView.recording && !overlay.inButtonLayout
         opacity: overlay.settingsOpacity < 0.5 ? 1.0 : 0.0
         Behavior on opacity { FadeAnimation {} }
-        enabled: !!captureView && !captureView.captureBusy
-        mode: Settings.global.captureMode
+        enabled: !!captureView && !captureView.captureBusy && !overlay.panoramaStarted
+        mode: overlay.captureTab
         onSelected: overlay.selectCaptureMode(mode)
     }
 
@@ -490,7 +574,8 @@ PinchArea {
             // Opens the settings panel (formerly a tap on the strip above the viewfinder).
             FloatingChip {
                 height: parent.height
-                enabled: !overlay.inButtonLayout
+                enabled: !overlay.inButtonLayout && !overlay.panoramaStarted
+                opacity: enabled ? 1.0 : Theme.opacityLow
                 onClicked: overlay.topMenuOpen = true
             }
 
@@ -498,7 +583,8 @@ PinchArea {
             ModeSwitch {
                 height: parent.height
                 visible: !camera2BottomDeck.video
-                enabled: !captureView.captureBusy
+                enabled: !captureView.captureBusy && !overlay.panoramaStarted
+                opacity: enabled ? 1.0 : Theme.opacityLow
                 pro: Settings.global.advancedMode
                 onSelected: Settings.global.advancedMode = pro
             }
@@ -517,10 +603,12 @@ PinchArea {
                 height: parent.height
                 visible: !camera2BottomDeck.video && captureView._camera2ViewfinderActive
                          && Settings.camera2FlashSupported(Settings.deviceId)
-                enabled: !captureView.captureBusy
+                // Panoramas never flash.
+                enabled: !captureView.captureBusy && !overlay.panoramaMode
                 opacity: !enabled || Settings.nightMode ? Theme.opacityLow : 1.0
-                checked: Settings.global.camera2Flash !== "off" && !Settings.nightMode
-                iconSource: Settings.global.camera2Flash === "on" ? "image://theme/icon-camera-flash-on"
+                checked: Settings.global.camera2Flash !== "off" && !Settings.nightMode && !overlay.panoramaMode
+                iconSource: overlay.panoramaMode ? "image://theme/icon-camera-flash-off"
+                          : Settings.global.camera2Flash === "on" ? "image://theme/icon-camera-flash-on"
                           : Settings.global.camera2Flash === "auto" ? "image://theme/icon-camera-flash-automatic"
                                                                      : "image://theme/icon-camera-flash-off"
                 onClicked: Settings.global.camera2Flash =
@@ -532,7 +620,7 @@ PinchArea {
                 id: nightChip
 
                 height: parent.height
-                visible: floatingTopBar.burstAvailable && !camera2BottomDeck.video
+                visible: floatingTopBar.burstAvailable && !camera2BottomDeck.video && !overlay.panoramaMode
                          && (captureView.sceneDark || Settings.nightMode)
                 enabled: !captureView.captureBusy
                 checked: Settings.nightMode
@@ -572,10 +660,12 @@ PinchArea {
 
                 height: parent.height
                 visible: camera2BottomDeck.pro && formats.length > 1
-                enabled: !captureView.captureBusy
-                text: Settings.mode.camera2CaptureFormat === "raw" ? "RAW"
+                // A panorama is a photo only (no RAW of it).
+                enabled: !captureView.captureBusy && !overlay.panoramaMode
+                opacity: enabled ? 1.0 : Theme.opacityLow
+                text: Settings.mode.camera2CaptureFormat === "raw" && !overlay.panoramaMode ? "RAW"
                       : Settings.global.photoFormat === "heic" ? "HEIC" : "JPG"
-                checked: Settings.mode.camera2CaptureFormat === "raw"
+                checked: Settings.mode.camera2CaptureFormat === "raw" && !overlay.panoramaMode
                 onClicked: Settings.mode.camera2CaptureFormat =
                            formats[(formats.indexOf(Settings.mode.camera2CaptureFormat) + 1) % formats.length]
             }
@@ -583,9 +673,11 @@ PinchArea {
             FloatingChip {
                 height: parent.height
                 visible: floatingTopBar.burstAvailable && !camera2BottomDeck.video
-                enabled: !captureView.captureBusy
+                // Panorama photos are single frames.
+                enabled: !captureView.captureBusy && !overlay.panoramaMode
+                opacity: enabled ? 1.0 : Theme.opacityLow
                 text: "HDR"
-                checked: Settings.global.hdrBurst
+                checked: Settings.global.hdrBurst && !overlay.panoramaMode
                 onClicked: Settings.global.hdrBurst = !Settings.global.hdrBurst
             }
 
@@ -662,7 +754,11 @@ PinchArea {
                 // Photos: a tap goes on Full -> 4:3 -> 16:9 (the camera's
                 // aspect ratio setting); video is always 16:9, so Full <-> 16:9.
                 //% "Full"
-                text: Settings.global.viewfinderFill ? qsTrId("procam-viewfinder-full") : Settings.photoAspect
+                text: overlay.panoramaMode ? "4:3"
+                      : Settings.global.viewfinderFill ? qsTrId("procam-viewfinder-full") : Settings.photoAspect
+                // Panoramas use the whole sensor (4:3).
+                enabled: !overlay.panoramaMode
+                opacity: enabled ? 1.0 : Theme.opacityLow
                 onClicked: {
                     if (Settings.global.captureMode === "video") {
                         Settings.global.viewfinderFill = !Settings.global.viewfinderFill
@@ -761,7 +857,7 @@ PinchArea {
     }
 
     // A short note under the top bar, for a few seconds (no stabilization
-    // at 60 fps and in slow motion).
+    // at 60 fps and in slow motion, the panorama overlap just chosen).
     FloatingChip {
         id: videoNotice
 
@@ -813,6 +909,59 @@ PinchArea {
                 } else {
                     videoNoticeTimer.stop()
                 }
+            }
+        }
+    }
+
+    // Panoramas stitching in the background, then that one was saved.
+    FloatingChip {
+        id: panoramaNotice
+
+        property bool justSaved
+        readonly property int stitching: !!captureView && !!captureView.panorama ? captureView.panorama.stitching : 0
+        // Gives way to a note in the same place.
+        readonly property bool shown: (stitching > 0 || justSaved) && !overlay._exposed && !videoNotice.shown
+                                      && !(!!captureView && captureView.recording)
+
+        x: floatingTopBar.x + (floatingTopBar.width - width) / 2
+        y: (focusLockChip.visible ? focusLockChip.y + focusLockChip.height
+                                  : floatingTopBar.y + floatingTopBar.height) + Theme.paddingMedium
+        z: 3
+        width: panoramaNoticeLabel.width + 2 * Theme.paddingLarge
+        height: Theme.itemSizeExtraSmall
+        menuDots: false
+        enabled: shown
+        opacity: shown ? 1.0 : 0.0
+        visible: opacity > 0.0
+        Behavior on opacity { FadeAnimator {} }
+        onClicked: justSaved = false
+
+        Label {
+            id: panoramaNoticeLabel
+
+            anchors.centerIn: parent
+            font.pixelSize: Theme.fontSizeSmall
+            color: Theme.lightPrimaryColor
+            text: panoramaNotice.stitching > 0
+                  //% "Saving panorama… %1%"
+                  ? qsTrId("procam-panorama-saving").arg(Math.round(100 * captureView.panorama.stitchProgress))
+                  //% "Panorama saved"
+                  : qsTrId("procam-panorama-saved")
+        }
+
+        Timer {
+            id: panoramaSavedTimer
+
+            interval: 3000
+            onTriggered: panoramaNotice.justSaved = false
+        }
+
+        Connections {
+            target: !!captureView ? captureView.panorama : null
+            ignoreUnknownSignals: true
+            onSaved: {
+                panoramaNotice.justSaved = true
+                panoramaSavedTimer.restart()
             }
         }
     }
@@ -980,7 +1129,8 @@ PinchArea {
         anchors.fill: parent
         enabled: !overlay.inButtonLayout && showCommonControls
         drag {
-            target: panel
+            // The settings panel stays shut during a panorama.
+            target: overlay.panoramaStarted ? null : panel
             minimumY: -panel.height
             maximumY: _extraDragMargin
             axis: Drag.YAxis
@@ -1043,8 +1193,11 @@ PinchArea {
                     overlay.flipCamera()
                 } else if (Math.abs(dx) > 1.5 * Math.abs(dy)) {
                     swiped = true
-                    // Like Android: swiping left moves on to video.
-                    overlay.selectCaptureMode(dx < 0 ? "video" : "image")
+                    // Like Android: swiping left moves on to the next tab
+                    // (PHOTO, VIDEO, PANORAMA).
+                    var tabs = ["image", "video", "panorama"]
+                    var next = tabs.indexOf(overlay.captureTab) + (dx < 0 ? 1 : -1)
+                    if (next >= 0 && next < tabs.length) overlay.selectCaptureMode(tabs[next])
                 }
             }
 

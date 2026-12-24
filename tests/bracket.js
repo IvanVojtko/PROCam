@@ -2,7 +2,7 @@
 const assert=require('assert'), fs=require('fs'), vm=require('vm'), path=require('path');
 const read=p=>fs.readFileSync(path.join(__dirname,'..',p),'utf8');
 const source=read('src/capture/CaptureView.qml');
-const c={Settings:{mode:{camera2CaptureFormat:'raw',rawCaptureBracket:'off'}}};vm.createContext(c);
+const c={Settings:{mode:{camera2CaptureFormat:'raw',rawCaptureBracket:'off'}},panorama:{active:false}};vm.createContext(c);
 vm.runInContext(source.match(/    function _camera2BracketSteps\(\) \{[\s\S]*?\n    \}/)[0],c);
 for(const [setting,expected] of [['off',[]],['ev1',[0,-2]],['ev2',[0,-4]],['ev3',[0,-6]]]) {
  c.Settings.mode.rawCaptureBracket=setting;
@@ -20,6 +20,13 @@ for(const setting of ['off','ev1','ev2','ev3']) {
  c.Settings.mode.camera2CaptureFormat='jpeg';
  assert.equal(c._camera2BracketSteps().length,0);
 }
+// Panorama photos are single frames, also in RAW.
+c.Settings.mode.camera2CaptureFormat='raw';
+c.Settings.mode.rawCaptureBracket='ev2';
+c.panorama.active=true;
+assert.equal(c._camera2BracketSteps().length,0);
+c.panorama.active=false;
+assert.equal(c._camera2BracketSteps().length,2);
 const labels={qsTrId:id=>id};vm.createContext(labels);
 vm.runInContext(read('src/settings.qml').match(/    function rawCaptureBracketLabel\(mode\) \{[\s\S]*?\n    \}/)[0],labels);
 assert.equal(labels.rawCaptureBracketLabel('ev3'),'procam-bracket-6-stop-pair');
@@ -317,8 +324,9 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   assert(read('src/camera2preview.cpp').includes('PhotoAspect::fromSize(width(), height())'));
   // The top-bar chip goes Full -> 4:3 -> 16:9 for photos.
   assert(overlay.includes('Settings.mode.aspectRatio = CameraConfigs.AspectRatio_4_3\n                        Settings.global.viewfinderFill = false'));
-  // Photo mode uses the photo aspect; video recorded from the viewfinder is 16:9.
-  assert(read('camera.qml').includes('photoAspect: videoMode ? "16:9" : Settings.photoAspect'));
+  // Photo mode uses the photo aspect; video recorded from the viewfinder is
+  // 16:9; panoramas the whole 4:3 frame.
+  assert(read('camera.qml').includes('photoAspect: videoMode ? "16:9" : panoramaMode ? "4:3" : Settings.photoAspect'));
   assert(read('src/rawpipeline.cpp').includes('cropToAspect(image, aspect);'));
   console.log('Night mode, RAW and aspect checks passed.');
 }

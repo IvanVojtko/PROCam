@@ -34,6 +34,9 @@ SettingsBase {
     // Night mode: offered (moon in the top bar) when the scene is too dark,
     // switched on by the user; not remembered across restarts.
     property bool nightMode: false
+    // Panorama mode (the PANORAMA tab): photo mode taking a panorama
+    // (capture/PanoramaSession.qml); not remembered across restarts.
+    property bool panorama: false
     // Video torch (the flash lit while filming), from the top bar's torch
     // chip; off again when leaving video or switching cameras.
     property bool torch: false
@@ -185,6 +188,9 @@ SettingsBase {
         // HDR: every photo is a merged RAW burst rendered to JPEG, in both
         // capture formats and both modes.
         property bool hdrBurst: true
+        // Panorama mode's overlap between neighbouring photos: "1/3", "1/2"
+        // or "2/3" (the overlap button, capture/PanoramaMath.js).
+        property string panoramaOverlap: "1/3"
         // Video from ProCam's own recorder (the Camera2 viewfinder session);
         // off falls back to gst-droid.
         property bool camera2Video: true

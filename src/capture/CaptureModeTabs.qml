@@ -4,8 +4,9 @@
 import QtQuick 2.0
 import Sailfish.Silica 1.0
 
-// PHOTO | VIDEO tabs above the shutter, as on Android cameras. Swiping the
-// viewfinder left/right switches them too.
+// PHOTO | VIDEO | PANORAMA tabs above the shutter, as on Android cameras.
+// Swiping the viewfinder left/right switches them too. Panorama is photo
+// mode taking a panorama (Settings.panorama).
 Row {
     id: root
 
@@ -17,7 +18,8 @@ Row {
     opacity: enabled ? 1.0 : Theme.opacityLow
 
     Repeater {
-        model: [{ "mode": "image", "label": "Photo" }, { "mode": "video", "label": "Video" }]
+        model: [{ "mode": "image", "label": "Photo" }, { "mode": "video", "label": "Video" },
+                { "mode": "panorama", "label": "Panorama" }]
 
         MouseArea {
             readonly property bool active: modelData.mode === root.mode
