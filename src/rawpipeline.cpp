@@ -38,12 +38,27 @@ namespace {
 // wavy patterns.
 const double NightShadowCleanup = 0.5;
 
-// Single frames get the learned denoiser only up to this ISO. Each of 43
-// daylight bursts' reference frames was rendered alone and compared with
-// the merge of its burst: at ISO 100-112 the network came out about 1 dB
-// closer (9 of 11) with crisper fine detail; from ISO 180 up the
-// shrinkage was as close or closer, by up to 2 dB in dim light.
-const double SingleFrameLearnedMaxIso = 150;
+// Share of the fine brightness grain the learned denoiser removed that is
+// given back (restoreFineGrain). The networks trained on independent
+// targets (tools/mltrain/IDEAS.md, 2026-12-19) leave a third of the noise
+// where the earlier ones left 57 %, and dark walls and sky come out very
+// smooth; a little grain makes the picture look crisper. Applying 85 % of
+// the correction instead would bring colour speckle and blotches back too.
+const double LearnedGrain = 0.15;
+
+// The learned denoiser replaces the spatial shrinkage from this severity up
+// (single frames too). It was 0.55, and single frames only up to ISO 150,
+// while the networks were trained and judged on targets that kept much of
+// the input's noise (tools/mltrain/IDEAS.md, 2026-12-19). Against targets
+// free of it, the networks trained since beat the shrinkage on every
+// held-out level with a usable target, from the lowest severity there is
+// one for, 0.09: below 0.55 on 30 of 30, by 15 to 26 % in weighted error
+// (understated, as both carry the target's own noise), single frames on 34
+// of 34 at every ISO, by a third. Against the truth on tripod bursts at ISO
+// 299 to 19200 likewise (8 frames at ISO 299: the shrinkage leaves 83 % of
+// the merge's noise, the network 57 %). Below 0.1 there is too little noise
+// for it to matter, and the network costs 0.65 s a photo.
+const double LearnedMinSeverity = 0.1;
 
 double number(const QJsonObject &m, const char *key)
 {
@@ -576,8 +591,11 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             alignments.push_back(align(grays[0], grays[i], planeWidth, planeHeight));
             std::vector<float>().swap(grays[i]);
         }
+        // For steadyAlignment() below, once the noise is known.
+        const std::vector<float> greenLevels = count > 1 ? tileLevels(grays[0], planeWidth, planeHeight)
+                                                         : std::vector<float>();
         std::vector<float>().swap(grays[0]);
-        const qint64 alignMs = timer.restart();
+        qint64 alignMs = timer.restart();
 
         // Noise: trust the HAL profile only if it agrees with the image.
         const QJsonObject &m = metadata[0];
@@ -601,6 +619,18 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             }
         }
 
+        // Tiles with nothing to align by take the motion of those around
+        // them, and frames that did not move are averaged in further
+        // (steadyAlignment, MergeOptions::steadyStrength).
+        std::vector<AlignmentSupport> alignmentSupport(alignments.size());
+        if (!alignments.empty() && settings.steadyMerge) {
+            const std::vector<float> greenVariance = greenTileVariance(greenLevels, noise, frames[0]->cfa);
+            for (std::size_t i = 0; i < alignments.size(); ++i)
+                steadyAlignment(&alignments[i], greenVariance, &alignmentSupport[i]);
+        }
+        const std::vector<float> steady = steadyStrength(alignmentSupport);
+        alignMs += timer.restart();
+
         std::vector<const BayerFrame *> pointers;
         for (const auto &f : frames) pointers.push_back(f.get());
         MergeStats mergeStats;
@@ -619,19 +649,22 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         const double severity = std::max(0.0, std::min(1.0, (expectedNoise - 0.015) / 0.085));
         MergeOptions mergeOptions;
         if (!shakeExcess.empty()) mergeOptions.frameBlur = &shakeExcess;
+        if (!steady.empty()) mergeOptions.steadyStrength = &steady;
         mergeOptions.spatialStrength = (1.0 + 1.5 * severity) * std::max(0.0, settings.spatialDenoise);
         mergeOptions.spatialFloor = settings.spatialFloor >= 0 ? settings.spatialFloor : 0.5 * severity;
         mergeOptions.spatialPilot = settings.spatialPilot >= 0 ? settings.spatialPilot : 2.5 * severity;
-        // Learned denoise (mldenoise.h) instead of the spatial shrinkage for
-        // noisy merges: from severity 0.55 it beat the shrinkage on 15 of 16
-        // held-out bursts, below that the shrinkage did better. A single
-        // frame only at base ISO (SingleFrameLearnedMaxIso): the network
-        // learns mostly from merges of several (as the app uses it), and on
-        // noisier single frames the shrinkage did better.
-        const double iso = number(m, "iso");
-        const bool learnedFits = count >= 2 || (iso > 0 && iso <= SingleFrameLearnedMaxIso);
-        const MlDenoise::Model *learned = settings.learnedDenoise && learnedFits && severity >= 0.55
-                ? MlDenoise::modelFrom(settings.calibrationDirs) : nullptr;
+        // Learned denoise (mldenoise.h) instead of the spatial shrinkage
+        // where there is noise to speak of (LearnedMinSeverity).
+        // Night mode has a wider network of its own when one is installed
+        // (denoise-night.bin): night shots take seconds anyway, and their
+        // lifted shadows show what the small one leaves.
+        const double learnedFrom = settings.learnedMinSeverity >= 0 ? settings.learnedMinSeverity : LearnedMinSeverity;
+        const MlDenoise::Model *learned = nullptr;
+        if (settings.learnedDenoise && severity >= learnedFrom) {
+            if (nightLift > 1.0)
+                learned = MlDenoise::modelFrom(settings.calibrationDirs, QStringLiteral("denoise-night.bin"));
+            if (!learned) learned = MlDenoise::modelFrom(settings.calibrationDirs);
+        }
         QString learnedError;
         if (learned && !MlDenoise::gpuAvailable(&learnedError)) {
             qWarning() << "rawpipeline learned denoise unavailable:" << learnedError;
@@ -667,6 +700,10 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             // night cleanup below per tile.
             const std::vector<float> tileNoise = relativeTileNoise(mergeStats);
             const std::vector<float> pixelNoise = tileMapToPixels(tileNoise, merged.width, merged.height);
+            const double grain = settings.learnedGrain >= 0 ? settings.learnedGrain : LearnedGrain;
+            // The merge before the network, to take the grain from.
+            Planes noisy;
+            if (grain > 0) noisy = merged;
             if (MlDenoise::denoisePlanes(*learned, &planes, scale, offset, gain, &learnedInfo, &learnedError,
                                          &pixelNoise)) {
                 int noisier = 0;
@@ -701,6 +738,23 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
                     shadowCleanup(&merged, residual, NightShadowCleanup, 0.03 * displayed, 0.12 * displayed,
                                   &tileNoise);
                     learnedInfo.insert(QStringLiteral("night_shadow_cleanup"), NightShadowCleanup);
+                }
+                if (grain > 0) {
+                    // White balance gain per CFA phase (Android order: R,
+                    // G, G, B).
+                    std::array<double, 4> phaseGains{{1, 1, 1, 1}};
+                    const QJsonArray wb = m.value(QStringLiteral("color_correction_gains")).toArray();
+                    if (wb.size() == 4) {
+                        const double channel[3] = {wb[0].toDouble(1.0), 0.5 * (wb[1].toDouble(1.0) + wb[2].toDouble(1.0)),
+                                                   wb[3].toDouble(1.0)};
+                        for (int k = 0; k < 4; ++k) phaseGains[k] = channel[phaseChannel(frames[0]->cfa, k)];
+                    }
+                    // Not into the night shadows the cleanup just cleared.
+                    const double displayed = clip / (gain * 3.0 * nightLift);
+                    const bool night = nightLift > 1.0;
+                    restoreFineGrain(&merged, noisy, phaseGains, grain, night ? 0.03 * displayed : 0.0,
+                                     night ? 0.12 * displayed : 0.0);
+                    learnedInfo.insert(QStringLiteral("grain"), grain);
                 }
             } else {
                 qWarning() << "rawpipeline learned denoise failed:" << learnedError;
@@ -847,6 +901,33 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             p.insert(QStringLiteral("noise_scale"), scale);
             p.insert(QStringLiteral("noise_offset"), offset);
             p.insert(QStringLiteral("merge_rejection"), mergeStats.rejection);
+            if (!alignmentSupport.empty()) {
+                // Over the alternates: tiles with structure, tiles whose
+                // offset the others' motion replaced (shares of all tiles),
+                // the largest shift against the reference (plane pixels; -1
+                // without a fit), how many frames count as steady, and the
+                // frames the merge is worth in its typical tile.
+                double structured = 0, replaced = 0, shift = -1;
+                int steadyFrames = 0;
+                const double tiles = alignments[0].offsets.size();
+                for (std::size_t i = 0; i < alignmentSupport.size(); ++i) {
+                    structured += alignmentSupport[i].structured / tiles;
+                    replaced += alignmentSupport[i].replaced / tiles;
+                    shift = std::max(shift, alignmentSupport[i].shift);
+                    steadyFrames += steady[i] > 1.0f;
+                }
+                std::vector<float> tileFrames = mergeStats.tileFrames;
+                QJsonObject a;
+                a.insert(QStringLiteral("structured"), structured / alignmentSupport.size());
+                a.insert(QStringLiteral("replaced"), replaced / alignmentSupport.size());
+                a.insert(QStringLiteral("largest_shift"), shift);
+                a.insert(QStringLiteral("steady_frames"), steadyFrames);
+                if (!tileFrames.empty()) {
+                    std::nth_element(tileFrames.begin(), tileFrames.begin() + tileFrames.size() / 2, tileFrames.end());
+                    a.insert(QStringLiteral("typical_frames"), double(tileFrames[tileFrames.size() / 2]));
+                }
+                p.insert(QStringLiteral("alignment"), a);
+            }
             p.insert(QStringLiteral("relative_noise"), options.relativeNoise);
             p.insert(QStringLiteral("denoise_severity"), severity);
             if (!learnedInfo.isEmpty()) p.insert(QStringLiteral("learned_denoise"), learnedInfo);

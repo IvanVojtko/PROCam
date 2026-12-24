@@ -86,6 +86,11 @@ assert(!bridge.includes('sscanf(line, "capture-raw '));
 assert(parser.includes('!strcmp(name, "capture-raw")'));
 assert(parser.includes('!strcmp(name, "capture-raw-bracket")'));
 assert(parser.includes('!strcmp(name, "capture-raw-burst")'));
+// Auto-exposure bursts (cameras that meter beyond their manual range).
+assert(parser.includes('!strcmp(name, "capture-raw-burst-auto")'));
+assert(read('src/camera2preview.cpp').includes('QByteArrayLiteral("capture-raw-burst-auto ")'));
+assert(source.includes('burst.autoExposure === true'));
+assert(source.includes("scene.autoExposure = !(Number(Settings.mode.rawCaptureShutterNs) > 0)"));
 assert(bridge.includes('"command-error"'));
 assert(read('src/camera2preview.cpp').includes('frames received)'));
 
@@ -205,7 +210,7 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   assert(settings.includes('property bool nightMode: false'));
   assert(overlay.includes('(captureView.sceneDark || Settings.nightMode)') && overlay.includes('MoonIcon {'));
   assert(source.includes('&& (Settings.global.hdrBurst || Settings.nightMode)'));
-  assert(source.includes('_camera2NightCapture, _camera2SceneInfo())') && source.includes('metadata.night_mode = _camera2NightCapture'));
+  assert(source.includes('_camera2NightCapture, scene)') && source.includes('metadata.night_mode = _camera2NightCapture'));
   assert(source.includes('exposure >= (metered ? 1.2e11 : 3.5e11)') && source.includes('exposure >= (metered ? 0.7e11 : 2e11)'));
   // RAW-metered night bursts do not clip what is lit: offered earlier, with
   // a hint under the top bar when the scene turns dark.

@@ -1903,7 +1903,8 @@ bool Camera2Preview::captureRawBracket(const QVariantList &rawPaths,
 bool Camera2Preview::captureRawBurst(const QVariantList &rawPaths,
                                      const QVariantList &metadataPaths,
                                      int sensorSensitivity,
-                                     const QString &exposureTime)
+                                     const QString &exposureTime,
+                                     bool autoExposure)
 {
     const int count = rawPaths.count();
     // Bridge limit: PREVIEW_MAX_RAW_BRACKET in preview_commands.h.
@@ -1912,7 +1913,8 @@ bool Camera2Preview::captureRawBurst(const QVariantList &rawPaths,
         setErrorString(QStringLiteral("Camera2 RAW burst is incomplete"));
         return false;
     }
-    QByteArray command = QByteArrayLiteral("capture-raw-burst ")
+    QByteArray command = (autoExposure ? QByteArrayLiteral("capture-raw-burst-auto ")
+                                       : QByteArrayLiteral("capture-raw-burst "))
             + QByteArray::number(count) + QByteArrayLiteral(" ")
             + QByteArray::number(sensorSensitivity) + QByteArrayLiteral(" ")
             + QByteArray::number(exposureTime.toLongLong());

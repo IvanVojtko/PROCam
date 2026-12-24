@@ -221,6 +221,7 @@ struct preview_context {
     char raw_bracket_metadata_paths[PREVIEW_MAX_RAW_BRACKET][4096];
     int32_t raw_bracket_sensor_sensitivity[PREVIEW_MAX_RAW_BRACKET];
     int64_t raw_bracket_exposure_time_ns[PREVIEW_MAX_RAW_BRACKET];
+    bool raw_bracket_auto; // capture-raw-burst-auto
     int raw_bracket_count;
     atomic_int raw_bracket_generation;
     ACaptureRequest *raw_bracket_requests[PREVIEW_MAX_RAW_BRACKET];
@@ -1088,6 +1089,19 @@ static void preview_configure_raw_bracket_request(
             sfos_camera2_metadata_has_u8(metadata, ACAMERA_EDGE_AVAILABLE_EDGE_MODES,
                                          ACAMERA_EDGE_MODE_OFF)) {
         sfos_camera2_set_request_u8(request, ACAMERA_EDGE_MODE, ACAMERA_EDGE_MODE_OFF);
+    }
+    if (context->raw_bracket_auto) {
+        // The camera's exposure control, locked where the viewfinder left
+        // it, so the frames share one exposure. The sensitivity and exposure
+        // time set above stay in the request (the result is matched to its
+        // slot by them) and are ignored with the control on.
+        sfos_camera2_set_request_u8(request, ACAMERA_CONTROL_AE_MODE, ACAMERA_CONTROL_AE_MODE_ON);
+        sfos_camera2_set_request_u8(request, ACAMERA_CONTROL_AE_LOCK, ACAMERA_CONTROL_AE_LOCK_ON);
+        if (sfos_camera2_metadata_has_i32(metadata, ACAMERA_REQUEST_AVAILABLE_REQUEST_KEYS,
+                                          ACAMERA_CONTROL_CAPTURE_INTENT)) {
+            sfos_camera2_set_request_u8(request, ACAMERA_CONTROL_CAPTURE_INTENT,
+                                        ACAMERA_CONTROL_CAPTURE_INTENT_STILL_CAPTURE);
+        }
     }
 }
 
@@ -2724,9 +2738,12 @@ static void preview_raw_image_available(void *opaque, AImageReader *reader)
         if (bracket_index >= 0) {
             metadata_context.scene_mode = SFOS_CAMERA2_SCENE_MANUAL;
             metadata_context.original_scene_mode = SFOS_CAMERA2_SCENE_MANUAL;
-            metadata_context.sensor_sensitivity =
+            // Nothing was requested of an auto-exposure burst: 0, so the
+            // renderer does not hold its frames against the values the
+            // request carried along.
+            metadata_context.sensor_sensitivity = context->raw_bracket_auto ? 0 :
                 context->raw_bracket_sensor_sensitivity[bracket_index];
-            metadata_context.exposure_time_ns =
+            metadata_context.exposure_time_ns = context->raw_bracket_auto ? 0 :
                 context->raw_bracket_exposure_time_ns[bracket_index];
         }
         if (!preview_write_raw_metadata(context->camera_id,
@@ -4802,6 +4819,7 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 const int generation = atomic_fetch_add_explicit(
                     &context.raw_bracket_generation, 1, memory_order_acq_rel) + 1;
                 context.raw_bracket_count = command.bracket_count;
+                context.raw_bracket_auto = command.bracket_auto;
                 // A burst under the torch is a flash photo (its metadata).
                 context.raw_flash = context.flash_mode == PREVIEW_FLASH_TORCH;
                 context.raw_command_ms = sfos_camera2_now_ms();
