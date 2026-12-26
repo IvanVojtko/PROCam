@@ -9,7 +9,8 @@
 #include <errno.h>
 // Pairs use two slots; equal-exposure bursts (capture-raw-burst) up to eight.
 // Night mode bursts of 16 frames; normal HDR uses 8. 16 frames' paths
-// (about 2.6 KB) fit the 8 KB command line.
+// (about 2.6 KB, several times that with a long name in another script, see
+// preview_decode_path) fit the 32 KB command line.
 #define PREVIEW_MAX_RAW_BRACKET 16
 #define PREVIEW_CAPTURE_MAX_ARGS (3 + 2 * PREVIEW_MAX_RAW_BRACKET)
 
@@ -32,6 +33,8 @@ enum preview_command_type {
     PREVIEW_COMMAND_RESUME,
     PREVIEW_COMMAND_FLASH,
     PREVIEW_COMMAND_CAPTURE_RAW_METER,
+    PREVIEW_COMMAND_FOCUS_CHECK,
+    PREVIEW_COMMAND_FOCUS_CHECK_CLEAR,
 };
 
 // "flash off|auto|on|torch": auto lets the preview's AE report
@@ -75,10 +78,14 @@ struct preview_command {
     // exposure control, locked; ISO and exposure are the viewfinder's, for
     // the records only.
     bool bracket_auto;
+    // focus-check: viewfinder frames the lens gets to settle at each
+    // position, and the position to check around (below 0: autofocus's).
+    int focus_check_settle;
+    float focus_check_around;
 };
 
 struct preview_command_buffer {
-    char data[8192];
+    char data[32768]; // BridgePath::MaxCommandBytes in the app
     size_t length;
     bool discarding;
 };
@@ -101,6 +108,40 @@ static bool preview_parse_flash_command(const char *line, struct preview_command
     return false;
 }
 
+// "focus-check [<settle frames> [<position>]]": which lens position around
+// autofocus's is sharpest for the scene (focus_check.h); answered with
+// "focus-check=1 ..." or "focus-check=0 error=...", and used by the photos
+// that follow. "focus-check-clear": the phone points elsewhere now.
+// One frame is enough between the check's steps (2 and 4 gave the same
+// answers on the Jolla Phone (2026)); a photo's move can be longer.
+#define PREVIEW_FOCUS_CHECK_SETTLE 1
+#define PREVIEW_FOCUS_CHECK_CAPTURE_SETTLE 3
+static bool preview_parse_focus_check_command(const char *line, struct preview_command *command)
+{
+    if (!strcmp(line, "focus-check-clear")) {
+        command->type = PREVIEW_COMMAND_FOCUS_CHECK_CLEAR;
+        return true;
+    }
+    if (strncmp(line, "focus-check", 11) || (line[11] && line[11] != ' ')) return false;
+    command->focus_check_settle = PREVIEW_FOCUS_CHECK_SETTLE;
+    command->focus_check_around = -1.0f;
+    const char *cursor = line + 11;
+    if (cursor[strspn(cursor, " ")]) {
+        char *end = NULL;
+        const long settle = strtol(cursor, &end, 10);
+        if (end == cursor || settle < 0 || settle > 8) return false;
+        command->focus_check_settle = (int)settle;
+        cursor = end;
+        if (cursor[strspn(cursor, " ")]) {
+            const float around = strtof(cursor, &end);
+            if (end == cursor || !(around >= 0.0f && around <= 10.0f) || end[strspn(end, " ")]) return false;
+            command->focus_check_around = around;
+        }
+    }
+    command->type = PREVIEW_COMMAND_FOCUS_CHECK;
+    return true;
+}
+
 // Strict positive decimal integers: reject signs, suffixes and overflow.
 static bool preview_capture_integer(const char *text, int64_t maximum, int64_t *value)
 {
@@ -111,6 +152,68 @@ static bool preview_capture_integer(const char *text, int64_t maximum, int64_t *
     long long parsed = strtoll(text, &end, 10);
     if (errno == ERANGE || *end || parsed <= 0 || parsed > maximum) return false;
     *value = parsed;
+    return true;
+}
+
+static int preview_hex_digit(char digit)
+{
+    if (digit >= '0' && digit <= '9') return digit - '0';
+    if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
+    if (digit >= 'A' && digit <= 'F') return digit - 'A' + 10;
+    return -1;
+}
+
+// Capture commands and their answers are words separated by spaces. In both,
+// a file name's spaces and any other byte outside printable ASCII, and '%'
+// itself, are written as %XX. The app's side is src/bridgepath.h.
+// Returns false when the name does not fit or an escape is broken.
+static bool preview_decode_path(const char *text, char *path, size_t size)
+{
+    size_t length = 0;
+    for (; *text; ++text) {
+        char byte = *text;
+        if (byte == '%') {
+            const int high = preview_hex_digit(text[1]);
+            const int low = high < 0 ? -1 : preview_hex_digit(text[2]);
+            if (low < 0 || high + low == 0) return false;
+            byte = (char)(high * 16 + low);
+            text += 2;
+        }
+        if (length + 1 >= size) return false;
+        path[length++] = byte;
+    }
+    path[length] = '\0';
+    return length > 0;
+}
+
+static bool preview_encode_path(const char *path, char *text, size_t size)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    size_t length = 0;
+    for (; *path; ++path) {
+        const unsigned char byte = (unsigned char)*path;
+        const bool plain = byte > 0x20 && byte < 0x7f && byte != '%';
+        if (length + (plain ? 1 : 3) >= size) return false;
+        if (plain) {
+            text[length++] = (char)byte;
+        } else {
+            text[length++] = '%';
+            text[length++] = digits[byte >> 4];
+            text[length++] = digits[byte & 15];
+        }
+    }
+    text[length] = '\0';
+    return true;
+}
+
+static bool preview_bracket_paths_differ(const struct preview_command *command, int count)
+{
+    for (int i = 0; i < 2 * count; ++i) {
+        const char *first = i % 2 ? command->bracket_metadata_paths[i / 2] : command->bracket_paths[i / 2];
+        for (int j = i + 1; j < 2 * count; ++j)
+            if (!strcmp(first, j % 2 ? command->bracket_metadata_paths[j / 2] : command->bracket_paths[j / 2]))
+                return false;
+    }
     return true;
 }
 
@@ -136,8 +239,7 @@ static bool preview_parse_capture_command(const char *line, struct preview_comma
         args[n++] = token;
     }
     if (!strcmp(name, "capture-jpeg") && n == 1) {
-        if (strlen(args[0]) >= sizeof(command->path)) return true;
-        strcpy(command->path, args[0]);
+        if (!preview_decode_path(args[0], command->path, sizeof(command->path))) return true;
         command->type = PREVIEW_COMMAND_CAPTURE_JPEG;
     } else if (!strcmp(name, "capture-raw-meter") && n == 0) {
         // One RAW frame at the viewfinder's exposure, measured and dropped
@@ -145,31 +247,27 @@ static bool preview_parse_capture_command(const char *line, struct preview_comma
         // result.
         command->type = PREVIEW_COMMAND_CAPTURE_RAW_METER;
     } else if (!strcmp(name, "capture-raw") && (n == 2 || (n == 3 && !strcmp(args[2], "flash")))) {
-        if (strlen(args[0]) >= sizeof(command->path) ||
-                strlen(args[1]) >= sizeof(command->metadata_path)) return true;
-        strcpy(command->path, args[0]);
-        strcpy(command->metadata_path, args[1]);
+        if (!preview_decode_path(args[0], command->path, sizeof(command->path)) ||
+                !preview_decode_path(args[1], command->metadata_path,
+                                     sizeof(command->metadata_path))) return true;
         command->flash = n == 3;
         command->type = PREVIEW_COMMAND_CAPTURE_RAW;
     } else if (!strcmp(name, "capture-raw-bracket") && n == 9 && !strcmp(args[0], "2")) {
         for (int i = 0; i < 2; ++i) {
-            char *raw = args[1+i*4], *metadata = args[2+i*4];
             int64_t iso, exposure;
-            if (strlen(raw) >= sizeof(command->bracket_paths[i]) ||
-                    strlen(metadata) >= sizeof(command->bracket_metadata_paths[i]) ||
+            if (!preview_decode_path(args[1+i*4], command->bracket_paths[i],
+                                     sizeof(command->bracket_paths[i])) ||
+                    !preview_decode_path(args[2+i*4], command->bracket_metadata_paths[i],
+                                         sizeof(command->bracket_metadata_paths[i])) ||
                     !preview_capture_integer(args[3+i*4], INT32_MAX, &iso) ||
                     !preview_capture_integer(args[4+i*4], INT64_MAX, &exposure)) return true;
-            strcpy(command->bracket_paths[i], raw);
-            strcpy(command->bracket_metadata_paths[i], metadata);
             command->bracket_sensor_sensitivity[i] = (int32_t)iso;
             command->bracket_exposure_time_ns[i] = exposure;
         }
         // RAW pair contract: fixed ISO, long followed by distinct short, unique files.
         if (command->bracket_sensor_sensitivity[0] != command->bracket_sensor_sensitivity[1] ||
                 command->bracket_exposure_time_ns[0] <= command->bracket_exposure_time_ns[1]) return true;
-        const char *paths[] = {args[1], args[2], args[5], args[6]};
-        for (int i=0; i<4; ++i) for (int j=i+1; j<4; ++j)
-            if (!strcmp(paths[i], paths[j])) return true;
+        if (!preview_bracket_paths_differ(command, 2)) return true;
         command->bracket_count = 2;
         command->type = PREVIEW_COMMAND_CAPTURE_RAW_BRACKET;
     } else if ((!strcmp(name, "capture-raw-burst") || !strcmp(name, "capture-raw-burst-auto")) && n >= 3) {
@@ -189,16 +287,14 @@ static bool preview_parse_capture_command(const char *line, struct preview_comma
                 !preview_capture_integer(args[1], INT32_MAX, &iso) ||
                 !preview_capture_integer(args[2], INT64_MAX, &exposure)) return true;
         for (int i = 0; i < count; ++i) {
-            const char *raw = args[3 + 2 * i], *metadata = args[4 + 2 * i];
-            if (strlen(raw) >= sizeof(command->bracket_paths[i]) ||
-                    strlen(metadata) >= sizeof(command->bracket_metadata_paths[i])) return true;
-            strcpy(command->bracket_paths[i], raw);
-            strcpy(command->bracket_metadata_paths[i], metadata);
+            if (!preview_decode_path(args[3 + 2 * i], command->bracket_paths[i],
+                                     sizeof(command->bracket_paths[i])) ||
+                    !preview_decode_path(args[4 + 2 * i], command->bracket_metadata_paths[i],
+                                         sizeof(command->bracket_metadata_paths[i]))) return true;
             command->bracket_sensor_sensitivity[i] = (int32_t)iso;
             command->bracket_exposure_time_ns[i] = exposure;
         }
-        for (int i = 3; i < n; ++i) for (int j = i + 1; j < n; ++j)
-            if (!strcmp(args[i], args[j])) return true;
+        if (!preview_bracket_paths_differ(command, (int)count)) return true;
         command->bracket_count = (int)count;
         command->type = PREVIEW_COMMAND_CAPTURE_RAW_BRACKET;
     }

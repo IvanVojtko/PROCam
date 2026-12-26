@@ -240,6 +240,9 @@ signals:
     void rawImageExposed();
     void rawImageCaptured(const QString &path, const QString &mimeType);
     void rawImageCaptureFailed(const QString &error);
+    // The RAW or DNG file kept beside a photo could not be written. The
+    // photo itself goes on.
+    void rawExportFailed(const QString &error);
     // Queued burst merges finish after their capture has completed.
     void burstRendered(const QString &path);
     void burstRenderFailed(const QString &error);
@@ -296,7 +299,7 @@ private:
     bool startRawImageRender();
     bool saveJsonSidecar(const QString &targetPath, const QByteArray &json);
     bool copyJsonSidecar(const QString &sourcePath, const QString &targetPath);
-    bool writeDngSidecar(const QString &metadataPath, const QString &targetPath);
+    bool writeDngSidecar(const QString &metadataPath, const QString &targetPath, QString *error);
     bool preserveRawCaptureFiles();
     bool stageRawBracketFrame();
     void clearRawImageCapture();

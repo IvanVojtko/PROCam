@@ -35,6 +35,7 @@
 #include "preview_commands.h"
 #include "video_lens.h"
 #include "raw_meter.h"
+#include "focus_check.h"
 #include "recorder.h"
 
 enum preview_error {
@@ -124,7 +125,41 @@ struct meter_sample {
     int have_image, have_result;
 };
 
+// The focus check's frames (focus-check), nearest position first: autofocus
+// was seen to stop too near by up to 0.55 and too far by 0.2 (the Jolla
+// Phone's lens scale, which is not calibrated in dioptres and drifts by
+// 0.5). Two positions on the near side: with one, a peak beside it was
+// guessed far too near.
+static const float focus_check_offsets[] = { 0.6f, 0.3f, 0.0f, -0.3f, -0.6f, -0.9f };
+#define FOCUS_CHECK_FRAMES ((int)(sizeof(focus_check_offsets) / sizeof(focus_check_offsets[0])))
+
+struct preview_context;
+struct focus_check_slot {
+    struct preview_context *owner;
+    int index;
+    int generation;
+};
+
+struct focus_check_run {
+    atomic_int state;            // 1 while its frames are awaited
+    atomic_int generation;       // results of a check given up are not the next one's
+    atomic_int result_status[FOCUS_CHECK_FRAMES];
+    int64_t timestamp_ns[FOCUS_CHECK_FRAMES];
+    struct focus_check_slot slots[FOCUS_CHECK_FRAMES];
+    struct focus_check_frame frames[FOCUS_CHECK_FRAMES];
+    bool measured[FOCUS_CHECK_FRAMES];
+    int count, received;
+    float around;
+    int64_t command_ms;
+    // The outcome, for the photos that follow: valid while the scene stays
+    // (focus-check-clear) and autofocus reports a position between low and
+    // high; elsewhere it has found something else to focus on.
+    atomic_int valid;
+    float distance, low, high;
+};
+
 struct preview_context {
+    struct focus_check_run focus_check;
     struct meter_sample meter_samples[METER_SLOTS];
     unsigned meter_next;
 
@@ -895,6 +930,71 @@ static void preview_focus_once(struct preview_context *context,
             locked ? "" : " timeout");
 }
 
+// The lens position for a photo when the focus check found a sharper one than
+// autofocus is at; below 0 when autofocus is to be used.
+static float preview_checked_focus(const struct preview_context *context)
+{
+    const struct focus_check_run *check = &context->focus_check;
+    if (!atomic_load_explicit(&check->valid, memory_order_acquire) || context->focus_hold_active ||
+            context->focus_x >= 0.0f || context->focus_mode != SFOS_CAMERA2_FOCUS_CONTINUOUS) {
+        return -1.0f;
+    }
+    const float live = atomic_load_explicit(&context->live_focus_distance_micros,
+                                            memory_order_acquire) / 1000000.0f;
+    if (live < check->low || live > check->high) {
+        fprintf(stderr, "capture-focus check not used: distance=%.4f outside %.2f..%.2f\n",
+                live, check->low, check->high);
+        return -1.0f;
+    }
+    // Closer than this costs about 1% of the detail: not worth moving for.
+    if (fabsf(live - check->distance) < 0.1f) {
+        fprintf(stderr, "capture-focus check agrees distance=%.4f checked=%.4f\n", live, check->distance);
+        return -1.0f;
+    }
+    return check->distance;
+}
+
+static void preview_set_lens(ACaptureRequest *request, float distance)
+{
+    sfos_camera2_set_request_u8(request, ACAMERA_CONTROL_AF_MODE, ACAMERA_CONTROL_AF_MODE_OFF);
+    sfos_camera2_set_request_u8(request, ACAMERA_CONTROL_AF_TRIGGER, ACAMERA_CONTROL_AF_TRIGGER_IDLE);
+    sfos_camera2_set_request_float(request, ACAMERA_LENS_FOCUS_DISTANCE, distance);
+}
+
+// Moves the lens to a position with viewfinder frames queued before the
+// frames that need it there. The preview request keeps its own focus after.
+static void preview_queue_lens(ACameraCaptureSession *session, ACaptureRequest *preview_request,
+                               const struct preview_context *context,
+                               const ACameraMetadata *metadata, float distance, int frames)
+{
+    ACaptureRequest *requests[8];
+    if (frames > 8) frames = 8;
+    if (frames <= 0) return;
+    for (int i = 0; i < frames; ++i) requests[i] = preview_request;
+    preview_set_lens(preview_request, distance);
+    ACameraCaptureSession_capture(session, NULL, frames, requests, NULL);
+    preview_configure_request(preview_request, context, metadata, 0);
+}
+
+// A photo at the position the focus check found: the lens goes there first,
+// and the photo's own requests keep it. False: focus as usual.
+static bool preview_apply_checked_focus(struct preview_context *context,
+                                        ACameraCaptureSession *session,
+                                        ACaptureRequest *preview_request,
+                                        const ACameraMetadata *metadata,
+                                        ACaptureRequest **captures, int count)
+{
+    const float distance = preview_checked_focus(context);
+    if (distance < 0.0f) return false;
+    fprintf(stderr, "capture-focus checked distance=%.4f instead_of=%.4f af_state=%d\n", distance,
+            atomic_load_explicit(&context->live_focus_distance_micros, memory_order_acquire) / 1000000.0,
+            atomic_load_explicit(&context->live_af_state, memory_order_acquire));
+    for (int i = 0; i < count; ++i) preview_set_lens(captures[i], distance);
+    preview_queue_lens(session, preview_request, context, metadata, distance,
+                       PREVIEW_FOCUS_CHECK_CAPTURE_SETTLE);
+    return true;
+}
+
 // Focus for a warm capture, unless a tap or a hold has set it. "Auto"
 // scans once (preview_focus_once). Continuous AF is locked (Android's AF
 // trigger): a passive scan could otherwise move the lens during a burst,
@@ -1121,6 +1221,7 @@ static bool preview_parse_command_line(const char *line,
         command->focus_y = -1.0f;
         return true;
     }
+    if (preview_parse_focus_check_command(line, command)) return true;
     if (!strcmp(line, "focus-hold")) {
         command->type = PREVIEW_COMMAND_FOCUS_HOLD;
         return true;
@@ -1746,7 +1847,12 @@ static void preview_write_capture_result(struct preview_context *context,
         return;
     }
 
-    char payload[8192];
+    // The path as one word, whatever its folder is called.
+    char encoded_path[3 * 4096 + 1];
+    if (!preview_encode_path(path ? path : "", encoded_path, sizeof(encoded_path))) {
+        return;
+    }
+    char payload[16384]; // Camera2Preview reads up to this much
     int payload_size = snprintf(
         payload, sizeof(payload),
         "capture-status=%s path=%s code=%d width=%d height=%d bytes=%d "
@@ -1756,7 +1862,7 @@ static void preview_write_capture_result(struct preview_context *context,
         "dol-supported=false dol-source=%s dol-requested=%s dol-applied=false "
         "control-mode-applied=%s control-mode-applied-value=%d "
         "scene-mode-applied=%s scene-mode-applied-value=%d\n",
-        status, path ? path : "", code, context->jpeg_width,
+        status, encoded_path, code, context->jpeg_width,
         context->jpeg_height, context->jpeg_data_length,
         context->jpeg_submit_ms > 0
             ? (long long)(context->jpeg_submit_ms - context->jpeg_command_ms)
@@ -2547,10 +2653,185 @@ static void preview_raw_meter_image(struct preview_context *context, AImageReade
     preview_write_message(context, payload, size);
 }
 
+static void preview_focus_check_failed(struct preview_context *context, const char *error)
+{
+    atomic_store_explicit(&context->focus_check.state, 0, memory_order_release);
+    char payload[96];
+    const int size = snprintf(payload, sizeof(payload), "focus-check=0 error=%s\n", error);
+    fprintf(stderr, "capture-focus check failed error=%s\n", error);
+    preview_write_message(context, payload, size);
+}
+
+static void preview_focus_check_completed(void *opaque, ACameraCaptureSession *session,
+                                          ACaptureRequest *request, const ACameraMetadata *result)
+{
+    (void)session; (void)request;
+    const struct focus_check_slot *slot = opaque;
+    struct focus_check_run *check = &slot->owner->focus_check;
+    if (atomic_load_explicit(&check->state, memory_order_acquire) != 1 ||
+            atomic_load_explicit(&check->generation, memory_order_acquire) != slot->generation) return;
+    check->timestamp_ns[slot->index] = sfos_camera2_first_i64(result, ACAMERA_SENSOR_TIMESTAMP, -1);
+    atomic_store_explicit(&check->result_status[slot->index], 1, memory_order_release);
+}
+
+static void preview_focus_check_capture_failed(void *opaque, ACameraCaptureSession *session,
+                                               ACaptureRequest *request, ACameraCaptureFailure *failure)
+{
+    (void)session; (void)request; (void)failure;
+    const struct focus_check_slot *slot = opaque;
+    struct focus_check_run *check = &slot->owner->focus_check;
+    if (atomic_load_explicit(&check->state, memory_order_acquire) == 1 &&
+            atomic_load_explicit(&check->generation, memory_order_acquire) == slot->generation)
+        preview_focus_check_failed(slot->owner, "capture");
+}
+
+// One of the check's frames: measured and dropped; the last one decides.
+static void preview_focus_check_image(struct preview_context *context, AImageReader *reader)
+{
+    struct focus_check_run *check = &context->focus_check;
+    AImage *image = NULL;
+    const media_status_t status = AImageReader_acquireNextImage(reader, &image);
+    if (status == AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) return;
+    if (status != AMEDIA_OK || !image) {
+        preview_focus_check_failed(context, "image");
+        return;
+    }
+    int64_t timestamp = 0;
+    AImage_getTimestamp(image, &timestamp);
+    int index = -1;
+    const int64_t deadline = sfos_camera2_now_ms() + 300;
+    do {
+        for (int i = 0; i < check->count && index < 0; ++i) {
+            if (atomic_load_explicit(&check->result_status[i], memory_order_acquire) == 1 &&
+                    check->timestamp_ns[i] == timestamp && !check->measured[i]) index = i;
+        }
+        if (index >= 0) break;
+        sfos_camera2_sleep_10_ms();
+    } while (atomic_load_explicit(&check->state, memory_order_acquire) == 1 &&
+             sfos_camera2_now_ms() < deadline);
+    if (index < 0) { // another capture's late frame
+        AImage_delete(image);
+        return;
+    }
+    int32_t width = 0, height = 0, format = 0, row_stride = 0;
+    uint8_t *data = NULL;
+    int length = 0;
+    const int32_t cfa = context->raw_static.cfa;
+    const bool green_first = cfa == ACAMERA_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG ||
+                             cfa == ACAMERA_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG;
+    const bool measured =
+        AImage_getWidth(image, &width) == AMEDIA_OK && AImage_getHeight(image, &height) == AMEDIA_OK &&
+        AImage_getFormat(image, &format) == AMEDIA_OK && format == AIMAGE_FORMAT_RAW16 &&
+        AImage_getPlaneRowStride(image, 0, &row_stride) == AMEDIA_OK &&
+        AImage_getPlaneData(image, 0, &data, &length) == AMEDIA_OK && data && length > 0 &&
+        focus_check_measure(data, (size_t)length, width, height, row_stride, green_first,
+                            (float)context->raw_static.black_level[green_first ? 0 : 1],
+                            (float)context->raw_static.white_level, &check->frames[index]) == 0;
+    AImage_delete(image);
+    if (atomic_load_explicit(&check->state, memory_order_acquire) != 1) return;
+    if (!measured) {
+        preview_focus_check_failed(context, "frame");
+        return;
+    }
+    check->measured[index] = true;
+    if (++check->received < check->count) return;
+    const struct focus_check_result result =
+        focus_check_decide(check->frames, check->count, check->around);
+    const long long took = (long long)(sfos_camera2_now_ms() - check->command_ms);
+    if (result.valid) {
+        check->distance = result.distance;
+        check->low = check->frames[check->count - 1].distance - 0.1f;
+        check->high = check->frames[0].distance + 0.1f;
+    }
+    char payload[224];
+    const int size = snprintf(payload, sizeof(payload),
+        "focus-check=%d %s%s from=%.3f best=%.3f centre=%.3f gain=%.3f bend=%.2f tiles=%d centre_tiles=%d ms=%lld\n",
+        result.valid ? 1 : 0, result.valid ? "" : "error=", result.reason, check->around, result.distance,
+        result.centre, result.gain, result.curvature, result.tiles, result.centre_tiles, took);
+    fprintf(stderr, "capture-focus %s", payload);
+    atomic_store_explicit(&check->valid, result.valid ? 1 : 0, memory_order_release);
+    atomic_store_explicit(&check->state, 0, memory_order_release);
+    preview_write_message(context, payload, size);
+}
+
+// Queues the check's frames: at each position a few viewfinder frames for
+// the lens to settle, then one RAW frame. The viewfinder's own request goes
+// on by itself afterwards. Returns why not, or NULL.
+static const char *preview_start_focus_check(struct preview_context *context,
+                                             ACameraCaptureSession *session,
+                                             ACaptureRequest *preview_request,
+                                             ACaptureRequest *raw_request,
+                                             const ACameraMetadata *metadata,
+                                             const struct preview_command *command)
+{
+    struct focus_check_run *check = &context->focus_check;
+    if (!raw_request || context->raw_yuv || context->raw_jpeg || context->video) return "unavailable";
+    // A lens scale in real dioptres would need other steps.
+    if (sfos_camera2_first_float(metadata, ACAMERA_LENS_INFO_MINIMUM_FOCUS_DISTANCE, 0.0f) <= 0.0f ||
+            sfos_camera2_first_u8(metadata, ACAMERA_LENS_INFO_FOCUS_DISTANCE_CALIBRATION, -1) !=
+                ACAMERA_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED ||
+            !sfos_camera2_metadata_has_u8(metadata, ACAMERA_CONTROL_AF_AVAILABLE_MODES,
+                                          ACAMERA_CONTROL_AF_MODE_OFF)) return "unavailable";
+    if (context->focus_mode != SFOS_CAMERA2_FOCUS_CONTINUOUS || context->focus_hold_active ||
+            context->focus_x >= 0.0f) return "focus-mode";
+    float around = command->focus_check_around;
+    if (around < 0.0f) {
+        if (atomic_load_explicit(&context->live_af_state, memory_order_acquire) !=
+                ACAMERA_CONTROL_AF_STATE_PASSIVE_FOCUSED) return "scanning";
+        around = atomic_load_explicit(&context->live_focus_distance_micros,
+                                      memory_order_acquire) / 1000000.0f;
+    }
+    if (around < 0.0f || around > 2.6f) return "near";
+    const int generation = atomic_fetch_add_explicit(&check->generation, 1, memory_order_acq_rel) + 1;
+    atomic_store_explicit(&check->valid, 0, memory_order_release);
+    check->around = around;
+    check->command_ms = sfos_camera2_now_ms();
+    check->received = 0;
+    check->count = 0;
+    for (int i = 0; i < FOCUS_CHECK_FRAMES; ++i) {
+        float distance = around + focus_check_offsets[i];
+        if (distance < 0.0f) distance = 0.0f;
+        if (check->count > 0 && check->frames[check->count - 1].distance - distance < 0.1f) break;
+        check->frames[check->count].distance = distance;
+        check->measured[check->count] = false;
+        atomic_store_explicit(&check->result_status[check->count], 0, memory_order_release);
+        ++check->count;
+    }
+    if (check->count < 4) return "far-end";
+    atomic_store_explicit(&check->state, 1, memory_order_release);
+    camera_status_t status = ACAMERA_OK;
+    for (int i = 0; i < check->count && status == ACAMERA_OK; ++i) {
+        const float distance = check->frames[i].distance;
+        check->slots[i] = (struct focus_check_slot){ context, i, generation };
+        ACameraCaptureSession_captureCallbacks callbacks = {
+            .context = &check->slots[i],
+            .onCaptureCompleted = preview_focus_check_completed,
+            .onCaptureFailed = preview_focus_check_capture_failed,
+        };
+        // The first position is the farthest move and also comes from
+        // autofocus's own hands.
+        preview_queue_lens(session, preview_request, context, metadata, distance,
+                           command->focus_check_settle + (i == 0 ? 1 : 0));
+        preview_set_lens(raw_request, distance);
+        ACaptureRequest *requests[] = { raw_request };
+        status = ACameraCaptureSession_capture(session, &callbacks, 1, requests, NULL);
+    }
+    preview_configure_request(raw_request, context, metadata, 1);
+    if (status != ACAMERA_OK) {
+        atomic_store_explicit(&check->state, 0, memory_order_release);
+        return "submit";
+    }
+    return NULL;
+}
+
 static void preview_raw_image_available(void *opaque, AImageReader *reader)
 {
     struct preview_context *context = opaque;
     int bracket_index = -1;
+    if (atomic_load_explicit(&context->focus_check.state, memory_order_acquire) == 1) {
+        preview_focus_check_image(context, reader);
+        return;
+    }
     if (atomic_load_explicit(&context->raw_meter_state, memory_order_acquire) == 1) {
         preview_raw_meter_image(context, reader);
         return;
@@ -2772,7 +3053,10 @@ static void preview_raw_image_available(void *opaque, AImageReader *reader)
     }
     preview_write_capture_result(context, raw_status > 0 ? "ok" : "error",
                                  metadata_path,
-                                 raw_status > 0 ? 0 : PREVIEW_WRITE_ERROR);
+                                 // The app tells full storage from a camera
+                                 // that delivers no usable frames.
+                                 raw_status > 0 ? 0 : raw_status == -3 || raw_status == -4
+                                     ? PREVIEW_WRITE_ERROR : PREVIEW_READER_ERROR);
 }
 
 static void preview_write_message(struct preview_context *context, const char *payload,
@@ -3597,6 +3881,7 @@ static void preview_rate_step(struct preview_context *context, ACameraCaptureSes
     // it, say nothing about the viewfinder alone.
     bool busy = atomic_load_explicit(&context->paused, memory_order_acquire) != 0 ||
         atomic_load_explicit(&context->raw_meter_state, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&context->focus_check.state, memory_order_acquire) != 0 ||
         atomic_load_explicit(&context->raw_status, memory_order_acquire) == 0 ||
         atomic_load_explicit(&context->jpeg_status, memory_order_acquire) == 0;
     for (int index = 0; index < context->raw_bracket_count && !busy; ++index) {
@@ -4430,14 +4715,31 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 preview_write_capture_result(&context, "command-error", "-", PREVIEW_INVALID_ARGUMENT);
                 continue;
             }
-            if (command.type == PREVIEW_COMMAND_CAPTURE_RAW_METER) {
+            if (command.type == PREVIEW_COMMAND_FOCUS_CHECK_CLEAR) {
+                atomic_store_explicit(&context.focus_check.valid, 0, memory_order_release);
+                continue;
+            }
+            if (command.type == PREVIEW_COMMAND_CAPTURE_RAW_METER ||
+                    command.type == PREVIEW_COMMAND_FOCUS_CHECK) {
                 // Only between captures, and only one at a time: the RAW
                 // reader hands its frames to whoever waits.
                 bool busy = atomic_load_explicit(&context.raw_meter_state, memory_order_acquire) != 0 ||
+                    atomic_load_explicit(&context.focus_check.state, memory_order_acquire) != 0 ||
                     atomic_load_explicit(&context.raw_status, memory_order_acquire) == 0 ||
                     atomic_load_explicit(&context.jpeg_status, memory_order_acquire) == 0;
                 for (int index = 0; index < context.raw_bracket_count && !busy; ++index) {
                     busy = atomic_load_explicit(&context.raw_bracket_status[index], memory_order_acquire) == 0;
+                }
+                if (command.type == PREVIEW_COMMAND_FOCUS_CHECK) {
+                    if (busy) {
+                        char payload[] = "focus-check=0 error=busy\n";
+                        preview_write_message(&context, payload, (int)sizeof(payload) - 1);
+                    } else {
+                        const char *error = preview_start_focus_check(
+                            &context, session, request, raw_request, characteristics, &command);
+                        if (error) preview_focus_check_failed(&context, error);
+                    }
+                    continue;
                 }
                 if (!raw_target || !raw_request || context.raw_yuv || context.raw_jpeg) {
                     preview_raw_meter_failed(&context, "unavailable");
@@ -4469,6 +4771,16 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
             if (command.type == PREVIEW_COMMAND_CAPTURE_RAW ||
                     command.type == PREVIEW_COMMAND_CAPTURE_JPEG ||
                     command.type == PREVIEW_COMMAND_CAPTURE_RAW_BRACKET) {
+                // A focus check under way finishes first (its frames are
+                // queued ahead of the photo's anyway).
+                const int64_t check_deadline = sfos_camera2_now_ms() + 1500;
+                while (atomic_load_explicit(&context.focus_check.state, memory_order_acquire) == 1 &&
+                        sfos_camera2_now_ms() < check_deadline) {
+                    sfos_camera2_sleep_10_ms();
+                }
+                if (atomic_load_explicit(&context.focus_check.state, memory_order_acquire) == 1) {
+                    preview_focus_check_failed(&context, "capture-started");
+                }
                 // A metering frame still on its way would be taken for this
                 // capture's first image: it gets a moment to arrive (it
                 // usually has), then is given up.
@@ -4719,10 +5031,13 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                     .onCaptureBufferLost = NULL,
                 };
                 ACaptureRequest *jpeg_requests[] = { jpeg_request };
-                const bool focus_locked = preview_lock_focus(
+                const bool focus_checked = preview_apply_checked_focus(
+                    &context, session, request, characteristics, jpeg_requests, 1);
+                const bool focus_locked = !focus_checked && preview_lock_focus(
                     &context, session, request, characteristics, &preview_callbacks);
                 camera_status_t jpeg_status = ACameraCaptureSession_capture(
                     session, &jpeg_callbacks, 1, jpeg_requests, NULL);
+                if (focus_checked) preview_configure_request(jpeg_request, &context, characteristics, 1);
                 if (focus_locked) {
                     preview_unlock_focus(session, request, &preview_callbacks);
                 }
@@ -4777,7 +5092,9 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                     .onCaptureSequenceAborted = NULL,
                     .onCaptureBufferLost = NULL,
                 };
-                const bool focus_locked = preview_lock_focus(
+                const bool focus_checked = preview_apply_checked_focus(
+                    &context, session, request, characteristics, raw_requests, 1);
+                const bool focus_locked = !focus_checked && preview_lock_focus(
                     &context, session, request, characteristics, &preview_callbacks);
                 context.raw_flash = command.flash && sfos_camera2_metadata_has_u8(
                     characteristics, ACAMERA_CONTROL_AE_AVAILABLE_MODES,
@@ -4788,6 +5105,7 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                     &context, session, request, raw_request, &preview_callbacks);
                 camera_status_t raw_status = ACameraCaptureSession_capture(
                     session, &raw_callbacks, 1, raw_requests, NULL);
+                if (focus_checked) preview_configure_request(raw_request, &context, characteristics, 1);
                 if (context.raw_flash) {
                     preview_finish_flash(&context, session, request, raw_request,
                                          characteristics, &preview_callbacks, precapture);
@@ -4913,7 +5231,10 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                             ++index) {
                         requests[index] = context.raw_bracket_requests[index];
                     }
-                    const bool focus_locked = preview_lock_focus(
+                    const bool focus_checked = preview_apply_checked_focus(
+                        &context, session, request, characteristics, requests,
+                        command.bracket_count);
+                    const bool focus_locked = !focus_checked && preview_lock_focus(
                         &context, session, request, characteristics, &preview_callbacks);
                     camera_status_t raw_status =
                         ACameraCaptureSession_capture(
@@ -4947,6 +5268,10 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                     context.raw_bracket_count = 0;
                 }
             }
+        }
+        if (atomic_load_explicit(&context.focus_check.state, memory_order_acquire) == 1 &&
+                sfos_camera2_now_ms() - context.focus_check.command_ms > 3000) {
+            preview_focus_check_failed(&context, "timeout");
         }
         if (atomic_load_explicit(&context.raw_meter_state, memory_order_acquire) == 1 &&
                 sfos_camera2_now_ms() - context.raw_meter_command_ms > 1500) {

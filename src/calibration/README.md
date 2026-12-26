@@ -162,3 +162,18 @@ A profile may also hold `video_stabilization_crop`: how much more the
 camera crops its video frames with stabilization on, measured with the
 script's `--stabilization-crop`. Without it, videos recorded with
 stabilization on are not corrected.
+
+# Noise profile
+
+`noise_profile_<model-slug>_camera<ID>.json` says how much noise the camera's
+RAW frames have at each ISO and exposure time. The enhanced renderer merges,
+denoises and sharpens by it. It is made from RAW bursts
+(`tools/calibration/generate_noise_profile.py`, which explains the numbers):
+what differs between frames of the same flat surface is noise. Without the
+file the noise is measured in the photo itself, which takes fine texture for
+noise. The camera's own `noise_profile` metadata is not usable on the Jolla
+Phone (2026): 4 to 30 times too high.
+
+The file holds for one RAW size. A photo that shows clearly less noise than
+the profile says is rendered with its own measurement; the photo's details
+then name another `noise_model_source` than `calibrated`.

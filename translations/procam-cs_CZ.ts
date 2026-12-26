@@ -354,6 +354,16 @@
             <source>Camera audio won't be recorded, microphone disabled by %1 Device Manager</source>
             <translation>Zvuk z kamery se nebude nahrávat, mikrofon je zakázán ve Správci zařízení systému %1</translation>
         </message>
+        <message id="procam-raw-export-failed">
+            <location filename="../src/capture/CaptureView.qml" line="2275" />
+            <source>Could not save the RAW or DNG file; the photo is not affected</source>
+            <translation>Soubor RAW nebo DNG se nepodařilo uložit; fotografie tím není dotčena</translation>
+        </message>
+        <message id="procam-video-move-failed">
+            <location filename="../src/capture/CaptureView.qml" line="1267" />
+            <source>Could not move the video to its folder; ProCam will try again when it next starts</source>
+            <translation>Video se nepodařilo přesunout do jeho složky; ProCam to zkusí znovu při příštím spuštění</translation>
+        </message>
         <message id="procam-video-recording-failed">
             <location filename="../src/capture/CaptureView.qml" line="1163" />
             <source>Recording failed</source>

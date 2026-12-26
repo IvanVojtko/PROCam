@@ -230,6 +230,9 @@ ApplicationWindow {
         // stay unclipped.
         rawMetering: Settings.global.rawMetering && hdrCapture && rawCaptureFormat === "raw16"
                      && !videoMode
+        // Autofocus checked on RAW frames for far scenes, in photo mode.
+        focusCheck: Settings.global.focusCheck && rawCaptureFormat === "raw16"
+                    && !videoMode
         // Scanning the photo viewfinder, paused while a photo is taken.
         qrDetection: Settings.global.qrFilterEnabled && !videoMode && !window.camera2CaptureBusy
         documentDetection: Settings.global.documentDetection && !videoMode && !frontFacing

@@ -60,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           gcc -std=c11 -Wall -Wextra -Werror -Isfos-camera2-bridge/android \
-            sfos-camera2-bridge/tests/preview_commands.c -o "${RUNNER_TEMP}/preview_commands"
+            sfos-camera2-bridge/tests/preview_commands.c -lm -o "${RUNNER_TEMP}/preview_commands"
           "${RUNNER_TEMP}/preview_commands"
 
       # The lens distortion model and its remapping (plain C), with every
@@ -79,7 +79,7 @@ jobs:
       - name: RAW pipeline and helper unit tests
         run: |
           set -euo pipefail
-          for project in rawpipeline rawbracket previewaids previewsize previewanalysis videoencoderlimits storagefolders photostage scenescan wifihelper; do
+          for project in rawpipeline rawbracket previewaids previewsize previewanalysis videoencoderlimits storagefolders photostage bridgepath capturenames scenescan wifihelper; do
             echo "::group::${project}"
             mkdir -p "build/host-${project}"
             (

@@ -197,6 +197,44 @@ private slots:
         const QJsonObject merged = ExifUtils::mergeCaptureMetadata(metadata, QJsonObject{{"save_location", false}});
         QVERIFY(!merged.contains("gps"));
     }
+    // What happens to a burst frame's sidecar between the shutter and the
+    // photo: the snapshot, then values worked out later (stageRawBracketFrame).
+    void locationSurvivesLaterSidecarChanges()
+    {
+        QTemporaryDir dir; QString error;
+        const QString path = dir.filePath("frame.json");
+        auto store = [&](const QJsonObject &object) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                    && file.write(QJsonDocument(object).toJson()) > 0;
+        };
+        auto load = [&]() {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject();
+        };
+        QVERIFY(store({{"iso", 100}}));
+        const QJsonObject gps{{"latitude", 60.17}, {"longitude", 24.94}};
+        QVERIFY(ExifUtils::enrichSidecar(path, {{"save_location", true}, {"gps", gps}}, &error));
+        QVERIFY(ExifUtils::annotateSidecar(path, {{"bracket_rotation", 90}, {"bracket_mirror", false}}, &error));
+        QJsonObject frame = load();
+        QCOMPARE(frame.value("bracket_rotation").toInt(), 90);
+        QCOMPARE(frame.value("iso").toInt(), 100);
+        QVERIFY(frame.value("save_location").toBool());
+        QCOMPARE(frame.value("gps").toObject().value("latitude").toDouble(), 60.17);
+        // And the photo made from it carries the position.
+        const QString photo = dir.filePath("photo.jpg");
+        QVERIFY2(writePhoto(photo, frame, &error), qPrintable(error));
+        auto exif = readExif(photo); QVERIFY(exif.get() != nullptr);
+        QVERIFY(exif->ifd[EXIF_IFD_GPS]->count > 0);
+
+        // Later values cannot bring a location in or give the consent.
+        QVERIFY(store({{"iso", 100}, {"save_location", true}, {"gps", gps}}));
+        QVERIFY(ExifUtils::enrichSidecar(path, {{"save_location", false}}, &error));
+        QVERIFY(ExifUtils::annotateSidecar(path, {{"save_location", true}, {"gps", gps}, {"note", 1}}, &error));
+        frame = load();
+        QVERIFY(!frame.value("save_location").toBool() && !frame.contains("gps"));
+        QCOMPARE(frame.value("note").toInt(), 1);
+    }
     void preserveMetadataAfterPixelRewrite()
     {
         QTemporaryDir dir; QString error;
@@ -333,10 +371,15 @@ private slots:
         TIFFSetField(tiff, TIFFTAG_ROWSPERSTRIP, 1);
         TIFFSetField(tiff, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_MINISBLACK);
         TIFFSetField(tiff, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+        // As writeTiffDng() does it: before the scanlines, after which
+        // libtiff refuses to set it (and the photo used to fail over that).
+        TIFFSetField(tiff, TIFFTAG_ORIENTATION, 6);
         uint16_t pixel = 1234;
         QVERIFY(TIFFWriteScanline(tiff, &pixel, 0) >= 0);
         QJsonObject metadata{{"capture_orientation", 90}, {"pixels_rotated", true},
                              {"iso", 400}, {"exposure_time_ns", "30000000000"}, {"width", 1}, {"height", 1},
+                             {"make", "Jolla"}, {"model", "Jolla Phone (2026)"},
+                             {"captured_at", "2026-11-05T20:36:05.770+01:00"},
                              {"save_location", true}, {"gps", QJsonObject{{"latitude", -24.7}, {"longitude", 46.6}}}};
         QString error;
         const bool ok = ExifUtils::writeDngMetadata(tiff, metadata, &error);

@@ -1058,8 +1058,41 @@ bool noiseFromProfile(const std::vector<double> &profile, NoiseModel *model)
     return true;
 }
 
-NoiseModel estimateNoise(const Planes &planes)
+bool NoiseCalibration::valid() const
 {
+    if (width <= 0 || height <= 0 || !(scalePerIso > 0) || !(scalePerIso < 1e-4) || !(maxIso > 0) || modes.empty())
+        return false;
+    for (double value : offset)
+        if (!std::isfinite(value) || value < 0) return false;
+    for (const Mode &mode : modes)
+        if (!(mode.gain > 0) || !(mode.maxIso > mode.minIso) || !(mode.maxMs > mode.minMs)) return false;
+    return true;
+}
+
+bool NoiseCalibration::model(double iso, double exposureMs, NoiseModel *noise) const
+{
+    if (!valid() || !(iso > 0) || !(exposureMs > 0)) return false;
+    for (const Mode &mode : modes) {
+        if (iso < mode.minIso || iso >= mode.maxIso || exposureMs < mode.minMs || exposureMs >= mode.maxMs) continue;
+        const double e = std::min(mode.gain * iso, maxIso);
+        noise->scale.fill(scalePerIso * e);
+        noise->offset.fill(std::max(1e-10, offset[0] + offset[1] * e + offset[2] * e * e));
+        return true;
+    }
+    return false;
+}
+
+bool noiseCalibrationFits(const NoiseModel &calibrated, const NoiseModel &measured, double level)
+{
+    if (!(level > 0)) return true; // nothing was measured
+    const double ratio = measured.meanVariance(level) / calibrated.meanVariance(level);
+    return ratio > 0.7 && ratio < 12;
+}
+
+NoiseModel estimateNoise(const Planes &planes, double *level)
+{
+    double levelSum = 0;
+    std::size_t levelCount = 0;
     // Residual against the 4-neighbour mean has variance 1.25 * sigma^2 for
     // white noise. Texture only adds variance, so a low percentile of 16x16
     // block variances per brightness bin tracks the noise floor.
@@ -1101,7 +1134,9 @@ NoiseModel estimateNoise(const Planes &planes)
                 const int bin = std::max(0, std::min(bins - 1, int(t * bins)));
                 binned[bin].push_back(sample.second);
                 binSignal[bin] += sample.first;
+                levelSum += std::log(sample.first);
             }
+            levelCount += row.size();
         }
         // Weighted least squares of variance = s * mean + o over the bins,
         // weights 1/variance^2 so dark and bright bins count alike.
@@ -1139,6 +1174,7 @@ NoiseModel estimateNoise(const Planes &planes)
         model.scale[p] = s;
         model.offset[p] = std::max(1e-10, o);
     }
+    if (level) *level = levelCount ? std::exp(levelSum / levelCount) : -1.0;
     return model;
 }
 
@@ -1958,6 +1994,13 @@ void applyRawReading(BurstScene *scene, double peak, double bright, double clipp
     scene->rawAboveMeteredEv = -std::log2(ratio);
 }
 
+// Dark faces in RAW bursts (planBurst): viewfinder brightness of the face
+// from which it raises the exposure, and at which it does so in full; and how
+// much of the headroom for highlights it may use up.
+constexpr double FaceDarkFrom = 0.30;
+constexpr double FaceDarkFull = 0.20;
+constexpr double FaceHeadroomEv = 2.0;
+
 BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFraction,
                     int64_t minExposureNs, int64_t maxExposureNs, int minIso, int maxIso,
                     int maxFrames, bool equalExposure, bool night, const BurstScene &scene)
@@ -2017,10 +2060,18 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
             // about 0.3 in the viewfinder, up to 2 EV above the meter for a
             // face lit from behind; the bright background may clip.
             under = std::min(under, std::max(-2.0, 2.2 * std::log2(std::max(0.03, scene.faceLuma) / 0.3)));
-        } else if (scene.faceLuma < 0.25) {
+        } else {
             // RAW keeps the highlights in its headroom and only gives up
-            // most of its usual underexposure for a dark face.
-            under = std::min(under, 0.5);
+            // most of its usual underexposure for a dark face: at most
+            // FaceHeadroomEv of it, so that night mode, which counts from 2
+            // EV over the metered exposure, still holds back where a good
+            // part of the frame is clipped. Gradually, as the viewfinder's
+            // reading of a face moves by a few hundredths between frames:
+            // from FaceDarkFrom down, in full at FaceDarkFull.
+            const double share = std::max(0.0, std::min(1.0, (FaceDarkFrom - scene.faceLuma)
+                                                             / (FaceDarkFrom - FaceDarkFull)));
+            const double forFace = std::min(under, std::max(0.5, under - FaceHeadroomEv));
+            under += share * (forFace - under);
         }
     }
     const double metered = double(meteredExposureNs) * meteredIso;
@@ -2043,6 +2094,7 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
     const bool tripod = night && scene.gyroMotion >= 0 && scene.stillSeconds >= TripodStillSeconds
             && scene.subjectMotion <= 0.05;
     double relaxed = 0;
+    double unhurried = 0; // frame time without HandheldFrameSeconds
     if (tripod) {
         limit = 1e9 * TripodMaxFrameSeconds;
     } else if (motion >= 0) {
@@ -2056,6 +2108,14 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
         if (scene.subjectMotion > 0.05) seconds = std::min(seconds, night ? 1.0 / 15 : 1.0 / 60);
         const double held = std::max(night ? 1.0 / 15 : 1.0 / 250, std::min(night ? 1.0 / 3 : 1.0 / 15, seconds));
         limit = 1e9 * held;
+        // Held by hand with gain to spare: shorter frames still
+        // (HandheldFrameSeconds). Not for a phone resting on something, nor
+        // for YUV frames, whose 8 bits stand less gain.
+        if (!night && !equalExposure && scene.stillSeconds < TripodStillSeconds) {
+            unhurried = std::min(limit, wanted / minIso);
+            limit = std::min(limit, std::max(1e9 * HandheldFrameSeconds,
+                                             wanted / std::min<double>(HandheldGainIso, maxIso)));
+        }
         // Too dark for the highest ISO (below): the budget relaxes. Not
         // with subjects moving, which blur whatever the hand does.
         if (night && scene.subjectMotion <= 0.05)
@@ -2105,6 +2165,9 @@ BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFra
     int frames = std::min(8, 4 + int(std::lround(std::max(0.0, under))) + (iso >= 400 ? 2 : 0)
                              + (iso >= 1600 ? 2 : 0));
     if (!equalExposure) frames += (iso >= 6400 ? 4 : 0) + (iso >= 12800 ? 4 : 0);
+    // Shortened by HandheldFrameSeconds: more of them, for the same light.
+    if (unhurried > 1.01 * time)
+        frames = std::max(frames, std::min(8, int(std::ceil(frames * unhurried / time - 0.01))));
     plan.frames = night ? maxFrames : std::max(2, std::min(maxFrames, frames));
     // Lengthened night frames: about NightHandheldSeconds of light in all.
     if (lengthened)
@@ -2199,6 +2262,75 @@ std::vector<std::vector<float>> alignedGreenMeans(const std::vector<const BayerF
     return means;
 }
 
+namespace {
+
+// Green at every sensor pixel of merged planes, interpolated as demosaic()
+// does.
+std::vector<float> demosaicGreen(const Planes &planes, int cfa)
+{
+    const int width = planes.width * 2, height = planes.height * 2;
+    std::vector<float> green(std::size_t(width) * height);
+    parallelFor(0, height, [&](int y) {
+        // Rows y - 2 .. y + 2 of the mosaic.
+        const float *rows[5][2];
+        for (int j = 0; j < 5; ++j) {
+            const int yy = reflect(y + j - 2, height);
+            for (int k = 0; k < 2; ++k)
+                rows[j][k] = &planes.phase[(yy & 1) * 2 + k][std::size_t(yy / 2) * planes.width];
+        }
+        auto v = [&](int x, int j) {
+            const int xx = reflect(x, width);
+            return rows[j + 2][xx & 1][xx >> 1];
+        };
+        float *out = &green[std::size_t(y) * width];
+        for (int x = 0; x < width; ++x) {
+            const float c = v(x, 0);
+            if (phaseChannel(cfa, (y & 1) * 2 + (x & 1)) == 1) {
+                out[x] = c;
+                continue;
+            }
+            const float n = v(x, -1), s = v(x, 1), w = v(x - 1, 0), e = v(x + 1, 0);
+            const float value = (4 * c + 2 * (n + s + w + e) - (v(x, -2) + v(x, 2) + v(x - 2, 0) + v(x + 2, 0))) / 8;
+            out[x] = std::max(std::min(std::min(n, s), std::min(w, e)),
+                              std::min(std::max(std::max(n, s), std::max(w, e)), value));
+        }
+    });
+    return green;
+}
+
+// Catmull-Rom weights for a position t in [0, 1] between the middle two.
+inline void cubicWeights(float t, float w[4])
+{
+    const float t2 = t * t, t3 = t2 * t;
+    w[0] = 0.5f * (-t3 + 2 * t2 - t);
+    w[1] = 0.5f * (3 * t3 - 5 * t2 + 2);
+    w[2] = 0.5f * (-3 * t3 + 4 * t2 + t);
+    w[3] = 0.5f * (t3 - t2);
+}
+
+inline float cubicAt(const std::vector<float> &image, int width, int height, float x, float y)
+{
+    const int x0 = int(std::floor(x)), y0 = int(std::floor(y));
+    // On a pixel (the reference's own samples): its value.
+    if (x == x0 && y == y0) return image[std::size_t(clampIndex(y0, height)) * width + clampIndex(x0, width)];
+    float wx[4], wy[4];
+    cubicWeights(x - x0, wx);
+    cubicWeights(y - y0, wy);
+    float sum = 0;
+    if (x0 >= 1 && y0 >= 1 && x0 + 2 < width && y0 + 2 < height) {
+        const float *row = &image[std::size_t(y0 - 1) * width + x0 - 1];
+        for (int j = 0; j < 4; ++j, row += width)
+            sum += wy[j] * (wx[0] * row[0] + wx[1] * row[1] + wx[2] * row[2] + wx[3] * row[3]);
+        return sum;
+    }
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i)
+            sum += wy[j] * wx[i] * image[std::size_t(clampIndex(y0 - 1 + j, height)) * width + clampIndex(x0 - 1 + i, width)];
+    return sum;
+}
+
+} // namespace
+
 std::vector<float> superResolveGreen(const std::vector<const BayerFrame *> &frames,
                                      const std::vector<double> &exposureGains,
                                      const std::vector<Alignment> &alignments, const Planes &guide,
@@ -2291,6 +2423,11 @@ std::vector<float> superResolveGreen(const std::vector<const BayerFrame *> &fram
     auto toOutput = [&](float sensor, int origin) { return (sensor - origin + 0.5f) * scale - 0.5f; };
     auto toSensor = [&](float output, int origin) { return (output + 0.5f) / scale - 0.5f + origin; };
 
+    // What is spread is how far each sample is from the merge at the very
+    // place it was taken, not its value: a sample a fraction of a pixel off
+    // an output pixel is different there on any edge, and with the uneven
+    // places of green that made upright and level edges dotted.
+    const std::vector<float> smooth = demosaicGreen(guide, reference.cfa);
     std::vector<float> numerator(std::size_t(outWidth) * outHeight, 0.0f), denominator(numerator.size(), 0.0f);
     const int cellsX = (outWidth + 1) / 2, cellsY = (outHeight + 1) / 2;
     if (coverage) coverage->assign(std::size_t(cellsX) * cellsY, 0.0f);
@@ -2366,7 +2503,8 @@ std::vector<float> superResolveGreen(const std::vector<const BayerFrame *> &fram
                         }
                         if (coverage && z > 0 && oy >= y0 && oy < y1 && ox >= 0 && ox < outWidth)
                             (*coverage)[std::size_t(int(oy) / 2) * cellsX + int(ox) / 2] += r;
-                        const float value = (float(raw) - black[k]) * scaleValue[k];
+                        const float value = (float(raw) - black[k]) * scaleValue[k]
+                                - cubicAt(smooth, width, height, mx, my);
                         // sigma 0.3: beyond one sensor pixel the weight is
                         // negligible, so the nearest pixels carry it all.
                         const int px0 = int(std::ceil(ox - scale)), py0 = std::max(y0, int(std::ceil(oy - scale)));
@@ -2393,8 +2531,15 @@ std::vector<float> superResolveGreen(const std::vector<const BayerFrame *> &fram
             }
         }
     });
-    for (std::size_t i = 0; i < numerator.size(); ++i)
-        numerator[i] = denominator[i] > 1e-4f ? numerator[i] / denominator[i] : std::numeric_limits<float>::quiet_NaN();
+    parallelFor(0, outHeight, [&](int y) {
+        const float sy = toSensor(float(y), window.y);
+        for (int x = 0; x < outWidth; ++x) {
+            const std::size_t i = std::size_t(y) * outWidth + x;
+            numerator[i] = denominator[i] > 1e-4f
+                    ? cubicAt(smooth, width, height, toSensor(float(x), window.x), sy) + numerator[i] / denominator[i]
+                    : std::numeric_limits<float>::quiet_NaN();
+        }
+    });
     if (coverage) {
         // In frames: each one lands 0.5 green samples per sensor pixel, and
         // a cell spans (2 / scale)^2 sensor pixels. Smoothed so the swap
@@ -2430,6 +2575,24 @@ float ShadingGrid::gain(int p, double x, double y) const
     const float a = g[y0 * cols + x0], b = g[y0 * cols + x0 + 1];
     const float c = g[(y0 + 1) * cols + x0], d = g[(y0 + 1) * cols + x0 + 1];
     return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
+}
+
+bool SharpnessGrid::valid() const
+{
+    if (rows < 2 || cols < 2 || int(extra.size()) != rows * cols) return false;
+    for (float v : extra)
+        if (!(v >= 0.0f && v <= 1.0f)) return false;
+    return true;
+}
+
+float SharpnessGrid::at(double x, double y) const
+{
+    const double gx = std::max(0.0, std::min(1.0, x)) * (cols - 1);
+    const double gy = std::max(0.0, std::min(1.0, y)) * (rows - 1);
+    const int x0 = std::min(cols - 2, int(gx)), y0 = std::min(rows - 2, int(gy));
+    const float fx = float(gx - x0), fy = float(gy - y0);
+    const float *a = &extra[std::size_t(y0) * cols + x0], *b = a + cols;
+    return (a[0] + (a[1] - a[0]) * fx) * (1 - fy) + (b[0] + (b[1] - b[0]) * fx) * fy;
 }
 
 // --- Demosaic -------------------------------------------------------------------------
@@ -2819,102 +2982,148 @@ void chromaBilateral(std::vector<float> *cr, std::vector<float> *cb, const std::
 }
 
 // Rebuilds sensor-clipped channels of partly clipped 2x2 quads from the
-// channels that survived, using the colour ratios of nearby bright, unclipped
-// pixels (skin next to a blown forehead, sky next to a bright cloud). A
-// coarse grid of channel means is filled by diffusion where it has no data.
+// channels that survived, using the colour of the same surface nearby (skin
+// next to a blown forehead, a lamplit wall next to its blown part). The
+// sensor is linear up to the clip level, so close to a blown part there are
+// two good measurements, kept on coarse grids that are filled by diffusion
+// where they have no data:
+//  - red against blue, from bright unclipped quads and above all from those
+//    where only green clipped;
+//  - green against the mean of (white balanced) red and blue, from unclipped
+//    quads just below the clip level. Taking it for 1 tints warm walls
+//    magenta.
 class HighlightRatios
 {
 public:
-    HighlightRatios(const Planes &planes, int cfa) : m_planes(planes), m_threshold(planes.clip * 0.97f)
+    // gains: white balance per phase.
+    HighlightRatios(const Planes &planes, int cfa, const double gains[4])
+        : m_planes(planes), m_threshold(planes.clip * 0.97f)
     {
-        for (int p = 0; p < 4; ++p) m_channel[p] = phaseChannel(cfa, p);
+        for (int p = 0; p < 4; ++p) {
+            m_channel[p] = phaseChannel(cfa, p);
+            m_balance[m_channel[p]] = float(gains[p]);
+        }
         m_cols = std::max(1, (planes.width + Cell - 1) / Cell);
         m_rows = std::max(1, (planes.height + Cell - 1) / Cell);
-        std::vector<double> sums(std::size_t(m_cols) * m_rows * 4, 0.0);
-        std::vector<int> clippedQuads(std::size_t(m_cols) * m_rows, 0), fullQuads(clippedQuads.size(), 0);
+        const std::size_t cells = std::size_t(m_cols) * m_rows;
+        // Weighted red and blue (balanced), their weight; green's ratio, its weight.
+        std::vector<double> sums(cells * 5, 0.0);
+        std::vector<int> clippedQuads(cells, 0), fullQuads(cells, 0);
         bool anyClipped = false;
         for (int y = 0; y < planes.height; ++y) {
             for (int x = 0; x < planes.width; ++x) {
                 float rgb[3];
+                bool clipped[3];
                 int clippedCount;
-                quad(x, y, rgb, &clippedCount, nullptr);
+                quad(x, y, rgb, &clippedCount, clipped);
                 anyClipped = anyClipped || clippedCount > 0;
                 const std::size_t cellIndex = std::size_t(y / Cell) * m_cols + x / Cell;
                 if (clippedCount) ++clippedQuads[cellIndex];
                 if (clippedCount == 3) ++fullQuads[cellIndex];
                 const float peak = std::max(rgb[0], std::max(rgb[1], rgb[2]));
-                // Bright, unclipped quads (the same object just below the
-                // clip level, such as skin around a blown forehead) carry
-                // the colour of the highlights.
-                if (clippedCount || peak < planes.clip * 0.5f) continue;
-                double *cell = &sums[(std::size_t(y / Cell) * m_cols + x / Cell) * 4];
-                for (int c = 0; c < 3; ++c) cell[c] += rgb[c];
-                cell[3] += 1;
+                if (clippedCount > 1 || (clippedCount == 1 && !clipped[1]) || peak < planes.clip * 0.5f) continue;
+                const double red = rgb[0] * m_balance[0], blue = rgb[2] * m_balance[2];
+                if (!(red > 0) || !(blue > 0)) continue;
+                double *cell = &sums[cellIndex * 5];
+                // The nearer to the clip level, the likelier the same surface
+                // as the blown part, and not a door in the lit wall.
+                const double t = std::min(1.0, (peak / planes.clip - 0.5) / 0.47);
+                const double weight = clippedCount ? 16.0 : 0.05 + t * t * t;
+                const double level = weight * 2 / (red + blue);
+                cell[0] += level * red;
+                cell[1] += level * blue;
+                cell[2] += weight;
+                if (!clippedCount) {
+                    cell[3] += weight * std::max(0.85, std::min(1.15, 2 * rgb[1] * m_balance[1] / (red + blue)));
+                    cell[4] += weight;
+                }
             }
         }
         m_active = anyClipped;
         if (!m_active) return;
-        m_means.assign(std::size_t(m_cols) * m_rows * 3, 0.0f);
-        std::vector<bool> known(std::size_t(m_cols) * m_rows, false);
+        std::vector<float> redBlue(cells * 2, 0.0f);
+        m_green.assign(cells, 1.0f);
+        std::vector<bool> known(cells, false), greenKnown(cells, false);
         bool anyKnown = false;
-        for (std::size_t i = 0; i < known.size(); ++i) {
-            if (sums[i * 4 + 3] >= 4) {
-                for (int c = 0; c < 3; ++c) m_means[i * 3 + c] = float(sums[i * 4 + c] / sums[i * 4 + 3]);
+        for (std::size_t i = 0; i < cells; ++i) {
+            if (sums[i * 5 + 2] >= 1) {
+                for (int c = 0; c < 2; ++c) redBlue[i * 2 + c] = float(sums[i * 5 + c] / sums[i * 5 + 2]);
                 known[i] = anyKnown = true;
+            }
+            if (sums[i * 5 + 4] >= 1) {
+                m_green[i] = float(sums[i * 5 + 3] / sums[i * 5 + 4]);
+                greenKnown[i] = true;
             }
         }
         if (!anyKnown) {
             m_active = false;
             return;
         }
-        // Fill cells without data from their neighbours, remembering how far
-        // each is from real samples.
-        m_distance.assign(known.size(), 0);
-        std::vector<bool> filled = known;
-        for (int iteration = 0; iteration < m_cols + m_rows; ++iteration) {
-            bool changed = false;
-            std::vector<bool> next = filled;
-            for (int r = 0; r < m_rows; ++r) {
-                for (int c = 0; c < m_cols; ++c) {
-                    const std::size_t i = std::size_t(r) * m_cols + c;
-                    if (filled[i]) continue;
-                    float sum[3] = {0, 0, 0};
-                    int count = 0;
-                    for (int dr = -1; dr <= 1; ++dr) {
-                        for (int dc = -1; dc <= 1; ++dc) {
-                            const int rr = r + dr, cc = c + dc;
-                            if (rr < 0 || cc < 0 || rr >= m_rows || cc >= m_cols) continue;
-                            const std::size_t j = std::size_t(rr) * m_cols + cc;
-                            if (!filled[j]) continue;
-                            for (int k = 0; k < 3; ++k) sum[k] += m_means[j * 3 + k];
-                            ++count;
-                        }
-                    }
-                    if (!count) continue;
-                    for (int k = 0; k < 3; ++k) m_means[i * 3 + k] = sum[k] / count;
-                    m_distance[i] = iteration + 1;
-                    next[i] = changed = true;
-                }
+        const std::vector<int> distance = diffuse(&redBlue, 2, known);
+        const std::vector<int> greenDistance = diffuse(&m_green, 1, greenKnown);
+        // Where good measurements are around, their smooth mean instead,
+        // each by its weight: next to a blown wall the few quads of a door
+        // frame say nothing, and the colour may not change in patches.
+        // First from far around, then from close by where that is well
+        // measured: a small object (yellow, in front of a grey wall) keeps
+        // its own colour.
+        for (const Reach &reach : {Reach{3.0, 0.0f, 20.0f}, Reach{0.6, 200.0f, 600.0f}}) {
+            std::vector<float> smooth[5];
+            for (int k = 0; k < 5; ++k) {
+                smooth[k].resize(cells);
+                for (std::size_t i = 0; i < cells; ++i) smooth[k][i] = float(sums[i * 5 + k]);
+                smooth[k] = gaussianBlur(smooth[k], m_cols, m_rows, reach.sigma);
             }
-            filled.swap(next);
-            if (!changed) break;
+            auto share = [&](float weight) {
+                return std::max(0.0f, std::min(1.0f, (weight - reach.none) / (reach.full - reach.none)));
+            };
+            for (std::size_t i = 0; i < cells; ++i) {
+                const float t = share(smooth[2][i]), g = share(smooth[4][i]);
+                if (t > 0)
+                    for (int c = 0; c < 2; ++c)
+                        redBlue[i * 2 + c] += t * (smooth[c][i] / smooth[2][i] - redBlue[i * 2 + c]);
+                if (g > 0) m_green[i] += g * (smooth[3][i] / smooth[4][i] - m_green[i]);
+            }
         }
+        m_means.assign(cells * 3, 0.0f);
         // Trust per cell: near real colour samples, and not where most of
         // the highlight is saturated in every channel (a blown sky or lamp
         // has no colour to recover; mixing rebuilt and white quads there
-        // only produces speckle).
-        m_trust.assign(known.size(), 0.0f);
-        for (std::size_t i = 0; i < known.size(); ++i) {
-            const float near = std::max(0.0f, std::min(1.0f, (4.0f - m_distance[i]) / 3.0f));
+        // only produces speckle). With only blue left the light is warm, a
+        // lamp's, which colours all it falls on alike: samples from further
+        // away still fit.
+        m_greenTrust.assign(cells, 0.0f);
+        m_trust.assign(cells, 0.0f);
+        m_warmTrust.assign(cells, 0.0f);
+        for (std::size_t i = 0; i < cells; ++i) {
+            // Green's ratio fades to 1 (red and blue's mean) with distance.
+            // Not all of it: a light green ring around a lamp is seen
+            // sooner than a trace of magenta.
+            const float greenNear = greenKnown[i] ? 1.0f
+                    : std::max(0.0f, std::min(1.0f, (24.0f - greenDistance[i]) / 12.0f));
+            m_green[i] = 1.0f + (m_green[i] - 1.0f) * 0.7f * greenNear;
+            m_greenTrust[i] = greenNear;
+            const float red = redBlue[i * 2], blue = redBlue[i * 2 + 1];
+            m_means[i * 3] = red / m_balance[0];
+            m_means[i * 3 + 1] = m_green[i] * 0.5f * (red + blue) / m_balance[1];
+            m_means[i * 3 + 2] = blue / m_balance[2];
             const float full = clippedQuads[i] ? float(fullQuads[i]) / clippedQuads[i] : 0.0f;
-            m_trust[i] = near * std::max(0.0f, std::min(1.0f, (0.3f - full) / 0.2f));
+            const float colour = std::max(0.0f, std::min(1.0f, (0.3f - full) / 0.2f));
+            m_trust[i] = colour * std::max(0.0f, std::min(1.0f, (4.0f - distance[i]) / 3.0f));
+            m_warmTrust[i] = colour * std::max(0.0f, std::min(1.0f, (16.0f - distance[i]) / 8.0f));
         }
     }
+
+    // What green is of the mean of white balanced red and blue around here.
+    float greenRatio(int x, int y) const { return m_active ? sample(m_green, 1, x, y, 0) : 1.0f; }
+
+    // How well that is known (0..1).
+    float greenTrust(int x, int y) const { return m_active ? sample(m_greenTrust, 1, x, y, 0) : 0.0f; }
 
     // For a quad with sensor-clipped channels, writes rebuilt phase values
     // to `rebuilt` and returns how much to trust them (0 when nothing is
     // clipped, everything is clipped, or no real colour sample is near).
-    float reconstruct(int x, int y, const float *values, float *rebuilt, bool *anyClipped) const
+    float reconstruct(int x, int y, const float *values, float *rebuilt, bool *anyClipped, bool *onlyGreen) const
     {
         // Defined on every path: callers blend with trust 0 too.
         for (int p = 0; p < 4; ++p) rebuilt[p] = values[p];
@@ -2923,12 +3132,13 @@ public:
         bool clipped[3];
         quad(x, y, rgb, &clippedCount, clipped);
         *anyClipped = clippedCount > 0;
+        *onlyGreen = clippedCount == 1 && clipped[1];
         // Only with a single surviving channel: two survivors already fix the
         // colour well (the brightness lift handles it), and borrowing the
         // colour of a differently tinted neighbour (blue sky around a white
         // cloud) would only tint it.
         if (!m_active || clippedCount != 2) return 0.0f;
-        const float trust = sample(m_trust, 1, x, y, 0);
+        const float trust = sample(clipped[0] && clipped[1] ? m_warmTrust : m_trust, 1, x, y, 0);
         if (trust <= 0) return 0.0f;
         // Least noisy surviving channel: green, then the brighter of red/blue.
         const int reference = !clipped[1] ? 1 : (!clipped[0] && (clipped[2] || rgb[0] >= rgb[2]) ? 0 : 2);
@@ -2945,8 +3155,17 @@ public:
             const float estimate = rgb[reference] * mean[c] / mean[reference];
             // A clipped channel is truly at least what was recorded; an
             // estimate below that means the nearby colour does not fit here.
-            consistency = std::min(consistency, std::max(0.0f, std::min(1.0f, (estimate / rgb[c] - 0.9f) / 0.2f)));
+            consistency = std::min(consistency, std::max(0.0f, std::min(1.0f, (estimate / rgb[c] - 0.8f) / 0.15f)));
             channel[c] = std::max(rgb[c], estimate);
+        }
+        if (reference == 2) {
+            // Only blue left, and less of it than the colour around explains:
+            // something more strongly coloured (yellow, on a grey wall). What
+            // was recorded is then the least colour it has, not an unknown
+            // one. Green follows from red and blue.
+            consistency = 1.0f;
+            channel[1] = std::max(channel[1], greenRatio(x, y) * 0.5f
+                    * (channel[0] * m_balance[0] + channel[2] * m_balance[2]) / m_balance[1]);
         }
         for (int p = 0; p < 4; ++p) {
             const int c = m_channel[p];
@@ -2957,6 +3176,44 @@ public:
 
 private:
     static const int Cell = 32;
+    // A smooth mean: how far it reaches (cells), and the weight per cell (of
+    // 1024 quads) up to which it is not used and from which it is used alone.
+    struct Reach { double sigma; float none, full; };
+
+    // Fills cells without data from their neighbours; returns how far each
+    // is from a known one.
+    std::vector<int> diffuse(std::vector<float> *grid, int stride, const std::vector<bool> &known) const
+    {
+        std::vector<int> distance(known.size(), m_cols + m_rows);
+        for (std::size_t i = 0; i < known.size(); ++i) if (known[i]) distance[i] = 0;
+        std::vector<bool> filled = known;
+        for (int iteration = 0; iteration < m_cols + m_rows; ++iteration) {
+            bool changed = false;
+            std::vector<bool> next = filled;
+            for (int r = 0; r < m_rows; ++r) {
+                for (int c = 0; c < m_cols; ++c) {
+                    const std::size_t i = std::size_t(r) * m_cols + c;
+                    if (filled[i]) continue;
+                    float sum[2] = {0, 0};
+                    int count = 0;
+                    for (int rr = std::max(0, r - 1); rr <= std::min(m_rows - 1, r + 1); ++rr)
+                        for (int cc = std::max(0, c - 1); cc <= std::min(m_cols - 1, c + 1); ++cc) {
+                            const std::size_t j = std::size_t(rr) * m_cols + cc;
+                            if (!filled[j]) continue;
+                            for (int k = 0; k < stride; ++k) sum[k] += (*grid)[j * stride + k];
+                            ++count;
+                        }
+                    if (!count) continue;
+                    for (int k = 0; k < stride; ++k) (*grid)[i * stride + k] = sum[k] / count;
+                    distance[i] = iteration + 1;
+                    next[i] = changed = true;
+                }
+            }
+            filled.swap(next);
+            if (!changed) break;
+        }
+        return distance;
+    }
 
     void quad(int x, int y, float *rgb, int *clippedCount, bool *clippedOut) const
     {
@@ -3001,11 +3258,11 @@ private:
     const Planes &m_planes;
     float m_threshold;
     int m_channel[4];
+    float m_balance[3] = {1, 1, 1};
     int m_cols = 1, m_rows = 1;
     bool m_active = false;
     std::vector<float> m_means;
-    std::vector<int> m_distance;
-    std::vector<float> m_trust;
+    std::vector<float> m_green, m_greenTrust, m_trust, m_warmTrust;
 };
 
 double percentile(std::vector<float> values, double fraction)
@@ -3170,6 +3427,19 @@ static float boostShare(const float rgb[3])
     const float strength = std::max(rgb[0], std::max(rgb[1], rgb[2])) - std::min(rgb[0], std::min(rgb[1], rgb[2]));
     const float t = std::min(1.0f, std::max(0.0f, strength / 0.6f));
     return 1.6f - 1.2f * t * t * (3 - 2 * t);
+}
+
+// Strong bright colours (softHeadroom): where the limit sets in on the
+// linear colour, and on the display colour after contrast and saturation.
+constexpr float HeadroomKnee = 0.8f;
+constexpr float BoostKnee = 0.9f;
+
+// Brightening for detail (clarity, sharpening) that leaves the strongest
+// channel some room: added in full, it would clip and shift the hue.
+static float withinHeadroom(const float rgb[3], float delta)
+{
+    return delta <= 0 ? delta
+                      : std::min(delta, 0.75f * std::max(0.0f, 1.0f - std::max(rgb[0], std::max(rgb[1], rgb[2]))));
 }
 
 // Clarity: local contrast at a medium scale (5 px) in the mid-tones of the
@@ -3449,7 +3719,7 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
     }
     for (double &g : gains) g /= minGain;
     const float clip = merged.clip;
-    const HighlightRatios ratios(merged, options.cfa);
+    const HighlightRatios ratios(merged, options.cfa, gains);
     const bool shading = options.shading && options.shading->valid();
     std::vector<float> mosaic(std::size_t(width) * height);
     // How much of each quad's colour is guessed (0 measured, 1 unknown).
@@ -3459,8 +3729,8 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
             const std::size_t i = std::size_t(y) * merged.width + x;
             float values[4], rebuilt[4];
             for (int p = 0; p < 4; ++p) values[p] = merged.phase[p][i];
-            bool clipped = false;
-            const float trust = ratios.reconstruct(x, y, values, rebuilt, &clipped);
+            bool clipped = false, onlyGreen = false;
+            const float trust = ratios.reconstruct(x, y, values, rebuilt, &clipped, &onlyGreen);
             // After white balance a clipped channel is estimated as the mean
             // of the surviving colour channels (at least what was recorded):
             // near-grey highlights such as clouds stay neutral instead of
@@ -3494,10 +3764,12 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
                 ++survivors;
             }
             lift = survivors ? lift / survivors : maximum;
+            // Green alone: as it is to red and blue on this surface.
+            if (onlyGreen) lift *= ratios.greenRatio(x, y);
             if (clipped) {
                 // One clipped channel: the survivors' mean is a fair estimate.
                 // One survivor: as good as the rebuild. None: no colour.
-                guess[i] = survivors >= 2 ? 0.25f : survivors == 1 ? 1.0f - trust : 1.0f;
+                guess[i] = onlyGreen ? 0.25f * (1.0f - ratios.greenTrust(x, y)) : survivors >= 2 ? 0.25f : survivors == 1 ? 1.0f - trust : 1.0f;
             }
             for (int p = 0; p < 4; ++p) {
                 const int mx = 2 * x + (p & 1), my = 2 * y + (p >> 1);
@@ -3878,9 +4150,13 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
             lin[k] = target + (p[k] * scale - target) * chroma;
             maximum = std::max(maximum, lin[k]);
         }
-        // Desaturate towards the luma instead of clipping a channel.
-        if (maximum > 1.0f && maximum > target) {
-            const float t = std::max(0.0f, (1.0f - target) / (maximum - target));
+        // Desaturate towards the luma instead of clipping a channel, from
+        // HeadroomKnee on.
+        if (target >= 1.0f) {
+            if (maximum > 1.0f) for (float &v : lin) v = target;
+        } else if (maximum > target + HeadroomKnee * (1.0f - target)) {
+            const float share = (maximum - target) / (1.0f - target);
+            const float t = softHeadroom(share, HeadroomKnee) / share;
             for (float &v : lin) v = target + (v - target) * t;
         }
         for (int k = 0; k < 3; ++k) g[k] = c.toGamma(lin[k]);
@@ -3953,17 +4229,21 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
                             * (1.0f - skinWeight(faceZones, x, y, g, SkinElsewhere) * 2.0f / 3.0f);
             // The boost stops where a channel would leave the range: a
             // colour that is already strong (LED light, a painted sign)
-            // keeps its hue and gradation instead of clipping flat.
+            // keeps its hue and gradation instead of clipping flat. At the
+            // top that holds for the colour itself too, which contrast and
+            // the white point may have moved up against the limit.
             float amount = pixelSaturation * chromaScale;
             const float plain = std::min(1.0f, pixelSaturation) * chromaScale;
-            if (amount > plain) {
-                float room = amount;
-                for (int k = 0; k < 3; ++k) {
-                    const float d = g[k] - l;
-                    if (d > 1e-6f) room = std::min(room, (1.0f - lc) / d);
-                    else if (d < -1e-6f) room = std::min(room, lc / -d);
+            const float lowest = std::min(g[0], std::min(g[1], g[2])) - l;
+            const float highest = std::max(g[0], std::max(g[1], g[2])) - l;
+            if (amount > plain && lowest < -1e-6f) amount = std::max(plain, std::min(amount, lc / -lowest));
+            if (highest > 1e-6f) {
+                if (lc >= 1.0f) {
+                    amount = 0;
+                } else if (amount * highest > BoostKnee * (1.0f - lc)) {
+                    const float room = (1.0f - lc) / highest;
+                    amount = room * softHeadroom(amount / room, BoostKnee);
                 }
-                amount = std::max(plain, room);
             }
             for (int k = 0; k < 3; ++k)
                 p[k] = std::max(0.0f, std::min(1.0f, lc + amount * (g[k] - l)));
@@ -3985,6 +4265,7 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
         const float amount = float(options.clarity
                                    * std::max(0.3, std::min(1.0, 1.0 - std::max(0.0, options.relativeNoise) / 0.05)));
         applyClarity(fused, width, height, amount, [&](std::size_t i, float delta) {
+            delta = withinHeadroom(&rgb[i * 3], delta);
             for (int k = 0; k < 3; ++k) rgb[i * 3 + k] = std::max(0.0f, std::min(1.0f, rgb[i * 3 + k] + delta));
         });
     }
@@ -3995,18 +4276,27 @@ RgbImage finish(const Planes &merged, const FinishOptions &options, FinishStats 
     const double noise = std::max(0.0, options.relativeNoise);
     const float amount = float(std::max(0.0, options.sharpening) * std::max(0.2, std::min(0.6, 0.6 - 2.0 * noise)));
     const float coring = float(0.004 + 0.12 * noise);
+    // More where the lens is soft; none of that from 5 % noise at mid grey.
+    const float lensAmount = options.lensSharpness && options.lensSharpness->valid() && amount > 0
+            ? float(std::min(1.0, options.sharpening) * std::max(0.0, 1.0 - noise / 0.05)) : 0.0f;
     std::vector<float> blurred = amount > 0 ? gaussianBlur(fused, width, height, 1.0) : std::vector<float>();
     output.rgb.resize(pixels * 3);
     parallelFor(0, height, [&](int y) {
+        const double sensorY = (originY + y * pixelStep) / (sensorHeight - 1);
+        float amountHere = amount;
         for (int x = 0; x < width; ++x) {
             const std::size_t i = std::size_t(y) * width + x;
+            if (lensAmount > 0 && x % 16 == 0)
+                amountHere = amount + lensAmount
+                        * options.lensSharpness->at((originX + (x + 8) * pixelStep) / (sensorWidth - 1), sensorY);
             float delta = 0;
             if (amount > 0) {
                 const float d = fused[i] - blurred[i];
                 const float magnitude = std::max(0.0f, std::abs(d) - coring);
                 // Lifted shadows are mostly noise: sharpen them less.
                 const float shadow = std::max(0.15f, std::min(1.0f, (fused[i] - 0.08f) / 0.25f));
-                delta = amount * shadow * std::max(-0.08f, std::min(0.08f, d < 0 ? -magnitude : magnitude));
+                delta = withinHeadroom(&rgb[i * 3], amountHere * shadow
+                                       * std::max(-0.08f, std::min(0.08f, d < 0 ? -magnitude : magnitude)));
             }
             for (int k = 0; k < 3; ++k) {
                 const float v = rgb[i * 3 + k] + delta;

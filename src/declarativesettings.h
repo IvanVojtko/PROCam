@@ -14,6 +14,8 @@
 #include <QUrl>
 #include <MDConfItem>
 
+#include "capturenames.h"
+
 QT_BEGIN_NAMESPACE
 class QQmlEngine;
 class QJSEngine;
@@ -72,7 +74,10 @@ public:
     Q_INVOKABLE QString photoCapturePath(const QString &extension);
     Q_INVOKABLE QString videoCapturePath(const QString &extension);
 
+    // The video in its folder; empty when it could not be moved there (it is
+    // kept, and moved at the next start).
     Q_INVOKABLE QUrl completeCapture(const QUrl &file);
+    Q_INVOKABLE bool recordingExists(const QUrl &file) const;
     Q_INVOKABLE void completePhoto(const QUrl &file);
 
 signals:
@@ -91,7 +96,6 @@ private:
     void fixupPermissions(const QString &targetPath);
     bool verifyWritable(const QString &path);
     void verifyCapturePrefix();
-    QString capturePath(const QString &format);
     bool customDirectoryUsable(const QString &path);
     qint64 maxFileSizeIn(const QString &directory) const;
 
@@ -107,6 +111,7 @@ private:
     bool m_customPhotoDirectoryAvailable;
     bool m_customVideoDirectoryAvailable;
     QDateTime m_prefixDate;
+    CaptureNames m_captureNames;
 
     StoragePathStatus m_storagePathStatus;
     qint64 m_storageMaxFileSize;

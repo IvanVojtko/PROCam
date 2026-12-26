@@ -62,6 +62,11 @@ struct RenderSettings {
     // Frames that shook during their exposure (gyro_blur_px in the frames'
     // metadata) count less in the merge and are not the reference.
     bool shakeWeights = true;
+    // Extra sharpening where the lens is soft (lens_sharpness_*.json).
+    bool lensSharpness = true;
+    // The camera's calibrated noise (noise_profile_*.json) instead of the
+    // one measured in the reference frame; false only to compare.
+    bool noiseCalibration = true;
     bool exposureCorrection = true;
     bool castCorrection = true;
 };

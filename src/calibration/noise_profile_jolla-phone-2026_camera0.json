@@ -1,0 +1,35 @@
+{
+  "width": 4096,
+  "height": 3072,
+  "scale_per_iso": 3.123e-07,
+  "offset": [
+    1.897e-07,
+    3.949e-10,
+    1.977e-13
+  ],
+  "max_effective_iso": 12440.0,
+  "modes": [
+    {
+      "gain": 2.0,
+      "min_iso": 0.0,
+      "max_iso": 205.0,
+      "min_ms": 0.0,
+      "max_ms": 340.0
+    },
+    {
+      "gain": 1.0,
+      "min_iso": 205.0,
+      "max_iso": 1000000000.0,
+      "min_ms": 0.0,
+      "max_ms": 340.0
+    },
+    {
+      "gain": 2.0,
+      "min_iso": 0.0,
+      "max_iso": 1000000000.0,
+      "min_ms": 600.0,
+      "max_ms": 1000000000.0
+    }
+  ],
+  "bursts": 243
+}

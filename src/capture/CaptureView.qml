@@ -1255,6 +1255,22 @@ FocusScope {
         event: "video_record_stop"
     }
 
+    // A finished recording goes from the hidden folder to the videos.
+    function _completeRecording(url, mimeType) {
+        var finalUrl = Settings.completeCapture(url)
+        if (finalUrl != "") {
+            captureView.recordingStopped(finalUrl, mimeType)
+        } else if (!Settings.recordingExists(url)) {
+            camera2CaptureErrorNotification.publishMessage(
+                        qsTrId("procam-video-recording-failed"))
+        } else {
+            extensions.logCaptureEvent("recording not moved into place " + url)
+            //% "Could not move the video to its folder; ProCam will try again when it next starts"
+            camera2CaptureErrorNotification.publishMessage(
+                        qsTrId("procam-video-move-failed"))
+        }
+    }
+
     onRecordingStopped: {
         if (captureModel) {
             captureModel.appendCapture(url, mimeType)
@@ -1279,10 +1295,7 @@ FocusScope {
                 }
                 return
             }
-            var finalUrl = Settings.completeCapture(captureView._localFileUrl(path))
-            if (finalUrl != "") {
-                captureView.recordingStopped(finalUrl, "video/mp4")
-            }
+            captureView._completeRecording(captureView._localFileUrl(path), "video/mp4")
         }
     }
 
@@ -1465,6 +1478,20 @@ FocusScope {
             }
         }
 
+        // Whether a burst failed because the camera could not take it: then
+        // bursts are switched off for that camera, so that the next photo
+        // works. A full card, a folder that can't be written or a command
+        // that was refused says nothing about the camera.
+        function _burstCameraFailure(error) {
+            return ["Camera2 warm RAW bracket failed",
+                    "Camera2 RAW bracket timed out",
+                    "Camera2 preview stopped during capture",
+                    "Warm JPEG timed out", // the watchdog, whatever was captured
+                    "Could not start RAW bracket burst"].some(function(cause) {
+                        return error.indexOf(cause) === 0
+                    })
+        }
+
         function _failCamera2ImageCapture(error) {
             captureView._endFlashTorchBurst()
             captureView._releaseDocumentFocus()
@@ -1475,7 +1502,7 @@ FocusScope {
                 displayError = qsTrId("procam-camera2-preview-stopped-during-capture")
             }
             if (captureView._camera2BurstPlan && !captureView._camera2BracketMerging
-                    && error.indexOf("cancelled") < 0
+                    && _burstCameraFailure(error)
                     && captureView._burstFailedCameras.indexOf("|" + cameraId + "|") < 0) {
                 captureView._burstFailedCameras += "|" + cameraId + "|"
                 error += ". HDR is off for this camera until ProCam restarts; take the photo again"
@@ -1947,10 +1974,7 @@ FocusScope {
             if (videoRecorder.recorderState == CameraRecorder.StoppedState) {
                 videoRecorder.recorderStateChanged.disconnect(_finishRecording)
                 extensions.disableNotifications(captureView, false)
-                var finalUrl = Settings.completeCapture(videoRecorder.outputLocation)
-                if (finalUrl != "") {
-                    captureView.recordingStopped(finalUrl, videoRecorder.mediaContainer)
-                }
+                captureView._completeRecording(videoRecorder.outputLocation, videoRecorder.mediaContainer)
                 recordStopEvent.play()
             }
         }
@@ -2246,6 +2270,13 @@ FocusScope {
         onRawImageCaptureFailed: {
             captureView._clearWarmRawBracketRenderQueue()
             camera._failCamera2ImageCapture(error)
+        }
+
+        onRawExportFailed: {
+            console.warn("RAW/DNG file not saved:", error)
+            //% "Could not save the RAW or DNG file; the photo is not affected"
+            camera2CaptureErrorNotification.publishMessage(
+                        qsTrId("procam-raw-export-failed"))
         }
 
         onBurstRendered: {

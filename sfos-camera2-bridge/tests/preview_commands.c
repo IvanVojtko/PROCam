@@ -6,6 +6,80 @@
 #include <stdio.h>
 #include "../android/preview_commands.h"
 #include "../android/raw_meter.h"
+#include "../android/focus_check.h"
+
+// A textured scene (columns of random grey) photographed with the lens at
+// each position: contrast of the finest detail falls off as a bell curve
+// around the tile's best position, coarse detail stays.
+static void focus_check_scene(uint8_t *data, int width, int height, float position,
+                              float left_best, float right_best, bool texture) {
+    unsigned seed = 1;
+    for (int y = 0; y < height; ++y) {
+        float slow = 0;
+        for (int x = 0; x < width; ++x) {
+            const float best = left_best + (right_best - left_best) * (float)x / (float)width;
+            const float off = position - best;
+            seed = seed * 1103515245u + 12345u;
+            if (x % 32 == 0) slow = (float)((seed >> 16) & 127) - 64.0f;
+            // Two colour filter cells dark, two bright: 0.25 cycles per cell.
+            const float detail = ((x / 2) % 4 < 2 ? 40.0f : -40.0f) * exp2f(-0.8f * off * off);
+            const float noise = (float)((seed >> 20) & 7) - 3.5f;
+            const int value = 64 + (int)(300.0f + (texture ? slow + detail : 0.0f) + noise);
+            data[2 * (y * width + x)] = (uint8_t)(value & 255);
+            data[2 * (y * width + x) + 1] = (uint8_t)(value >> 8);
+        }
+    }
+}
+
+static struct focus_check_result focus_check_case(float current, float left, float right, bool texture) {
+    enum { W = 1024, H = 768 };
+    static uint8_t data[W * H * 2];
+    static struct focus_check_frame frames[6];
+    static const float offsets[] = { 0.6f, 0.3f, 0, -0.3f, -0.6f, -0.9f };
+    for (int k = 0; k < 6; ++k) {
+        frames[k].distance = current + offsets[k];
+        focus_check_scene(data, W, H, frames[k].distance, left, right, texture);
+        // A sky without detail for the noise.
+        for (int y = 0; y < H / 4; ++y)
+            for (int x = 0; x < W; ++x) {
+                const int value = 564 + (x * 7 + y * 13) % 8;
+                data[2 * (y * W + x)] = (uint8_t)(value & 255);
+                data[2 * (y * W + x) + 1] = (uint8_t)(value >> 8);
+            }
+        assert(focus_check_measure(data, sizeof(data), W, H, 2 * W, false, 64, 1023, &frames[k]) == 0);
+    }
+    return focus_check_decide(frames, 6, current);
+}
+
+static void focus_check_tests(void) {
+    struct focus_check_result r = focus_check_case(1.8f, 1.3f, 1.3f, true);
+    assert(r.valid && fabsf(r.distance - 1.3f) < 0.05f && r.gain > 0.1f);
+    r = focus_check_case(1.4f, 1.4f, 1.4f, true);
+    assert(r.valid && fabsf(r.distance - 1.4f) < 0.05f && r.gain < 0.01f);
+    r = focus_check_case(1.1f, 1.4f, 1.4f, true); // stopped too far
+    assert(r.valid && fabsf(r.distance - 1.4f) < 0.05f);
+    r = focus_check_case(1.7f, 0.8f, 1.6f, true); // a tilted lens: near the middle's best
+    assert(r.valid && fabsf(r.centre - 1.2f) < 0.1f && fabsf(r.distance - r.centre) <= 0.201f);
+    r = focus_check_case(1.5f, 3.0f, 3.0f, true); // nearer than what was tried
+    assert(!r.valid);
+    r = focus_check_case(1.5f, 1.3f, 1.3f, false);
+    assert(!r.valid);
+    static uint8_t small[64];
+    struct focus_check_frame frame;
+    assert(focus_check_measure(small, sizeof(small), 8, 4, 16, false, 64, 1023, &frame) == -1);
+
+    struct preview_command command;
+    assert(preview_parse_focus_check_command("focus-check", &command) &&
+           command.type == PREVIEW_COMMAND_FOCUS_CHECK && command.focus_check_around < 0);
+    assert(preview_parse_focus_check_command("focus-check 4 1.9", &command) &&
+           command.focus_check_settle == 4 && fabsf(command.focus_check_around - 1.9f) < 1e-5f);
+    assert(preview_parse_focus_check_command("focus-check-clear", &command) &&
+           command.type == PREVIEW_COMMAND_FOCUS_CHECK_CLEAR);
+    assert(!preview_parse_focus_check_command("focus-check 9", &command));
+    assert(!preview_parse_focus_check_command("focus-check x", &command));
+    assert(!preview_parse_focus_check_command("focus-checks", &command));
+    assert(!preview_parse_focus_check_command("focus-hold", &command));
+}
 
 // A RAW16 frame of `level` (share of the range above black) with the top
 // `bright_rows` rows at `bright`.
@@ -68,6 +142,7 @@ static void record_invalid(const char *text) {
     assert(command.type == PREVIEW_COMMAND_RECORD_INVALID);
 }
 int main(void) {
+    focus_check_tests();
     assert(preview_parse_record_command("record-start 90 /home/u/Videos/My clip.mp4\r", &command));
     assert(command.type == PREVIEW_COMMAND_RECORD_START);
     assert(command.orientation == 90);
@@ -169,6 +244,22 @@ int main(void) {
     assert(preview_parse_capture_command(longest, &command));
     assert(command.type == PREVIEW_COMMAND_CAPTURE_RAW_BRACKET && command.bracket_count == 16);
     assert(!strcmp(command.bracket_paths[15], "/tmp/f15.raw"));
+    // File names with spaces and other scripts travel as %XX.
+    assert(preview_parse_capture_command("capture-jpeg /p/Street%20Photos/l%C3%A9to.jpg", &command));
+    assert(command.type == PREVIEW_COMMAND_CAPTURE_JPEG && !strcmp(command.path, "/p/Street Photos/l\xc3\xa9to.jpg"));
+    char encoded[64];
+    assert(preview_encode_path(command.path, encoded, sizeof(encoded)));
+    assert(!strcmp(encoded, "/p/Street%20Photos/l%C3%A9to.jpg"));
+    assert(preview_encode_path("/a 100%.jpg", encoded, sizeof(encoded)) && !strcmp(encoded, "/a%20100%25.jpg"));
+    assert(!preview_encode_path("/a b", encoded, 6) && preview_encode_path("/a b", encoded, 7));
+    char decoded[4];
+    assert(preview_decode_path("%61bc", decoded, sizeof(decoded)) && !strcmp(decoded, "abc"));
+    assert(!preview_decode_path("abcd", decoded, sizeof(decoded)));
+    invalid("capture-jpeg /p/Street Photos/a.jpg");
+    invalid("capture-jpeg /a%2");
+    invalid("capture-jpeg /a%zz");
+    invalid("capture-jpeg /a%00b");
+    invalid("capture-raw-burst 2 100 1000 /a /b /%61 /d"); // the same file twice
     invalid("capture-raw-burst");
     invalid("capture-raw-burst 1 100 1000 a b");
     invalid("capture-raw-burst 17 100 1000 a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H");
@@ -185,7 +276,7 @@ int main(void) {
     invalid("capture-raw-suffix a b");
     invalid("capture-jpeg-suffix a");
     invalid("capture-jpeg a extra");
-    char oversized[9000];memset(oversized,'x',sizeof(oversized));
+    static char oversized[sizeof(((struct preview_command_buffer *)0)->data) + 1000];memset(oversized,'x',sizeof(oversized));
     memcpy(oversized,"capture-raw ",12);oversized[sizeof(oversized)-1]=0;
     invalid(oversized);
     assert(!preview_parse_capture_command("zoom 2", &command));

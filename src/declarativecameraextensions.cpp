@@ -1244,7 +1244,7 @@ static QString saveDamagedRawFrame(const QString &metadataPath, const QString &p
     QFile::remove(raw);
     const bool ok = error.isEmpty() && QFile::copy(source, raw)
             && writeMetadataWithRawPath(metadataPath, metadata, raw, &error)
-            && ExifUtils::enrichSidecar(metadata, QJsonObject{{QStringLiteral("raw_damage"), reason}}, &error);
+            && ExifUtils::annotateSidecar(metadata, QJsonObject{{QStringLiteral("raw_damage"), reason}}, &error);
     if (!ok) {
         QFile::remove(raw);
         QFile::remove(metadata);
@@ -4211,11 +4211,13 @@ bool DeclarativeCameraExtensions::copyJsonSidecar(const QString &sourcePath,
 }
 
 bool DeclarativeCameraExtensions::writeDngSidecar(const QString &metadataPath,
-                                                  const QString &targetPath)
+                                                  const QString &targetPath,
+                                                  QString *error)
 {
-    QString error;
-    if (!writeTiffDng(metadataPath, targetPath, &error)) {
-        m_rawCaptureErrors = error;
+    // Staged like the photo: a DNG that fails half way leaves nothing behind.
+    const QString staged = PhotoStage::stagedPath(targetPath);
+    if (!writeTiffDng(metadataPath, staged, error) || !PhotoStage::publish(staged, targetPath, error)) {
+        QFile::remove(staged);
         return false;
     }
     return true;
@@ -4507,7 +4509,7 @@ bool DeclarativeCameraExtensions::renderRawImageEnhanced(const RawPipeline::Rend
                             m_rawCaptureColorTint);
     QJsonObject context;
     context.insert(QStringLiteral("raw_pipeline"), info);
-    if (!ExifUtils::enrichSidecar(metadataPath, context, &error)) {
+    if (!ExifUtils::annotateSidecar(metadataPath, context, &error)) {
         m_rawCaptureErrors = error;
         return false;
     }
@@ -4672,6 +4674,10 @@ bool DeclarativeCameraExtensions::renderRawImageWithFastJpegConverter(const RawP
     return true;
 }
 
+// The frame's sidecar gets the capture snapshot (false when that fails: the
+// photo needs it), and the RAW/DNG files chosen in the settings are saved.
+// Those are extras: when one can't be saved the user is told and the photo
+// goes on.
 bool DeclarativeCameraExtensions::preserveRawCaptureFiles()
 {
     QString metadataError;
@@ -4704,51 +4710,41 @@ bool DeclarativeCameraExtensions::preserveRawCaptureFiles()
             && (!processedFrame || (yuvFrame && m_bracketBurst && m_keepBurstFrames));
     const bool saveDng = (m_rawCaptureSaveFormat == QLatin1String("dng")
             || m_rawCaptureSaveFormat == QLatin1String("both")) && !processedFrame;
-    if (!saveRaw16 && !saveDng) {
+    if ((!saveRaw16 && !saveDng) || m_rawCaptureArchivePrefix.isEmpty())
         return true;
-    }
-    if (m_rawCaptureArchivePrefix.isEmpty()) {
-        return true;
-    }
 
     const QFileInfo archiveInfo(m_rawCaptureArchivePrefix);
     QDir().mkpath(archiveInfo.absolutePath());
 
+    const QString metadataSource = m_rawCapturePrefix + QLatin1String(".json");
+    QStringList failures;
     if (saveRaw16) {
-        QString metadataError;
-        const QString rawSource = rawPathFromMetadata(
-                    m_rawCapturePrefix + QLatin1String(".json"), &metadataError);
+        QString rawError;
+        const QString rawSource = rawPathFromMetadata(metadataSource, &rawError);
         const QString rawDestination = m_rawCaptureArchivePrefix
                 + (yuvFrame ? QLatin1String(".yuv")
                    : rawSource.endsWith(QLatin1String(".raw10"))
                    ? QLatin1String(".raw10") : QLatin1String(".raw16"));
-        if (!metadataError.isEmpty()) {
-            m_rawCaptureErrors = metadataError;
-            return false;
-        } else if (QFileInfo(rawSource).absoluteFilePath() !=
+        if (rawError.isEmpty() && QFileInfo(rawSource).absoluteFilePath() !=
                 QFileInfo(rawDestination).absoluteFilePath()) {
             QFile::remove(rawDestination);
-            if (!QFile::copy(rawSource, rawDestination)) {
-                m_rawCaptureErrors = QStringLiteral("Could not preserve RAW file: %1").arg(rawDestination);
-                return false;
-            }
+            if (!QFile::copy(rawSource, rawDestination))
+                rawError = QStringLiteral("Could not preserve RAW file: %1").arg(rawDestination);
         }
-
-        const QString metadataSource = m_rawCapturePrefix + QLatin1String(".json");
-        const QString metadataDestination = m_rawCaptureArchivePrefix + QLatin1String(".json");
-        if (metadataError.isEmpty() &&
-                !writeMetadataWithRawPath(metadataSource, metadataDestination,
-                                      rawDestination, &metadataError)) {
-            m_rawCaptureErrors = metadataError;
-            return false;
-        }
+        if (rawError.isEmpty())
+            writeMetadataWithRawPath(metadataSource, m_rawCaptureArchivePrefix + QLatin1String(".json"),
+                                     rawDestination, &rawError);
+        if (!rawError.isEmpty()) failures.append(rawError);
     }
     if (saveDng) {
-        const QString dngPath = m_rawCaptureArchivePrefix + QLatin1String(".dng");
-        if (!writeDngSidecar(m_rawCapturePrefix + QLatin1String(".json"),
-                             dngPath)) {
-            return false;
-        }
+        QString dngError;
+        if (!writeDngSidecar(metadataSource, m_rawCaptureArchivePrefix + QLatin1String(".dng"), &dngError))
+            failures.append(dngError);
+    }
+    if (!failures.isEmpty()) {
+        const QString error = failures.join(QStringLiteral("; "));
+        appendRawCaptureLog(QStringLiteral("raw-export failed %1: %2").arg(m_rawCaptureArchivePrefix, error));
+        emit rawExportFailed(error);
     }
     return true;
 }
@@ -4781,7 +4777,7 @@ bool DeclarativeCameraExtensions::stageRawBracketFrame()
     QJsonObject context;
     context.insert(QStringLiteral("bracket_rotation"), m_rawCaptureRotationDegrees);
     context.insert(QStringLiteral("bracket_mirror"), m_rawCaptureMirror);
-    if (!ExifUtils::enrichSidecar(metadata, context, &error)) {
+    if (!ExifUtils::annotateSidecar(metadata, context, &error)) {
         clearRawImageCapture();
         m_rawBracketDirectory.reset();
         emit rawImageCaptureFailed(error);

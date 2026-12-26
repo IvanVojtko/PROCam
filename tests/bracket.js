@@ -182,6 +182,8 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
 {
   const preview=read('sfos-camera2-bridge/android/preview.c'), settings=read('src/settings.qml');
   assert.equal(preview.split('preview_lock_focus(\n').length - 1, 3);
+  // The focus check's position, when there is one, comes before the lock.
+  assert.equal(preview.split('!focus_checked && preview_lock_focus(\n').length - 1, 3);
   const lock=preview.slice(preview.indexOf('static bool preview_lock_focus('), preview.indexOf('static void preview_unlock_focus('));
   assert(lock.includes('context->focus_mode == SFOS_CAMERA2_FOCUS_AUTO') && lock.includes('preview_focus_once(context, session, preview_request);'));
   assert(lock.indexOf('context->focus_x >= 0.0f') < lock.indexOf('preview_focus_once('), 'a tap keeps its own focus');
@@ -233,8 +235,10 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
     assert(extensions.includes('meteredExposure / rawExposure, night);'));
     const pipelineMath = read('src/rawpipelinemath.cpp');
     assert(pipelineMath.includes('scene->rawPeak = scaledRawLevel(peak, ratio);'));
-    assert(read('camera.qml').includes('rawMetering: Settings.global.rawMetering && hdrCapture && rawCaptureFormat === "raw16"'));
+    assert(read('camera.qml').includes('rawMetering: Settings.global.rawMetering && hdrCapture && rawCaptureFormat === "raw16"\n                     && !videoMode\n'));
     assert(settings.includes('property bool rawMetering: true'));
+    assert(read('camera.qml').includes('focusCheck: Settings.global.focusCheck && rawCaptureFormat === "raw16"\n                    && !videoMode\n'));
+    assert(settings.includes('property bool focusCheck: true'));
     // Night mode meters too (the brightest 1% keeps lit walls unclipped).
     assert(!read('camera.qml').includes('&& !videoMode && !Settings.nightMode'));
     assert(preview.includes('info.insert(QStringLiteral("rawBright"), m_rawMeter.bright);'));
@@ -242,6 +246,8 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
     assert(pipelineMath.includes('scene->rawBright = scaledRawLevel(bright, ratio);'));
     // A torch changes the light: the measurement is dropped.
     assert(preview.includes('m_rawMeterStale = m_rawMeterRequestMs >= 0;'));
+    // It is repeated every few seconds and once the phone has come to rest.
+    assert(preview.includes('PreviewAnalysis::lightReadingHolds(nowMs, m_rawMeter.atMs, m_gyroMeter.stillMs(), RawMeterRefreshMs)'));
   }
   // The gyroscope's readings reach every burst with their time stamps, and
   // the frames get their shake written into their metadata for the merge.
@@ -280,11 +286,47 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
     const extensions = read('src/declarativecameraextensions.cpp');
     assert(!extensions.includes('::cropDocument('));
     // The only moves of a photo into place that are not through publishPhoto
-    // are its own and those of the photo details (JSON).
+    // are its own and those of the photo details (JSON) and the DNG.
     const moves = extensions.split('PhotoStage::publish(').slice(1);
-    assert(moves.filter(move => !move.startsWith('jsonSidecarPath(staged)')).length === 1);
+    assert(moves.filter(move => !move.startsWith('jsonSidecarPath(staged)')
+                                && !move.startsWith('staged, targetPath, error)')).length === 1);
     assert(extensions.includes('    return PhotoStage::publish(staged, target, error);'));
     assert(extensions.split('!publishPhoto(staged, ').length - 1 === 3);
+  }
+  // A burst the camera could not take switches bursts off for it; a full
+  // card, a folder that can't be written or a refused command does not.
+  {
+    const f = {}; vm.createContext(f);
+    vm.runInContext(source.match(/        function _burstCameraFailure\(error\) \{[\s\S]*?\n        \}/)[0], f);
+    const preview = read('src/camera2preview.cpp');
+    for (const error of ['Camera2 warm RAW bracket failed', 'Camera2 RAW bracket timed out (',
+                         'Camera2 preview stopped during capture']) {
+      assert(preview.includes('QStringLiteral("' + error), error);
+      assert(f._burstCameraFailure(error));
+    }
+    for (const error of ["Could not write the camera's frames to storage", 'Cannot write to folder ',
+                         'The folder name is too long: ', 'Camera2 rejected capture command (code ']) {
+      assert(preview.includes('QStringLiteral("' + error), error);
+      assert(!f._burstCameraFailure(error));
+    }
+    assert(!f._burstCameraFailure('RAW bracket cancelled: camera changed'));
+    assert(!f._burstCameraFailure('Could not retain RAW bracket frame'));
+    assert(source.includes('&& _burstCameraFailure(error)'));
+  }
+  // The RAW/DNG file kept beside a photo is an extra: failing to write it is
+  // reported and the photo goes on.
+  {
+    const extensions = read('src/declarativecameraextensions.cpp');
+    const preserve = extensions.slice(extensions.indexOf('bool DeclarativeCameraExtensions::preserveRawCaptureFiles()'),
+                                      extensions.indexOf('bool DeclarativeCameraExtensions::stageRawBracketFrame()'));
+    assert(preserve.split('return false;').length - 1 === 1); // the capture snapshot only
+    assert(preserve.indexOf('return false;') < preserve.indexOf('const bool saveRaw16'));
+    assert(preserve.includes('emit rawExportFailed(error);'));
+    assert(source.includes('onRawExportFailed: {'));
+    // The staged frames keep the location the snapshot gave them.
+    const stage = extensions.slice(extensions.indexOf('bool DeclarativeCameraExtensions::stageRawBracketFrame()'),
+                                   extensions.indexOf('void DeclarativeCameraExtensions::removeWarmRawFrame()'));
+    assert(stage.includes('ExifUtils::annotateSidecar(metadata, context, &error)') && !stage.includes('enrichSidecar'));
   }
   // A flash photo is a burst under the flash lit as a torch: lit at the
   // press, the burst planned once the exposure has settled, out when the
@@ -315,7 +357,8 @@ assert(read('src/camera2preview.cpp').includes('frames received)'));
   // "Full" viewfinder: the photo takes the viewfinder's own shape.
   assert(source.includes('metadata.photo_aspect = camera2Viewfinder && camera2Viewfinder.capturedAspect'));
   assert(read('src/camera2preview.cpp').includes('PhotoAspect::fromSize(width(), height())'));
-  // The top-bar chip goes Full -> 4:3 -> 16:9 for photos.
+  // The top-bar chip goes Full ("20:9") -> 4:3 -> 16:9 for photos.
+  assert(overlay.includes('captureView.camera2Viewfinder.fullAspectName'));
   assert(overlay.includes('Settings.mode.aspectRatio = CameraConfigs.AspectRatio_4_3\n                        Settings.global.viewfinderFill = false'));
   // Photo mode uses the photo aspect; video recorded from the viewfinder is 16:9.
   assert(read('camera.qml').includes('photoAspect: videoMode ? "16:9" : Settings.photoAspect'));

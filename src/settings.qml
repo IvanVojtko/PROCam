@@ -163,6 +163,10 @@ SettingsBase {
         // rawMetering). No switch in the interface; off with
         // dconf write /apps/procam/rawMetering false
         property bool rawMetering: true
+        // Far scenes: autofocus's lens position is checked on RAW frames
+        // while framing (Camera2Preview.focusCheck). No switch in the
+        // interface; off with dconf write /apps/procam/focusCheck false
+        property bool focusCheck: true
         // Burst frames that shook while they were exposed (by the
         // gyroscope) count less in the merge. No switch in the interface;
         // off with dconf write /apps/procam/shakeWeights false

@@ -203,9 +203,36 @@ void steadyAlignment(Alignment *alignment, const std::vector<float> &greenVarian
 constexpr float SteadyBoost = 8.0f;
 std::vector<float> steadyStrength(const std::vector<AlignmentSupport> &support);
 
-NoiseModel estimateNoise(const Planes &planes);
+// `level`: the signal (geometric mean) of the blocks the estimate rests on,
+// -1 without any. Away from it the model is extrapolated.
+NoiseModel estimateNoise(const Planes &planes, double *level = nullptr);
 // Accepts 2 (shared) or 8 (per phase) values; returns false if unusable.
 bool noiseFromProfile(const std::vector<double> &profile, NoiseModel *model);
+
+// A camera's noise by ISO and exposure time, from pairs of frames
+// (tools/calibration/generate_noise_profile.py). estimateNoise() sees one
+// frame and takes fine texture for noise: 1.3 to 9 times the variance in a
+// tenth of the photos, those with foliage, gravel or fabric all over.
+struct NoiseCalibration {
+    int width = 0, height = 0; // of the RAW frames it was made from
+    // With e = min(gain * ISO, maxIso): variance(x) = scalePerIso * e * x
+    // + offset[0] + offset[1] * e + offset[2] * e^2.
+    double scalePerIso = 0, maxIso = 0;
+    std::array<double, 3> offset{{0, 0, 0}};
+    // The sensor's modes: the first one that covers the frame counts.
+    struct Mode {
+        double gain = 1, minIso = 0, maxIso = 0, minMs = 0, maxMs = 0;
+    };
+    std::vector<Mode> modes;
+
+    bool valid() const;
+    // False for a frame outside every mode.
+    bool model(double iso, double exposureMs, NoiseModel *noise) const;
+};
+// Whether the calibration can hold for a frame that measured `measured` at
+// `level` (estimateNoise): texture makes the measurement far too high, but
+// hardly anything makes it too low.
+bool noiseCalibrationFits(const NoiseModel &calibrated, const NoiseModel &measured, double level);
 
 struct MergeOptions {
     // c in Hasinoff eq. 6. Larger merges more (less robust to motion).
@@ -339,8 +366,9 @@ void restoreFineGrain(Planes *denoised, const Planes &before, const std::array<d
 
 // Multi-frame super-resolution of green at the full mosaic resolution
 // (Wronski et al. 2019, simplified): every green sample of every frame is
-// placed at its sub-pixel aligned position on the reference grid and spread
-// over its 3x3 neighbours, weighted by distance and by how well that frame
+// placed at its sub-pixel aligned position on the reference grid, and its
+// difference from the merge at that position spread over its 3x3 neighbours
+// (and added to the demosaicked merge), weighted by distance and by how well that frame
 // agrees with `guide` (the robust merge) locally, so moving objects do not
 // ghost. Clipped samples are skipped. Planes units; NaN where nothing landed.
 // With `region`, only that crop is produced, on a grid `scale` times finer
@@ -381,6 +409,27 @@ struct ShadingGrid {
 // sensor frame. The tone mapping keeps the largest in a natural brightness
 // range: not blown by the shadow lift, not left dark against a bright sky.
 using FaceRects = std::vector<std::array<float, 4>>;
+
+// Extra final sharpening over the sensor frame, for a lens that is softer
+// away from its best part (lens_sharpness_*.json); bilinear, rows from the top.
+struct SharpnessGrid {
+    int rows = 0, cols = 0;
+    std::vector<float> extra;
+    bool valid() const;
+    float at(double x, double y) const; // x, y in [0, 1]
+};
+
+// How far a colour's strongest channel may reach above its brightness, as a
+// share of the room there is up to white: unchanged up to `knee`, then ever
+// less, never quite 1. A blue sky keeps its shades up to white this way,
+// where a hard limit made its blue channel one flat 255.
+inline float softHeadroom(float share, float knee)
+{
+    // Real skies and lamps ask for 2 to 4 times the room: the curve has to
+    // still rise there (an exponential one is flat by then).
+    const float over = std::max(0.0f, share - knee) / (1.0f - knee);
+    return share <= knee ? share : knee + (1.0f - knee) * over / (1.0f + over);
+}
 
 struct FinishOptions {
     int cfa = 0;
@@ -430,6 +479,8 @@ struct FinishOptions {
     ZoomRegion zoom;
     const Raisr::Filters *upscaleFilters = nullptr;
     double sharpening = 1.0;
+    // Added to the sharpening where the lens is soft, less with noise.
+    const SharpnessGrid *lensSharpness = nullptr;
     double chromaDenoise = 1.0;
     // Boost of medium colours; weak ones get more of it, strong ones and
     // skin less. Below 1 it applies evenly.
@@ -656,10 +707,19 @@ constexpr double NightBrightTarget = 0.85;
 constexpr double NightDarkBudgetFactor = 3.0;
 constexpr double NightHandheldSeconds = 2.0;
 constexpr int NightMinLongFrames = 8;
+// RAW frames in normal photos, held by hand: no longer than this while the
+// gain stays at or below HandheldGainIso, however steady the viewfinder
+// looks. 16 of 56 real photos took 40-67 ms at ISO 200-800, where the hand
+// blurred each frame by 2 pixels (gyroscope); merging removes the noise of a
+// higher gain, not the blur within a frame. In dimmer light the gain stays
+// at HandheldGainIso and the frames get longer, up to the blur budget.
+constexpr double HandheldFrameSeconds = 1.0 / 30;
+constexpr double HandheldGainIso = 1600.0;
 // With motion known, each frame is as long as keeps the blur within about
 // 1.5 pixels (2.5 in night mode, which has strong denoising): longer when
 // the phone is held still, shorter when it moves, instead of the fixed
-// ISO-based steps. A bright or clipped face gets highlight headroom.
+// ISO-based steps (HandheldFrameSeconds limits it for RAW frames by day). A
+// bright or clipped face gets highlight headroom.
 BurstPlan planBurst(int64_t meteredExposureNs, int meteredIso, double clippedFraction,
                     int64_t minExposureNs, int64_t maxExposureNs, int minIso, int maxIso,
                     int maxFrames, bool equalExposure = false, bool night = false,
