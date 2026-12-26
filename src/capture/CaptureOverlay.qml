@@ -118,6 +118,8 @@ SettingsOverlay {
             capture_orientation: captureView._camera2CaptureRotation(),
             zoom_ratio: currentZoom,
             save_location: Settings.global.saveLocationInfo,
+            minimal_exif: Settings.global.minimalExif,
+            minimal_exif_date: Settings.global.minimalExifDate,
             requested_settings: {}
         }
         var settings = ["rawCaptureSize", "rawCaptureSpeedMode", "rawCaptureFocusMode",

@@ -207,7 +207,9 @@ public:
                                      int jpegQuality, qreal targetGain);
     // A finished JPEG photo becomes <base>.heic (HeicEncode) in the
     // background; heicConverted() follows, also on failure (JPEG kept).
-    Q_INVOKABLE void convertToHeic(const QString &path, int jpegQuality);
+    // needsDate: the JPEG must have its EXIF capture date (all but minimal
+    // EXIF without the date).
+    Q_INVOKABLE void convertToHeic(const QString &path, int jpegQuality, bool needsDate);
     // A document photo: the photo about to be taken to path is of the
     // document at corners (normalised on the photo as saved, [x0, y0, ...
     // x3, y3] clockwise from the top-left, as

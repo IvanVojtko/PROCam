@@ -553,7 +553,8 @@ FocusScope {
         if (mimeType === "image/jpeg" && extensions.finishDocument(path))
             return
         if (Settings.global.photoFormat === "heic" && mimeType === "image/jpeg") {
-            extensions.convertToHeic(imageUrl, Settings.mode.rawCaptureJpegQuality)
+            extensions.convertToHeic(imageUrl, Settings.mode.rawCaptureJpegQuality,
+                                     !Settings.global.minimalExif || Settings.global.minimalExifDate)
             return
         }
         _addPhoto(imageUrl, mimeType)

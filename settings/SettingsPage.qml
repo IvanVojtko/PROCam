@@ -275,6 +275,29 @@ ApplicationSettings {
         onClicked: Settings.global.savePhotoInfo = !checked
     }
 
+    IconTextSwitch {
+        automaticCheck: false
+        //% "Minimal EXIF"
+        text: qsTrId("procam-settings-minimal-exif")
+        //% "Save only the orientation in each photo's EXIF, without the camera model, exposure, lens and ProCam's capture details. Save location still decides about GPS coordinates. DNG files keep their full EXIF."
+        description: qsTrId("procam-settings-minimal-exif-description")
+        enabled: AccessPolicy.cameraEnabled
+        checked: Settings.global.minimalExif
+        onClicked: Settings.global.minimalExif = !checked
+    }
+
+    IconTextSwitch {
+        automaticCheck: false
+        //% "Keep capture date"
+        text: qsTrId("procam-settings-minimal-exif-date")
+        //% "Also save when the photo was taken, so galleries sort it by that instead of by the file's date."
+        description: qsTrId("procam-settings-minimal-exif-date-description")
+        visible: Settings.global.minimalExif
+        enabled: AccessPolicy.cameraEnabled
+        checked: Settings.global.minimalExifDate
+        onClicked: Settings.global.minimalExifDate = !checked
+    }
+
     ComboBox {
         //% "RAW capture files"
         label: qsTrId("procam-settings-raw-capture-files")

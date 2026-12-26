@@ -204,6 +204,11 @@ SettingsBase {
         // this it is removed once the photo is finished. RAW + JSON files
         // keep theirs (CameraExtensions.removePhotoInfo).
         property bool savePhotoInfo: true
+        // EXIF in photos with only their orientation (and with
+        // minimalExifDate the capture date); saveLocationInfo still decides
+        // about GPS. DNG files keep the full EXIF.
+        property bool minimalExif: false
+        property bool minimalExifDate: true
         // Lets tools/device-smoke-test.sh press the shutter over D-Bus
         // (com.procam.camera.ui.capture). Off unless the script runs.
         property bool smokeTestCapture: false

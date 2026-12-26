@@ -74,7 +74,7 @@ static bool fileContains(const QString &path, const QByteArray &block)
     return file.open(QIODevice::ReadOnly) && file.readAll().indexOf(block) >= 0;
 }
 
-bool convertJpeg(const QString &jpegPath, const QString &helperPath, int quality,
+bool convertJpeg(const QString &jpegPath, const QString &helperPath, int quality, bool needsDate,
                  QString *heicPath, QString *error)
 {
     QImageReader reader(jpegPath);
@@ -91,10 +91,12 @@ bool convertJpeg(const QString &jpegPath, const QString &helperPath, int quality
         *error = QStringLiteral("Image too small for HEIC");
         return false;
     }
-    // No HEIC without the JPEG's EXIF: capture date, location, camera.
-    const QByteArray exif = ExifUtils::heicExif(jpegPath, image.size());
+    // No HEIC without the JPEG's EXIF: capture date, location, camera; with
+    // minimal EXIF, what the setting keeps.
+    const QByteArray exif = ExifUtils::heicExif(jpegPath, image.size(), needsDate);
     if (exif.isEmpty()) {
-        *error = QStringLiteral("No EXIF capture date in %1").arg(jpegPath);
+        *error = needsDate ? QStringLiteral("No EXIF capture date in %1").arg(jpegPath)
+                           : QStringLiteral("No EXIF in %1").arg(jpegPath);
         return false;
     }
 
