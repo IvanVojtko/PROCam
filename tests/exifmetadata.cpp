@@ -8,6 +8,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <libexif/exif-data.h>
+#include <libexif/exif-loader.h>
 #include <libexif/exif-utils.h>
 #include <memory>
 
@@ -126,6 +127,26 @@ static Exif exifBlock(const QByteArray &block)
 {
     return Exif(exif_data_new_from_data(reinterpret_cast<const unsigned char *>(block.constData()), block.size()),
                 exif_data_unref);
+}
+// The EXIF as written: libexif's own loading adds the tags the standard
+// calls mandatory.
+static Exif writtenBlock(const unsigned char *bytes, unsigned int size)
+{
+    Exif data(exif_data_new(), exif_data_unref);
+    exif_data_unset_option(data.get(), EXIF_DATA_OPTION_FOLLOW_SPECIFICATION);
+    exif_data_load_data(data.get(), bytes, size);
+    return data;
+}
+static Exif writtenExif(const QString &path)
+{
+    ExifLoader *loader = exif_loader_new();
+    exif_loader_write_file(loader, QFile::encodeName(path).constData());
+    const unsigned char *bytes = nullptr;
+    unsigned int size = 0;
+    exif_loader_get_buf(loader, &bytes, &size);
+    Exif data = writtenBlock(bytes, size);
+    exif_loader_unref(loader);
+    return data;
 }
 class MetadataTest : public QObject {
     Q_OBJECT
@@ -254,6 +275,39 @@ private slots:
         QVERIFY(readExif(undated).get() != nullptr);
         QVERIFY(ExifUtils::heicExif(undated, QSize(4, 6)).isEmpty());
     }
+    void minimalExif()
+    {
+        QTemporaryDir dir; QString error;
+        QJsonObject metadata = portraitWithLocation();
+        metadata["minimal_exif"] = true;
+        metadata["minimal_exif_date"] = true;
+        const QString dated = dir.filePath("dated.jpg");
+        QVERIFY2(writePhoto(dated, metadata, &error), qPrintable(error));
+        auto exif = writtenExif(dated); QVERIFY(exif.get() != nullptr);
+        QCOMPARE(exif->ifd[EXIF_IFD_0]->count, 1u);
+        QCOMPARE(integer(exif.get(), EXIF_IFD_0, 0x0112), 6);
+        QCOMPARE(exif->ifd[EXIF_IFD_EXIF]->count, 2u); // ExifVersion and DateTimeOriginal
+        QCOMPARE(ascii(exif.get(), EXIF_IFD_EXIF, 0x9003), QByteArray("2026:11:05 20:36:05"));
+        QCOMPARE(ascii(exif.get(), EXIF_IFD_GPS, 1), QByteArray("N"));
+        QCOMPARE(exif->ifd[EXIF_IFD_1]->count + exif->ifd[EXIF_IFD_INTEROPERABILITY]->count, 0u);
+        // Its HEIC's is upright, with nothing added.
+        const QByteArray block = ExifUtils::heicExif(dated, QSize(6, 4));
+        auto heic = writtenBlock(reinterpret_cast<const unsigned char *>(block.constData()), block.size());
+        QCOMPARE(heic->ifd[EXIF_IFD_0]->count, 1u);
+        QCOMPARE(integer(heic.get(), EXIF_IFD_0, 0x0112), 1);
+        QCOMPARE(heic->ifd[EXIF_IFD_EXIF]->count, 2u);
+        // Without the date and the location: the orientation alone.
+        metadata["minimal_exif_date"] = false;
+        metadata["save_location"] = false;
+        const QString undated = dir.filePath("undated.jpg");
+        QVERIFY2(writePhoto(undated, metadata, &error), qPrintable(error));
+        exif = writtenExif(undated); QVERIFY(exif.get() != nullptr);
+        QCOMPARE(exif->ifd[EXIF_IFD_0]->count, 1u);
+        for (int directory = EXIF_IFD_1; directory < EXIF_IFD_COUNT; ++directory)
+            QCOMPARE(exif->ifd[directory]->count, 0u);
+        QVERIFY(ExifUtils::heicExif(undated, QSize(6, 4)).isEmpty());
+        QVERIFY(!ExifUtils::heicExif(undated, QSize(6, 4), false).isEmpty());
+    }
     void rationals()
     {
         QTemporaryDir dir; QString error;
@@ -293,7 +347,7 @@ private slots:
         script.close();
         QVERIFY(script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
         QString heicPath;
-        QCOMPARE(HeicEncode::convertJpeg(path, script.fileName(), 90, &heicPath, &error), converts);
+        QCOMPARE(HeicEncode::convertJpeg(path, script.fileName(), 90, true, &heicPath, &error), converts);
         const QString heic = dir.filePath("ProCam_1.heic");
         // The JPEG goes only when the HEIC is complete.
         QCOMPARE(QFile::exists(path), !converts);
@@ -317,7 +371,7 @@ private slots:
         const QString path = dir.filePath("undated.jpg");
         QVERIFY2(writePhoto(path, {{"iso", 100}}, &error), qPrintable(error));
         QString heicPath;
-        QVERIFY(!HeicEncode::convertJpeg(path, QStringLiteral("/bin/false"), 90, &heicPath, &error));
+        QVERIFY(!HeicEncode::convertJpeg(path, QStringLiteral("/bin/false"), 90, true, &heicPath, &error));
         QVERIFY(error.contains("capture date"));
         QVERIFY(QFile::exists(path));
     }

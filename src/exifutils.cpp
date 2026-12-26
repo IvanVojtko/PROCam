@@ -12,6 +12,7 @@
 #include <QStringList>
 #include <QVector>
 #include <libexif/exif-data.h>
+#include <libexif/exif-loader.h>
 #include <libexif/exif-utils.h>
 #include <algorithm>
 #include <cmath>
@@ -247,6 +248,40 @@ void cleanOriginal(ExifData *data)
     clearDirectory(data, EXIF_IFD_GPS);
     dropThumbnailAndMakerNote(data);
 }
+// Minimal EXIF (the setting) starts from the original's orientation alone.
+void keepOrientationOnly(ExifData *data)
+{
+    for (int directory = EXIF_IFD_1; directory < EXIF_IFD_COUNT; ++directory) clearDirectory(data, ExifIfd(directory));
+    ExifContent *image = data->ifd[EXIF_IFD_0];
+    for (unsigned int i = image->count; i-- > 0;)
+        if (image->entries[i]->tag != EXIF_TAG_ORIENTATION) exif_content_remove_entry(image, image->entries[i]);
+}
+// What minimal EXIF writes: the orientation, the capture date when asked
+// for, and the location, which Save location decides about.
+bool minimalField(const Field &field, bool dated)
+{
+    if (field.directory == EXIF_IFD_GPS) return true;
+    if (field.directory == EXIF_IFD_0) return field.tag == 0x0112;
+    return dated && field.directory == EXIF_IFD_EXIF && (field.tag == 0x9003 || field.tag == 0x9000);
+}
+// The file's EXIF as written. libexif's own loading adds the tags the
+// standard calls mandatory, which minimal EXIF leaves out.
+ExifData *exifAsWritten(const QString &path)
+{
+    ExifLoader *loader = exif_loader_new();
+    if (!loader) return nullptr;
+    exif_loader_write_file(loader, QFile::encodeName(path).constData());
+    const unsigned char *bytes = nullptr;
+    unsigned int size = 0;
+    exif_loader_get_buf(loader, &bytes, &size);
+    ExifData *data = bytes && size ? exif_data_new() : nullptr;
+    if (data) {
+        exif_data_unset_option(data, EXIF_DATA_OPTION_FOLLOW_SPECIFICATION);
+        exif_data_load_data(data, bytes, size);
+    }
+    exif_loader_unref(loader);
+    return data;
+}
 QByteArray serialized(ExifData *data)
 {
     unsigned char *bytes = nullptr;
@@ -453,23 +488,27 @@ QByteArray originalJpegExif(const QString &path)
     exif_data_unref(data);
     return result;
 }
-QByteArray heicExif(const QString &jpegPath, const QSize &size)
+QByteArray heicExif(const QString &jpegPath, const QSize &size, bool needsDate)
 {
-    ExifData *data = exif_data_new_from_file(QFile::encodeName(jpegPath).constData());
+    ExifData *data = exifAsWritten(jpegPath);
     if (!data) return {};
     QByteArray result;
-    if (exif_content_get_entry(data->ifd[EXIF_IFD_EXIF], EXIF_TAG_DATE_TIME_ORIGINAL)) {
+    if (!needsDate || exif_content_get_entry(data->ifd[EXIF_IFD_EXIF], EXIF_TAG_DATE_TIME_ORIGINAL)) {
         // GPS stays: ProCam's JPEG has it only when location saving is on.
         dropThumbnailAndMakerNote(data);
         // The HEIC's pixels are upright (HEIF would keep a rotation in its
         // irot box) and can be a row or column smaller than the JPEG's.
+        // Sizes and colour space only where the JPEG has them: minimal
+        // EXIF has neither.
         const double width = size.width(), height = size.height();
         put(data, {EXIF_IFD_0, 0x0112, EXIF_FORMAT_SHORT, {1}, {}});
-        put(data, {EXIF_IFD_0, 0x0100, EXIF_FORMAT_LONG, {width}, {}});
-        put(data, {EXIF_IFD_0, 0x0101, EXIF_FORMAT_LONG, {height}, {}});
-        put(data, {EXIF_IFD_EXIF, 0xa002, EXIF_FORMAT_LONG, {width}, {}});
-        put(data, {EXIF_IFD_EXIF, 0xa003, EXIF_FORMAT_LONG, {height}, {}});
-        put(data, {EXIF_IFD_EXIF, 0xa001, EXIF_FORMAT_SHORT, {1}, {}}); // sRGB, as the encoder tags it
+        const Fields upright = {{EXIF_IFD_0, 0x0100, EXIF_FORMAT_LONG, {width}, {}},
+                                {EXIF_IFD_0, 0x0101, EXIF_FORMAT_LONG, {height}, {}},
+                                {EXIF_IFD_EXIF, 0xa002, EXIF_FORMAT_LONG, {width}, {}},
+                                {EXIF_IFD_EXIF, 0xa003, EXIF_FORMAT_LONG, {height}, {}},
+                                {EXIF_IFD_EXIF, 0xa001, EXIF_FORMAT_SHORT, {1}, {}}}; // sRGB, as the encoder tags it
+        for (const Field &field : upright)
+            if (exif_content_get_entry(data->ifd[field.directory], ExifTag(field.tag))) put(data, field);
         result = serialized(data);
     }
     exif_data_unref(data);
@@ -478,7 +517,7 @@ QByteArray heicExif(const QString &jpegPath, const QSize &size)
 bool copyUprightJpegExif(const QString &sourceJpeg, const QString &targetJpeg, const QSize &size,
                          QString *error)
 {
-    const QByteArray payload = heicExif(sourceJpeg, size);
+    const QByteArray payload = heicExif(sourceJpeg, size, false);
     return payload.isEmpty() || rewriteJpeg(targetJpeg, payload, error);
 }
 int focalLength35mm(const QString &jpegPath)
@@ -504,6 +543,8 @@ bool writeJpegExifFromJsonFile(const QString &path, const QString &metadataPath,
     }
     QJsonObject metadata = document.object();
     if (!hasGps(metadata)) metadata.remove(QStringLiteral("gps"));
+    const bool minimal = metadata.value(QStringLiteral("minimal_exif")).toBool();
+    const bool dated = metadata.value(QStringLiteral("minimal_exif_date")).toBool();
     const QSize size = QImageReader(path).size();
     if (size.isValid()) {
         metadata.insert(QStringLiteral("width"), size.width());
@@ -515,10 +556,12 @@ bool writeJpegExifFromJsonFile(const QString &path, const QString &metadataPath,
                 reinterpret_cast<const unsigned char *>(original.constData()), original.size());
     if (!data) { *error = QStringLiteral("Cannot allocate EXIF data"); return false; }
     cleanOriginal(data);
+    if (minimal) keepOrientationOnly(data);
     exif_data_set_data_type(data, EXIF_DATA_TYPE_COMPRESSED);
     exif_data_unset_option(data, EXIF_DATA_OPTION_FOLLOW_SPECIFICATION);
     for (const Field &field : fieldsFor(metadata, false)) {
         if (field.tag != 0x9286) {
+            if (minimal && !minimalField(field, dated)) continue;
             if (field.tag == 0x0112 && metadata.value(QStringLiteral("preserve_original_orientation")).toBool()
                     && exif_content_get_entry(data->ifd[EXIF_IFD_0], EXIF_TAG_ORIENTATION)) continue;
             // Native JPEG EXIF is more reliable than a live-preview fallback.
@@ -529,14 +572,16 @@ bool writeJpegExifFromJsonFile(const QString &path, const QString &metadataPath,
         }
     }
     removeTag(data, EXIF_IFD_EXIF, 0x9286);
-    const int commentBudget = qMax(0, 65533 - serialized(data).size() - 64);
-    const QByteArray userComment = boundedComment(metadata, commentBudget);
-    if (userComment.isEmpty()) {
-        exif_data_unref(data);
-        *error = QStringLiteral("EXIF metadata exceeds JPEG capacity");
-        return false;
+    if (!minimal) {
+        const int commentBudget = qMax(0, 65533 - serialized(data).size() - 64);
+        const QByteArray userComment = boundedComment(metadata, commentBudget);
+        if (userComment.isEmpty()) {
+            exif_data_unref(data);
+            *error = QStringLiteral("EXIF metadata exceeds JPEG capacity");
+            return false;
+        }
+        put(data, {EXIF_IFD_EXIF, 0x9286, EXIF_FORMAT_UNDEFINED, {}, userComment});
     }
-    put(data, {EXIF_IFD_EXIF, 0x9286, EXIF_FORMAT_UNDEFINED, {}, userComment});
     const QByteArray payload = serialized(data);
     exif_data_unref(data);
     return rewriteJpeg(path, payload, error);

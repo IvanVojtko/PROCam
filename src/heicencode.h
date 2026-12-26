@@ -23,9 +23,9 @@ int qualityForJpegQuality(int jpegQuality);
 
 // Encodes jpegPath to <base>.heic with upright pixels and the JPEG's EXIF
 // (see ExifUtils::heicExif), then removes the JPEG. On failure, including a
-// JPEG without EXIF capture date or a HEIC without the EXIF, the JPEG stays
-// and error says why.
-bool convertJpeg(const QString &jpegPath, const QString &helperPath, int quality,
+// JPEG without EXIF (or with needsDate without EXIF capture date) or a HEIC
+// without the EXIF, the JPEG stays and error says why.
+bool convertJpeg(const QString &jpegPath, const QString &helperPath, int quality, bool needsDate,
                  QString *heicPath, QString *error);
 
 }

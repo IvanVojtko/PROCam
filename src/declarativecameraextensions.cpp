@@ -3231,7 +3231,7 @@ void DeclarativeCameraExtensions::removePhotoInfo(const QString &path)
     QFile::remove(jsonSidecarPath(photoPath));
 }
 
-void DeclarativeCameraExtensions::convertToHeic(const QString &path, int jpegQuality)
+void DeclarativeCameraExtensions::convertToHeic(const QString &path, int jpegQuality, bool needsDate)
 {
     const QUrl url(path);
     const QString jpegPath = url.isLocalFile() ? url.toLocalFile() : path;
@@ -3249,12 +3249,12 @@ void DeclarativeCameraExtensions::convertToHeic(const QString &path, int jpegQua
                             : QStringLiteral("timing heic ms=%1 %2").arg(result.value(2), result.value(0)));
         emit heicConverted(jpegPath, result.value(0), result.value(1));
     });
-    watcher->setFuture(QtConcurrent::run(&m_heicPool, [jpegPath, helper, quality]() {
+    watcher->setFuture(QtConcurrent::run(&m_heicPool, [jpegPath, helper, quality, needsDate]() {
         setpriority(PRIO_PROCESS, pid_t(syscall(SYS_gettid)), 5);
         QElapsedTimer timer;
         timer.start();
         QString heicPath, error;
-        if (!HeicEncode::convertJpeg(jpegPath, helper, quality, &heicPath, &error))
+        if (!HeicEncode::convertJpeg(jpegPath, helper, quality, needsDate, &heicPath, &error))
             heicPath.clear();
         return QStringList{ heicPath, error, QString::number(timer.elapsed()) };
     }));
