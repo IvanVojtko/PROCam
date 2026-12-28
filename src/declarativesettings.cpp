@@ -51,9 +51,9 @@ DeclarativeSettings::DeclarativeSettings(QObject *parent)
 
     // protect against camera crashes leaving files in the hidden directory
     for (const QFileInfo &info : QDir(videoDirectory() + QLatin1String("/.recording")).entryInfoList(QDir::Files)) {
-        QString targetPath = videoDirectory() + "/" + info.fileName();
-        QFile(info.absoluteFilePath()).rename(targetPath);
-        fixupPermissions(targetPath);
+        const QString targetPath = CaptureNames::moveRecording(info.absoluteFilePath());
+        if (!targetPath.isEmpty())
+            fixupPermissions(targetPath);
     }
 }
 
@@ -277,16 +277,14 @@ QString DeclarativeSettings::photoCapturePath(const QString &extension)
 {
     verifyCapturePrefix();
 
-    QString fileFormat(photoDirectory() + QLatin1Char('/') + m_prefix + QLatin1String("%1.") + extension);
-    return capturePath(fileFormat);
+    return m_captureNames.reserve(photoDirectory(), m_prefix, extension);
 }
 
 QString DeclarativeSettings::videoCapturePath(const QString &extension)
 {
     verifyCapturePrefix();
 
-    QString fileFormat(videoDirectory() + QLatin1String("/.recording/") + m_prefix + QLatin1String("%1.") + extension);
-    return capturePath(fileFormat);
+    return m_captureNames.reserve(videoDirectory(), m_prefix, extension, QStringLiteral(".recording"));
 }
 
 void DeclarativeSettings::completePhoto(const QUrl &file)
@@ -302,26 +300,30 @@ void DeclarativeSettings::refreshMaxFileSize()
     verifyStoragePath();
 }
 
+// QtMultimedia's recorder may give back the plain path it was given.
+static QString localPath(const QUrl &file)
+{
+    return file.isLocalFile() ? file.toLocalFile() : file.path();
+}
+
+bool DeclarativeSettings::recordingExists(const QUrl &file) const
+{
+    return QFile::exists(localPath(file));
+}
+
 QUrl DeclarativeSettings::completeCapture(const QUrl &file)
 {
-    const QString recordingDir = QStringLiteral("/.recording/");
-    const QString absolutePath = file.toLocalFile();
-    const int index = absolutePath.lastIndexOf(recordingDir) + 1;
-    if (index == -1) {
-        return file;
-    }
-
-    QString targetPath = absolutePath;
-    targetPath.remove(index, recordingDir.length() - 1);
-
-    if (QFile::rename(absolutePath, targetPath)) {
-        fixupPermissions(targetPath);
-        refreshMaxFileSize();
-        return QUrl::fromLocalFile(targetPath);
-    } else {
-        QFile::remove(absolutePath);
+    const QString path = localPath(file);
+    const QString targetPath = CaptureNames::moveRecording(path);
+    if (targetPath.isEmpty()) {
+        qWarning() << "Recording could not be moved out of" << path;
         return QUrl();
     }
+    if (targetPath != path) {
+        fixupPermissions(targetPath);
+        refreshMaxFileSize();
+    }
+    return QUrl::fromLocalFile(targetPath);
 }
 
 void DeclarativeSettings::verifyCapturePrefix()
@@ -332,21 +334,5 @@ void DeclarativeSettings::verifyCapturePrefix()
         // Plain yyyyMMdd_HHmmss, which photo tools read the date from
         // (before 1.4.0-beta.7: ProCam_yyyyMMdd_HHmmss).
         m_prefix = QLocale::c().toString(currentDate, QLatin1String("yyyyMMdd_HHmmss"));
-    }
-}
-
-QString DeclarativeSettings::capturePath(const QString &format)
-{
-    QString path = format.arg(QString(""));
-    if (!QFile::exists(path)) {
-        return path;
-    }
-
-    int counter = 1;
-    for (;;) {
-        path = format.arg(QString(QStringLiteral("_%1")).arg(counter, 3, 10, QLatin1Char('0')));
-        if (!QFile::exists(path))
-            return path;
-        ++counter;
     }
 }

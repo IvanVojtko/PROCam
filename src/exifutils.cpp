@@ -72,7 +72,7 @@ QByteArray asciiJson(const QJsonObject &object)
     QByteArray result;
     for (QChar ch : json) {
         if (ch.unicode() < 128) result.append(char(ch.unicode()));
-        else result.append(QStringLiteral("\\u%1").arg(ch.unicode(), 4, 16, QLatin1Char('0')).toLatin1());
+        else result.append(QStringLiteral("\\u%1").arg(uint(ch.unicode()), 4, 16, QLatin1Char('0')).toLatin1());
     }
     return result;
 }
@@ -428,7 +428,9 @@ QJsonObject mergeCaptureMetadata(const QJsonObject &result, const QJsonObject &c
     if (hasGps(context)) merged.insert(QStringLiteral("gps"), context.value(QStringLiteral("gps")));
     return merged;
 }
-bool enrichSidecar(const QString &path, const QJsonObject &context, QString *error)
+// Rewrites the sidecar at `path` as change(its content).
+template <typename Change>
+static bool rewriteSidecar(const QString &path, const Change &change, QString *error)
 {
     QFile source(path);
     if (!source.open(QIODevice::ReadOnly)) { *error = source.errorString(); return false; }
@@ -437,12 +439,29 @@ bool enrichSidecar(const QString &path, const QJsonObject &context, QString *err
     if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
         *error = QStringLiteral("Invalid capture metadata: %1").arg(path); return false;
     }
-    const QByteArray bytes = QJsonDocument(mergeCaptureMetadata(document.object(), context)).toJson();
+    const QByteArray bytes = QJsonDocument(change(document.object())).toJson();
     QSaveFile target(path);
     if (!target.open(QIODevice::WriteOnly) || target.write(bytes) != bytes.size() || !target.commit()) {
         *error = target.errorString(); return false;
     }
     return true;
+}
+bool enrichSidecar(const QString &path, const QJsonObject &context, QString *error)
+{
+    return rewriteSidecar(path, [&context](const QJsonObject &object) {
+        return mergeCaptureMetadata(object, context);
+    }, error);
+}
+bool annotateSidecar(const QString &path, const QJsonObject &values, QString *error)
+{
+    return rewriteSidecar(path, [&values](QJsonObject object) {
+        for (auto it = values.begin(); it != values.end(); ++it) {
+            // Consent and location come from the capture snapshot alone.
+            if (it.key() != QLatin1String("save_location") && it.key() != QLatin1String("gps"))
+                object.insert(it.key(), it.value());
+        }
+        return object;
+    }, error);
 }
 QByteArray originalJpegExif(const QString &path)
 {
@@ -550,8 +569,11 @@ bool writeDngMetadata(TIFF *tiff, const QJsonObject &metadata, QString *error)
     const Fields fields = fieldsFor(rawMetadata, true);
     bool ok = true;
     for (const Field &field : fields) {
-        // Dimensions were set before writing RAW scanlines and cannot be changed now.
-        if (field.directory == EXIF_IFD_0 && field.tag != 0x0100 && field.tag != 0x0101)
+        // The dimensions and the orientation were set before the RAW scanlines
+        // were written. libtiff refuses to set them again after that, even to
+        // the same value, and the whole DNG would count as failed.
+        if (field.directory == EXIF_IFD_0 && field.tag != 0x0100 && field.tag != 0x0101
+                && field.tag != 0x0112)
             ok = setTiff(tiff, field) && ok;
     }
     ok = TIFFWriteDirectory(tiff) && ok;

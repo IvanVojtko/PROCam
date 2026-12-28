@@ -12,7 +12,13 @@ namespace ExifUtils {
 int orientation(const QJsonObject &metadata, bool dng);
 QJsonObject captureContext(const QVariantMap &values);
 QJsonObject mergeCaptureMetadata(const QJsonObject &result, const QJsonObject &context);
+// Adds the capture snapshot (setCaptureMetadata) to a frame's sidecar. The
+// snapshot decides about the location: without its consent and position the
+// sidecar ends up with neither.
 bool enrichSidecar(const QString &path, const QJsonObject &context, QString *error);
+// Adds values worked out later (rotation, render details) to a sidecar that
+// already has its snapshot; the location and its consent stay as they are.
+bool annotateSidecar(const QString &path, const QJsonObject &values, QString *error);
 QByteArray originalJpegExif(const QString &path);
 // The JPEG's EXIF for its HEIC ("Exif\0\0" and TIFF data): GPS as the JPEG
 // has it, orientation 1 and the HEIC's (upright) size. Empty when the JPEG

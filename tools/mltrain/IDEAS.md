@@ -300,6 +300,10 @@ crop sheets: `ProCam-data/models/indep/`.
   | 8 frames | 0.73 | 0.61 | 0.62 | 0.48 | 0.44 | 0.43 |
   | all rows | 0.53 | 0.57 | 0.57 | 0.39 | 0.34 | 0.33 |
 
+  - Against ProCam 1.5.1, which shipped w8r at scale 1.0 for day and night
+    (2026-12-26, same bursts): w8r ×1.0 leaves 0.516 / 0.564 / 0.594 / 0.546
+    (rows as above), so w8i40 leaves 45 / 32 / 25 / 37% less and w16i40
+    47 / 34 / 27 / 40% less.
   - `w8i40`, `w16i40`: `train.py mltrain-indep --width 8|16 --steps 40000
     --by-frames --augment 0.25 --seed 2` (177 bursts; the nine tripod bursts
     are held out). Both are best at residual scale 1.0 on every row (0.9 and

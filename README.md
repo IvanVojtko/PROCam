@@ -181,7 +181,8 @@ folders, the background job, files) and
 
 1. **Camera.** The PANORAMA tab uses the main camera at 1x, in portrait, 4:3,
    which gives the most picture above and below the horizon. HDR bursts,
-   night mode, flash, RAW files and the QR and document scanners are off:
+   night mode, flash, RAW files, the focus check on RAW frames and the QR and
+   document scanners are off:
    each photo is a single RAW frame rendered by the normal pipeline, so a
    photo is ready about 3 s after it is taken.
 2. **First photo.** The shutter only works with the phone level: roll within

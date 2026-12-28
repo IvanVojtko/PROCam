@@ -210,6 +210,70 @@ private:
     long long m_stillMs = 0;
 };
 
+// Whether a measurement of the light made at `atMs` still holds: not for long
+// (a lamp is switched on, a door opened, at the same exposure), and not from
+// before the phone was put down (a tripod, a table), as it looked elsewhere.
+// stillMs: GyroMeter::stillMs().
+inline bool lightReadingHolds(long long nowMs, long long atMs, long long stillMs, long long maxAgeMs)
+{
+    if (nowMs - atMs > maxAgeMs) return false;
+    return stillMs < 500 || atMs >= nowMs - stillMs;
+}
+
+// When the bridge should check autofocus on RAW frames (focus-check: which
+// lens position around autofocus's is sharpest), and when its answer no
+// longer holds. For far scenes in good light held still: near things move
+// in and out of focus too fast, and short of light a shaken or noisy frame
+// says little about focus.
+class FocusCheckGate {
+public:
+    enum Action { None, Check, Clear };
+
+    // motion: MotionMeter::motion(); afState, distance: autofocus's state
+    // and lens position (2: resting in focus); free: no capture, tap, face
+    // or document that needs the camera or its own focus.
+    Action update(long long nowMs, double motion, int afState, double distance,
+                  int iso, double shutterNs, bool free)
+    {
+        if (m_lastMs >= 0 && motion > 0) m_travel += motion * double(nowMs - m_lastMs) / 1000.0;
+        m_lastMs = nowMs;
+        if (afState != 2 || std::abs(distance - m_distance) > 0.05) {
+            m_distance = distance;
+            m_steadyMs = nowMs;
+        }
+        const bool steady = afState == 2 && nowMs - m_steadyMs >= 300;
+        if (m_pendingMs >= 0) {
+            if (nowMs - m_pendingMs < 4000) return None;
+            m_pendingMs = -1;
+        }
+        // Framed anew, or autofocus rests outside what was checked (the
+        // bridge's positions, 0.6 nearer to 0.9 farther, and a margin).
+        if (m_done && (m_travel > 0.25 || (steady && (distance > m_from + 0.7 || distance < m_from - 1.0)))) {
+            m_done = false;
+            return Clear;
+        }
+        if (m_done || !free || !steady || motion < 0 || motion > 0.06 || nowMs - m_requestMs < 1000
+                || !(distance > 0) || distance > 2.3 || iso <= 0 || iso > 800
+                || !(shutterNs > 0) || shutterNs > 1e9 / 60) return None;
+        m_pendingMs = m_requestMs = nowMs;
+        m_from = distance;
+        m_travel = 0;
+        return Check;
+    }
+    // The bridge's answer; again: it could not look just then.
+    void answered(bool again)
+    {
+        m_pendingMs = -1;
+        m_done = !again;
+    }
+    bool pending() const { return m_pendingMs >= 0; }
+
+private:
+    long long m_lastMs = -1, m_steadyMs = 0, m_pendingMs = -1, m_requestMs = -100000;
+    double m_travel = 0, m_distance = -1, m_from = 0;
+    bool m_done = false;
+};
+
 struct FaceExposure {
     int count = 0;
     double luma = -1.0;    // mean of the largest face's centre, 0..1

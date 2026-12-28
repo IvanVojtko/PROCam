@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ProCam Contributors
 // SPDX-License-Identifier: BSD-3-Clause
 #include "panoramastore.h"
+#include "capturenames.h"
 
 #include <QDateTime>
 #include <QDebug>
@@ -197,11 +198,13 @@ QString targetFor(const QString &session, const QString &suffix)
     QString stamp = info.fileName().mid(QString(Prefix).size(), 15);
     if (!QRegularExpression(QStringLiteral("\\A\\d{8}_\\d{6}\\z")).match(stamp).hasMatch())
         stamp = QLocale::c().toString(QDateTime::currentDateTime(), QStringLiteral("yyyyMMdd_HHmmss"));
-    const QString start = info.absolutePath() + QLatin1Char('/') + stamp;
-    const QString end = suffix + QStringLiteral(".jpg");
-    QString path = start + end;
-    for (int number = 1; QFileInfo::exists(path); ++number) path = start + QStringLiteral("_%1").arg(number) + end;
-    return path;
+    // Named as other photos are (CaptureNames), of whose files none may have
+    // the name.
+    const QString folder = info.absolutePath();
+    QString name = stamp + suffix;
+    for (int number = 1; CaptureNames::taken(folder, name); ++number)
+        name = stamp + QStringLiteral("_%1").arg(number, 3, 10, QLatin1Char('0')) + suffix;
+    return folder + QLatin1Char('/') + name + QStringLiteral(".jpg");
 }
 
 }

@@ -1,4 +1,5 @@
 #include "camera2preview.h"
+#include "bridgepath.h"
 #include "gyrotrace.h"
 #include "exifutils.h"
 #include "imageadjustments.h"
@@ -694,6 +695,11 @@ QString Camera2Preview::capturedAspect() const
     return m_photoAspect;
 }
 
+QString Camera2Preview::fullAspectName() const
+{
+    return PhotoAspect::name(width(), height());
+}
+
 qreal Camera2Preview::zoom() const
 {
     return m_zoom;
@@ -1316,7 +1322,10 @@ void Camera2Preview::updateRawMeter(qint64 nowMs)
     if (nowMs - m_rawMeterLastRequestMs < 800 || nowMs - m_exposureChangedMs < 300 || motion > 0.06) {
         return;
     }
+    // One that no longer holds stays in use until the next arrives: without
+    // any, night mode would expose for longer still.
     const bool current = m_rawMeter.valid && m_rawMeter.travel <= 0.15
+            && PreviewAnalysis::lightReadingHolds(nowMs, m_rawMeter.atMs, m_gyroMeter.stillMs(), RawMeterRefreshMs)
             && std::abs(std::log2(exposure / m_rawMeter.exposure)) <= 0.3;
     if (current || m_process->write("capture-raw-meter\n") < 0) {
         return;
@@ -1369,6 +1378,62 @@ void Camera2Preview::parseRawMeter(const QMap<QString, QString> &fields)
                                  fields.value(QStringLiteral("peak")), fields.value(QStringLiteral("bright")),
                                  fields.value(QStringLiteral("clipped")),
                                  fields.value(QStringLiteral("median")), fields.value(QStringLiteral("ms"))));
+}
+
+void Camera2Preview::setFocusCheck(bool enabled)
+{
+    if (m_focusCheck == enabled) {
+        return;
+    }
+    m_focusCheck = enabled;
+    m_focusCheckGate = PreviewAnalysis::FocusCheckGate();
+    if (!enabled && m_process && m_process->state() == QProcess::Running) {
+        m_process->write("focus-check-clear\n");
+    }
+    emit focusCheckChanged();
+}
+
+// Called for every viewfinder frame, after updateRawMeter.
+void Camera2Preview::updateFocusCheck(qint64 nowMs)
+{
+    if (!m_focusCheck || m_focusCheckFailures >= 3 || !m_process || !m_running) {
+        return;
+    }
+    const bool free = m_rawStreamActive && m_rawCaptureFormat == QLatin1String("raw16")
+            && !m_previewCaptureRunning && !m_recording && m_rawMeterRequestMs < 0
+            && m_focusMode == QLatin1String("continuous") && m_focusX < 0
+            && m_documentHits < 2 && effectiveFaces().empty();
+    switch (m_focusCheckGate.update(nowMs, m_motionMeter.motion(), m_liveAfState, m_liveFocusDistance,
+                                    m_liveSensorSensitivity, m_liveExposureTime.toDouble(), free)) {
+    case PreviewAnalysis::FocusCheckGate::Check:
+        m_process->write("focus-check\n");
+        break;
+    case PreviewAnalysis::FocusCheckGate::Clear:
+        m_process->write("focus-check-clear\n");
+        break;
+    case PreviewAnalysis::FocusCheckGate::None:
+        break;
+    }
+}
+
+void Camera2Preview::parseFocusCheck(const QMap<QString, QString> &fields)
+{
+    const QString error = fields.value(QStringLiteral("error"));
+    m_focusCheckGate.answered(error == QLatin1String("busy") || error == QLatin1String("scanning"));
+    // The camera cannot (at once), or did not deliver the frames.
+    if (error == QLatin1String("unavailable")) {
+        m_focusCheckFailures = 3;
+    } else if (error == QLatin1String("timeout") || error == QLatin1String("submit")
+               || error == QLatin1String("capture") || error == QLatin1String("image")
+               || error == QLatin1String("frame")) {
+        ++m_focusCheckFailures;
+    } else if (error.isEmpty()) {
+        m_focusCheckFailures = 0;
+    }
+    QStringList details;
+    for (auto it = fields.constBegin(); it != fields.constEnd(); ++it)
+        details.append(it.key() + QLatin1Char('=') + it.value());
+    appendRawCaptureLog(QStringLiteral("focus-check camera=%1 %2").arg(m_cameraId, details.join(QLatin1Char(' '))));
 }
 
 void Camera2Preview::setQrDetection(bool enabled)
@@ -1642,6 +1707,7 @@ void Camera2Preview::geometryChanged(const QRectF &newGeometry, const QRectF &ol
     QQuickItem::geometryChanged(newGeometry, oldGeometry);
     if (newGeometry.size() != oldGeometry.size()) {
         emit contentRectChanged();
+        emit fullAspectNameChanged();
         if (m_fill) {
             emit capturedAspectChanged();
         }
@@ -1748,7 +1814,7 @@ bool Camera2Preview::captureJpeg(const QString &path)
         m_capturePollsRemaining = qMax(1, (m_captureTimeout * 1000)
                                           / m_captureTimer.interval());
         const QByteArray command = QByteArrayLiteral("capture-jpeg ")
-                + QFile::encodeName(path) + QByteArrayLiteral("\n");
+                + BridgePath::encode(path) + QByteArrayLiteral("\n");
         if (m_exposureOnlyCapture) {
             sendExposureSettings(true);
         } else {
@@ -1822,8 +1888,8 @@ bool Camera2Preview::captureRaw(const QString &rawPath,
     m_capturePollsRemaining = qMax(1, (m_captureTimeout * 1000)
                                       / m_captureTimer.interval());
     const QByteArray command = QByteArrayLiteral("capture-raw ")
-            + QFile::encodeName(rawPath) + QByteArrayLiteral(" ")
-            + QFile::encodeName(metadataPath)
+            + BridgePath::encode(rawPath) + QByteArrayLiteral(" ")
+            + BridgePath::encode(metadataPath)
             + (flash ? QByteArrayLiteral(" flash\n") : QByteArrayLiteral("\n"));
     if (m_exposureOnlyCapture) {
         sendExposureSettings(true);
@@ -1889,8 +1955,8 @@ bool Camera2Preview::captureRawBracket(const QVariantList &rawPaths,
             setErrorString(QStringLiteral("Camera2 RAW bracket path is empty"));
             return false;
         }
-        command += QByteArrayLiteral(" ") + QFile::encodeName(rawPath)
-                + QByteArrayLiteral(" ") + QFile::encodeName(metadataPath)
+        command += QByteArrayLiteral(" ") + BridgePath::encode(rawPath)
+                + QByteArrayLiteral(" ") + BridgePath::encode(metadataPath)
                 + QByteArrayLiteral(" ")
                 + QByteArray::number(qMax(0, sensorSensitivity))
                 + QByteArrayLiteral(" ")
@@ -1925,8 +1991,8 @@ bool Camera2Preview::captureRawBurst(const QVariantList &rawPaths,
             setErrorString(QStringLiteral("Camera2 RAW burst path is empty"));
             return false;
         }
-        command += QByteArrayLiteral(" ") + QFile::encodeName(rawPath)
-                + QByteArrayLiteral(" ") + QFile::encodeName(metadataPath);
+        command += QByteArrayLiteral(" ") + BridgePath::encode(rawPath)
+                + QByteArrayLiteral(" ") + BridgePath::encode(metadataPath);
     }
     command += QByteArrayLiteral("\n");
     return startRawFrameSet(command, rawPaths, metadataPaths);
@@ -1943,6 +2009,13 @@ bool Camera2Preview::startRawFrameSet(const QByteArray &command,
     }
     if (m_previewCaptureRunning) {
         setErrorString(QStringLiteral("Camera2 RAW capture is already running"));
+        return false;
+    }
+    if (command.size() > BridgePath::MaxCommandBytes) {
+        m_captureStartError = QStringLiteral("The folder name is too long: %1")
+                .arg(QFileInfo(rawPaths.first().toString()).absolutePath());
+        appendRawCaptureLog(m_captureStartError);
+        setErrorString(m_captureStartError);
         return false;
     }
     QStringList folders;
@@ -2406,6 +2479,10 @@ void Camera2Preview::startPreview()
     m_rawMeterMotionMs = -1;
     m_settledExposure = 0;
     m_rawMeterFailures = 0;
+    m_focusCheckGate = PreviewAnalysis::FocusCheckGate();
+    m_focusCheckFailures = 0;
+    m_liveAfState = -1;
+    m_liveFocusDistance = -1;
     m_faces.clear();
     m_lastFaces.clear();
     m_subjectFaces.clear();
@@ -2704,7 +2781,7 @@ void Camera2Preview::parseFrames()
                 break;
             }
             const quint32 payloadBytesValue = readLe32(m_buffer.constData() + pos + 4);
-            if (payloadBytesValue == 0 || payloadBytesValue > 8192) {
+            if (payloadBytesValue == 0 || payloadBytesValue > 16384) {
                 pos += metadataMagic.size();
                 continue;
             }
@@ -2788,6 +2865,7 @@ void Camera2Preview::parseFrames()
         if (!m_motionClock.isValid()) m_motionClock.start();
         m_motionMeter.update(luma, m_motionClock.elapsed());
         updateRawMeter(m_motionClock.elapsed());
+        updateFocusCheck(m_motionClock.elapsed());
         // The histogram (exposure readouts, burst planning) need not follow
         // every frame.
         if (!m_histogramTimer.isValid() || m_histogramTimer.elapsed() >= 150) {
@@ -3076,6 +3154,10 @@ void Camera2Preview::parseMetadata(const QByteArray &payload)
                 m_liveSensorSensitivity = iso;
                 emit liveSensorSensitivityChanged();
             }
+        } else if (key == QLatin1String("af_state")) {
+            m_liveAfState = value.toInt();
+        } else if (key == QLatin1String("focus_distance")) {
+            m_liveFocusDistance = value.toDouble();
         } else if (key == QLatin1String("shutter")) {
             bool ok = false;
             const qlonglong shutter = value.toLongLong(&ok);
@@ -3134,6 +3216,9 @@ void Camera2Preview::parseMetadata(const QByteArray &payload)
             sample.insert(it.key(), it.value());
         emit exposureSample(sample);
     }
+    if (parsedFields.contains(QStringLiteral("focus-check"))) {
+        parseFocusCheck(parsedFields);
+    }
     if (parsedFields.contains(QStringLiteral("raw-meter"))) {
         parseRawMeter(parsedFields);
     }
@@ -3185,6 +3270,9 @@ void Camera2Preview::parseMetadata(const QByteArray &payload)
     }
 }
 
+// PREVIEW_WRITE_ERROR in the helper's preview.c.
+static const int BridgeWriteError = -39;
+
 void Camera2Preview::parseCaptureResult(const QMap<QString, QString> &fields)
 {
     if (!m_previewCaptureRunning) {
@@ -3193,8 +3281,9 @@ void Camera2Preview::parseCaptureResult(const QMap<QString, QString> &fields)
 
     const QString status = fields.value(QStringLiteral("capture-status"));
     const bool commandError = status == QLatin1String("command-error");
-    const QString path = commandError ? m_pendingCapturePath
-                                     : fields.value(QStringLiteral("path"), m_pendingCapturePath);
+    const QString path = commandError || !fields.contains(QStringLiteral("path"))
+            ? m_pendingCapturePath : BridgePath::decode(fields.value(QStringLiteral("path")));
+    const bool storageError = fields.value(QStringLiteral("code")).toInt() == BridgeWriteError;
     const bool rawCapture = m_pendingRawCapture;
     const bool rawBracketCapture = m_pendingRawBracketCapture;
     const QString rawPath = m_pendingCaptureFinalPath;
@@ -3226,6 +3315,7 @@ void Camera2Preview::parseCaptureResult(const QMap<QString, QString> &fields)
             restorePreviewSettingsAfterCapture();
             emit imageCaptureFailed(commandError
                     ? QStringLiteral("Camera2 rejected capture command (code %1)").arg(fields.value(QStringLiteral("code")))
+                    : storageError ? QStringLiteral("Could not write the camera's frames to storage")
                     : QStringLiteral("Camera2 warm RAW bracket failed"));
             return;
         }
@@ -3308,6 +3398,7 @@ void Camera2Preview::parseCaptureResult(const QMap<QString, QString> &fields)
     } else {
         emit imageCaptureFailed(commandError
                 ? QStringLiteral("Camera2 rejected capture command (code %1)").arg(fields.value(QStringLiteral("code")))
+                : storageError ? QStringLiteral("Could not write the photo to storage")
                 : QStringLiteral("Camera2 warm capture failed"));
     }
 }

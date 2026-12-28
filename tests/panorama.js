@@ -184,6 +184,8 @@ assert(!/locked(Iso|TimeNs) = captureView/.test(session));
 assert(/function flipCamera\(\) \{[^}]*if \(panoramaMode\) return/.test(settingsOverlay));
 assert(/onZoomRequested: \{[^}]*if \(settingsOverlay\.panoramaMode\) return/.test(capture));
 assert(/onDeviceIdChanged: \{[^}]*session\._end\(\)\s*Settings\.panorama = false/.test(session));
+// The focus check moves the lens, which the first photo's hold would keep.
+assert(/focusCheck: [^:]*&& !panoramaMode/.test(fs.readFileSync(path.join(__dirname, '../camera.qml'), 'utf8')));
 // Recorded before each photo is taken, and looked for at the next start.
 assert(session.indexOf('stitcher.recordSession(sessionDirectory, frames.concat(')
        < session.indexOf('captureView.camera.captureImage()'));

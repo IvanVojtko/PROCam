@@ -52,6 +52,8 @@ class Camera2Preview : public QQuickItem
     // viewfinder's own with fill ("Full" shows a crop of the frame, so the
     // photo is cropped the same), photoAspect otherwise.
     Q_PROPERTY(QString capturedAspect READ capturedAspect NOTIFY capturedAspectChanged)
+    // The viewfinder's own shape by its usual name ("20:9"), for the chip.
+    Q_PROPERTY(QString fullAspectName READ fullAspectName NOTIFY fullAspectNameChanged)
     Q_PROPERTY(qreal zoom READ zoom WRITE setZoom NOTIFY zoomChanged)
     Q_PROPERTY(QString focusMode READ focusMode WRITE setFocusMode NOTIFY focusModeChanged)
     Q_PROPERTY(qreal focusDistance READ focusDistance WRITE setFocusDistance NOTIFY focusDistanceChanged)
@@ -117,6 +119,10 @@ class Camera2Preview : public QQuickItem
     // carries rawPeak, rawClipped and rawExposure for the burst plan. Again
     // after the exposure or the framing changes.
     Q_PROPERTY(bool rawMetering READ rawMetering WRITE setRawMetering NOTIFY rawMeteringChanged)
+    // Far scenes: the bridge checks autofocus's lens position on a few RAW
+    // frames around it while the phone is held still (focus-check), and
+    // photos use the sharpest one.
+    Q_PROPERTY(bool focusCheck READ focusCheck WRITE setFocusCheck NOTIFY focusCheckChanged)
     Q_PROPERTY(bool documentDetection READ documentDetection WRITE setDocumentDetection NOTIFY documentDetectionChanged)
     // The QR code in view ("" for none; kept 1.5 s after it was last read,
     // as a moving phone blurs it now and then), and where it is drawn
@@ -200,6 +206,7 @@ public:
     void setLensCorrection(bool enabled);
     bool lensCorrectionAvailable() const { return m_lensModel.ok; }
     QString capturedAspect() const;
+    QString fullAspectName() const;
 
     qreal zoom() const;
     void setZoom(qreal zoom);
@@ -269,6 +276,8 @@ public:
     void setQrDetection(bool enabled);
     bool rawMetering() const { return m_rawMetering; }
     void setRawMetering(bool enabled);
+    bool focusCheck() const { return m_focusCheck; }
+    void setFocusCheck(bool enabled);
     bool documentDetection() const { return m_documentDetection; }
     void setDocumentDetection(bool enabled);
     QString qrCode() const { return m_qrCode; }
@@ -417,6 +426,7 @@ signals:
     void lensCorrectionChanged();
     void lensCorrectionAvailableChanged();
     void capturedAspectChanged();
+    void fullAspectNameChanged();
     void zoomChanged();
     void focusModeChanged();
     void focusDistanceChanged();
@@ -466,6 +476,7 @@ signals:
     void videoStreamUnavailable(const QString &error);
     void qrDetectionChanged();
     void rawMeteringChanged();
+    void focusCheckChanged();
     void documentDetectionChanged();
     void qrCodeChanged();
     void documentChanged();
@@ -556,6 +567,8 @@ private:
     qreal m_focalLength = 0.0;
     int m_liveSensorSensitivity = 0;
     QString m_liveExposureTime = QStringLiteral("0");
+    int m_liveAfState = -1;
+    double m_liveFocusDistance = -1;
     QVariantList m_histogram;
     QString m_errorString;
     QString m_captureStartError;
@@ -666,6 +679,7 @@ private:
         double peak = 0, bright = -1, clipped = 0, exposure = 0, travel = 0;
         qint64 atMs = 0;
     };
+    static const int RawMeterRefreshMs = 4000;
     void updateRawMeter(qint64 nowMs);
     void parseRawMeter(const QMap<QString, QString> &fields);
     bool m_rawMetering = false;
@@ -678,6 +692,11 @@ private:
     qint64 m_exposureChangedMs = 0;
     double m_settledExposure = 0;
     int m_rawMeterFailures = 0;
+    void updateFocusCheck(qint64 nowMs);
+    void parseFocusCheck(const QMap<QString, QString> &fields);
+    bool m_focusCheck = false;
+    PreviewAnalysis::FocusCheckGate m_focusCheckGate;
+    int m_focusCheckFailures = 0; // 3: not again until the camera restarts
     bool m_documentDetection = false;
     // One scan at a time; results of a scan started before clearScan()
     // (another camera, detection off) are dropped by generation.

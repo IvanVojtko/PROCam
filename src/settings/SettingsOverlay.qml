@@ -751,11 +751,16 @@ PinchArea {
                 visible: !floatingTopBar.recording
                 // Each shows exactly the photo's frame: "Full" photos are cropped
                 // to the viewfinder's shape (Camera2Preview.capturedAspect).
-                // Photos: a tap goes on Full -> 4:3 -> 16:9 (the camera's
-                // aspect ratio setting); video is always 16:9, so Full <-> 16:9.
+                // Photos: a tap goes on from the whole screen, named by its
+                // shape ("20:9"), -> 4:3 -> 16:9 (the camera's aspect ratio
+                // setting); video is always 16:9, so Full <-> 16:9.
+                readonly property string fullShape: Settings.global.captureMode !== "video" && captureView
+                        && captureView.camera2Viewfinder ? captureView.camera2Viewfinder.fullAspectName : ""
+
                 //% "Full"
                 text: overlay.panoramaMode ? "4:3"
-                      : Settings.global.viewfinderFill ? qsTrId("procam-viewfinder-full") : Settings.photoAspect
+                      : !Settings.global.viewfinderFill ? Settings.photoAspect
+                      : fullShape !== "" ? fullShape : qsTrId("procam-viewfinder-full")
                 // Panoramas use the whole sensor (4:3).
                 enabled: !overlay.panoramaMode
                 opacity: enabled ? 1.0 : Theme.opacityLow

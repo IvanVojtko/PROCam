@@ -6,4 +6,4 @@ QT = core
 CONFIG += console c++14
 CONFIG -= app_bundle
 SOURCES += tst_panoramastore.cpp ../src/panoramastore.cpp
-HEADERS += ../src/panoramastore.h
+HEADERS += ../src/panoramastore.h ../src/capturenames.h

@@ -46,6 +46,17 @@ inline QString fromSize(double width, double height)
     return QStringLiteral("%1:%2").arg(longSide / divisor).arg(shortSide / divisor);
 }
 
+// The shape as phones name it: "4:3", "16:9", otherwise so many (and a half)
+// to 9 ("20:9"), from a width x height area whose own ratio reads "284:129".
+inline QString name(double width, double height)
+{
+    const double longSide = std::max(width, height), shortSide = std::min(width, height);
+    if (!(shortSide > 0)) return QString();
+    const double value = longSide / shortSide;
+    if (std::abs(value - 4.0 / 3.0) < 0.02) return QStringLiteral("4:3");
+    return QStringLiteral("%1:9").arg(std::round(value * 18) / 2);
+}
+
 // Centre part of a frame of `size` the photo keeps.
 inline QRectF rect(const QSizeF &size, const QString &aspect)
 {

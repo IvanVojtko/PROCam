@@ -126,6 +126,13 @@ int main()
     // of a degree per second) is still after a second; a nudge starts over,
     // and so does a gap in the readings.
     const double pi = 3.14159265358979323846;
+    // A light reading: good for a while, not from before the phone was put
+    // down (a real tripod shot used one 13.7 s old, at rest for 4 s).
+    assert(lightReadingHolds(20000, 18000, 0, 4000));
+    assert(!lightReadingHolds(20000, 6325, 4049, 4000));
+    assert(!lightReadingHolds(20000, 18000, 1000, 4000));
+    assert(lightReadingHolds(20000, 19500, 1000, 4000));
+    assert(lightReadingHolds(20000, 18000, 300, 4000));
     GyroMeter hand;
     for (int i = 0; i < 100; ++i) {
         const double s = std::sin(2 * pi * 9 * i / 50.0);
@@ -147,6 +154,42 @@ int main()
     table.update(0, 0, 0, 20);
     table.update(0, 0, 0, 2000); // a gap: the sensor paused
     assert(table.stillMs() == 0);
+    // Focus check: once per framing, for a far scene in good light, held
+    // still with autofocus at rest.
+    {
+        typedef FocusCheckGate Gate;
+        const double ms4 = 4e6;
+        Gate gate;
+        long long t = 0;
+        const auto run = [&](Gate &g, int frames, double motion, int state, double distance, int iso,
+                             double shutter, bool free) {
+            Gate::Action last = Gate::None;
+            for (int i = 0; i < frames; ++i, t += 33) {
+                const Gate::Action action = g.update(t, motion, state, distance, iso, shutter, free);
+                if (action != Gate::None) last = action;
+            }
+            return last;
+        };
+        assert(run(gate, 30, 0.02, 1, 1.4, 100, ms4, true) == Gate::None);  // still scanning
+        assert(run(gate, 5, 0.02, 2, 1.4, 100, ms4, true) == Gate::None);   // not settled yet
+        assert(run(gate, 10, 0.02, 2, 1.4, 100, ms4, true) == Gate::Check);
+        assert(gate.pending() && run(gate, 30, 0.02, 2, 1.4, 100, ms4, true) == Gate::None);
+        gate.answered(false);
+        assert(run(gate, 200, 0.02, 2, 1.45, 100, ms4, true) == Gate::None); // the same scene
+        assert(run(gate, 10, 1.0, 2, 1.45, 100, ms4, true) == Gate::Clear);  // turned away
+        assert(run(gate, 40, 0.02, 2, 1.45, 100, ms4, true) == Gate::Check);
+        gate.answered(false);
+        assert(run(gate, 20, 0.02, 2, 3.5, 100, ms4, true) == Gate::Clear);  // something near
+        assert(run(gate, 60, 0.02, 2, 3.5, 100, ms4, true) == Gate::None);
+        assert(run(gate, 60, 0.02, 2, 1.4, 100, ms4, true) == Gate::Check);  // and gone again
+        gate.answered(true); // the camera was busy: later
+        assert(run(gate, 40, 0.02, 2, 1.4, 100, ms4, true) == Gate::Check);
+        Gate dark, swinging, taken;
+        assert(run(dark, 60, 0.02, 2, 1.4, 1600, ms4, true) == Gate::None);
+        assert(run(dark, 60, 0.02, 2, 1.4, 400, 3e7, true) == Gate::None);
+        assert(run(swinging, 60, 0.2, 2, 1.4, 100, ms4, true) == Gate::None);
+        assert(run(taken, 60, 0.02, 2, 1.4, 100, ms4, false) == Gate::None);
+    }
     std::printf("Preview analysis tests passed\n");
     return 0;
 }

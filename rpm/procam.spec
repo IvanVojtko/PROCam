@@ -6,7 +6,7 @@
 
 Name:       procam
 Summary:    Computational photography camera for the Jolla Phone 2
-Version:    1.5.1
+Version:    1.6.0
 Release:    1
 License:    BSD-3-Clause AND GPL-2.0-or-later AND GPL-3.0-or-later AND LGPL-3.0-or-later
 URL:        https://github.com/IvanVojtko/PROCam
@@ -151,6 +151,18 @@ fi
 %{_datadir}/translations/source/procam.ts
 
 %changelog
+* Sat Dec 26 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.6.0-1
+- Focus check on RAW frames for far scenes; hand-held day frames at most
+  1/30 s up to ISO 1600; no dotted edges from super-resolution; extra
+  sharpening where the lens is soft; lens distortion correction (mjun).
+- New denoiser models, a wider one for night mode, used for nearly every
+  photo; measured noise profile; steadier merges; RAW saturation 1.18x.
+- Night: lamps keep more detail and their colour, hot pixels repaired,
+  ultra-wide bursts with the camera's own exposure in the dark.
+- Photo processing about a quarter faster.
+- Files: no overwriting within the same second, videos that can't be moved
+  are kept, folders with spaces, DNG saved again, HDR photos keep their
+  location, a full card no longer turns HDR off.
 * Thu Dec 17 2026 Ivan Vojtko <ivan.vojtko@gmail.com> - 1.5.1-1
 - Video: 120 fps with sound, 720p size, ultra-wide camera button.
 - Flash "on" lights the focus assist on a tap, as "auto" does.

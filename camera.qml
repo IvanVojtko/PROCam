@@ -233,6 +233,12 @@ ApplicationWindow {
         // stay unclipped.
         rawMetering: Settings.global.rawMetering && hdrCapture && rawCaptureFormat === "raw16"
                      && !videoMode
+        // Autofocus checked on RAW frames for far scenes, in photo mode. Not
+        // for panoramas: the first photo holds the lens where it is, which
+        // during a check is one of the positions tried.
+        focusCheck: Settings.global.focusCheck && rawCaptureFormat === "raw16"
+                    && !videoMode
+                    && !panoramaMode
         // Scanning the photo viewfinder, paused while a photo is taken.
         qrDetection: Settings.global.qrFilterEnabled && !videoMode && !panoramaMode && !window.camera2CaptureBusy
         documentDetection: Settings.global.documentDetection && !videoMode && !panoramaMode && !frontFacing

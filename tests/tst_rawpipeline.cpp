@@ -264,6 +264,14 @@ private slots:
         QCOMPARE(PhotoAspect::fromSize(1080, 2400), QStringLiteral("20:9"));
         QCOMPARE(PhotoAspect::fromSize(2520, 1080), QStringLiteral("7:3"));
         QVERIFY(PhotoAspect::fromSize(0, 100).isEmpty());
+        // The chip's name for the screen's shape.
+        QCOMPARE(PhotoAspect::name(1080, 2400), QStringLiteral("20:9"));
+        QCOMPARE(PhotoAspect::name(1032, 2272), QStringLiteral("20:9")); // the Jolla Phone's 284:129
+        QCOMPARE(PhotoAspect::name(1080, 2340), QStringLiteral("19.5:9"));
+        QCOMPARE(PhotoAspect::name(2560, 1080), QStringLiteral("21.5:9"));
+        QCOMPARE(PhotoAspect::name(1080, 1920), QStringLiteral("16:9"));
+        QCOMPARE(PhotoAspect::name(3000, 4000), QStringLiteral("4:3"));
+        QVERIFY(PhotoAspect::name(0, 100).isEmpty());
         QCOMPARE(PhotoAspect::ratio(QStringLiteral("4:3")), 0.0);
         QCOMPARE(PhotoAspect::ratio(QStringLiteral("nonsense")), 0.0);
         QCOMPARE(PhotoAspect::ratio(QStringLiteral("9:16")), 16.0 / 9.0);
@@ -503,7 +511,7 @@ private slots:
         });
         qInfo("green error vs truth: demosaicked merge %.5f, super-resolved %.5f, combined %.5f (%lld ms, %d holes)",
               demosaicError, srError, combinedError, srMs, holes);
-        QVERIFY2(combinedError < demosaicError * 0.95, "super-resolved detail should bring the result closer to the scene");
+        QVERIFY2(combinedError < demosaicError * 0.80, "super-resolved detail should bring the result closer to the scene");
 
         if (!qgetenv("RAWPIPELINE_DUMP_DIR").isEmpty()) {
             FinishOptions plain = finishOptions(0);
@@ -1071,7 +1079,8 @@ private slots:
         // [RAWPIPELINE_CALIBRATION=<dir> RAWPIPELINE_MODEL=<model>]
         // [RAWPIPELINE_LEARNED=1 [RAWPIPELINE_GRAIN=<share>]]
         // [RAWPIPELINE_PLAIN_MERGE=1] [RAWPIPELINE_LEARNED_FROM=<severity>]
-        // [RAWPIPELINE_KEEP_HOT=1] [RAWPIPELINE_NO_SR=1] [RAWPIPELINE_TARGET_GAIN=<the photo's
+        // [RAWPIPELINE_KEEP_HOT=1] [RAWPIPELINE_NO_SR=1]
+        // [RAWPIPELINE_NO_LENS_SHARPNESS=1] [RAWPIPELINE_NO_NOISE_CALIBRATION=1] [RAWPIPELINE_TARGET_GAIN=<the photo's
         // target_gain>] [RAWPIPELINE_NO_LIFT=1] [RAWPIPELINE_NO_CAST=1]:
         // render a device capture on the host (not run by default).
         const QString metadata = qEnvironmentVariable("RAWPIPELINE_RENDER");
@@ -1098,6 +1107,10 @@ private slots:
             settings.castCorrection = false;
         if (qEnvironmentVariableIsSet("RAWPIPELINE_NO_SHAKE"))
             settings.shakeWeights = false;
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_NO_NOISE_CALIBRATION"))
+            settings.noiseCalibration = false;
+        if (qEnvironmentVariableIsSet("RAWPIPELINE_NO_LENS_SHARPNESS"))
+            settings.lensSharpness = false;
         if (qEnvironmentVariableIsSet("RAWPIPELINE_KEEP_HOT"))
             settings.hotPixelRepair = false;
         // As on the phone for noisy bursts (needs a GPU here too).
@@ -1212,6 +1225,39 @@ private slots:
         QCOMPARE(image.width, 4096);
     }
 
+    void noiseCalibration()
+    {
+        NoiseCalibration jolla;
+        jolla.width = 4096;
+        jolla.height = 3072;
+        jolla.scalePerIso = 3.1e-7;
+        jolla.maxIso = 12400;
+        jolla.offset = {{1.9e-7, 3.9e-10, 2.0e-13}};
+        QVERIFY(!jolla.valid()); // no modes
+        jolla.modes = {{2, 0, 205, 0, 340}, {1, 205, 1e9, 0, 340}, {2, 0, 1e9, 600, 1e9}};
+        QVERIFY(jolla.valid());
+        NoiseModel low, high, tripod, top, beyond;
+        QVERIFY(jolla.model(200, 10, &low) && jolla.model(400, 10, &high));
+        QCOMPARE(low.scale[0], high.scale[0]); // twice the gain up to ISO 200
+        QVERIFY(jolla.model(400, 660, &tripod));
+        QVERIFY(std::abs(tripod.scale[3] / high.scale[3] - 2) < 1e-9 && tripod.offset[0] > high.offset[0]);
+        QVERIFY(jolla.model(12800, 66, &top) && jolla.model(19200, 66, &beyond));
+        QCOMPARE(top.meanVariance(0.1), beyond.meanVariance(0.1));
+        // Exposure times nobody measured, and nonsense.
+        QVERIFY(!jolla.model(400, 450, &high) && !jolla.model(0, 10, &high) && !jolla.model(400, 0, &high));
+        // Texture reads as noise; the calibration stands. A frame quieter
+        // than it can be is from another sensor mode.
+        NoiseModel textured = low, quiet = low;
+        for (int p = 0; p < 4; ++p) {
+            textured.scale[p] *= 5;
+            quiet.scale[p] *= 0.5;
+            quiet.offset[p] *= 0.5;
+        }
+        QVERIFY(noiseCalibrationFits(low, low, 0.1) && noiseCalibrationFits(low, textured, 0.1));
+        QVERIFY(!noiseCalibrationFits(low, quiet, 0.1));
+        QVERIFY(noiseCalibrationFits(low, quiet, -1)); // nothing measured
+    }
+
     void burstPlanning()
     {
         const int64_t minT = 10000, maxT = 2000000000;
@@ -1292,7 +1338,40 @@ private slots:
         BurstPlan roomSteady = planBurst(66666666, 584, 0.0, minT, maxT, 50, 6400, 8, false, false, steady);
         BurstPlan roomShaky = planBurst(66666666, 584, 0.0, minT, maxT, 50, 6400, 8, false, false, shaky);
         BurstPlan roomSubjects = planBurst(66666666, 584, 0.0, minT, maxT, 50, 6400, 8, false, false, subjects);
-        QVERIFY(roomSteady.exposureNs > room.exposureNs && roomSteady.iso < room.iso);
+        // Not longer than 1/30 s by hand while there is gain to spare, however
+        // steady it looks (real photos were blurred by 2 pixels at 1/15 s);
+        // resting on something, the longer frames stay.
+        QVERIFY(roomSteady.exposureNs <= 33333334 && roomSteady.exposureNs > 33000000);
+        QVERIFY(roomSteady.iso <= 1600);
+        QCOMPARE(roomSteady.frames, 8);
+        BurstScene resting = steady;
+        resting.stillSeconds = 1.5;
+        BurstPlan roomResting = planBurst(66666666, 584, 0.0, minT, maxT, 50, 6400, 8, false, false, resting);
+        QVERIFY(roomResting.exposureNs > 60000000 && roomResting.iso < roomSteady.iso);
+        // The ultra-wide's YUV frames are planned as before.
+        QVERIFY(planBurst(66666666, 584, 0.0, minT, maxT, 100, 2400, 8, true, false, steady).exposureNs > 60000000);
+        // From bright to dark: the same light in all, the time and the gain
+        // rising without a jump, 1/30 s up to ISO 1600, then ISO 1600 until
+        // the frames are as long as a steady hand is trusted with.
+        BurstPlan before;
+        for (int iso = 60; iso <= 12800; iso = int(iso * 1.05) + 1) {
+            const BurstPlan by = planBurst(66666667, iso, 0.0, minT, maxT, 50, 19200, 16, false, false, steady);
+            const BurstPlan rest = planBurst(66666667, iso, 0.0, minT, maxT, 50, 19200, 16, false, false, resting);
+            const QByteArray what = QStringLiteral("metered ISO %1: %2 ms ISO %3 x%4").arg(iso)
+                    .arg(by.exposureNs / 1e6).arg(by.iso).arg(by.frames).toUtf8();
+            QVERIFY2(std::abs(by.underexposureEv - rest.underexposureEv) < 0.02, what);
+            QVERIFY2(by.exposureNs <= 33333334 || by.iso >= 1599, what);
+            if (by.iso > 1601) { // dark: as before
+                QCOMPARE(by.exposureNs, rest.exposureNs);
+                QCOMPARE(by.frames, rest.frames);
+            }
+            QVERIFY2(by.frames >= rest.frames && by.frames <= 16, what);
+            if (before.iso) {
+                QVERIFY2(by.exposureNs >= before.exposureNs - 1 && by.exposureNs < 1.12 * before.exposureNs, what);
+                QVERIFY2(by.iso >= before.iso - 1 && by.iso < 1.12 * before.iso + 2, what);
+            }
+            before = by;
+        }
         QVERIFY(roomShaky.exposureNs < room.exposureNs && roomShaky.exposureNs >= 4000000);
         QVERIFY(roomSubjects.exposureNs <= 16666667);
         // Night on a steady surface: up to 1/3 s; handheld night stays shorter.
@@ -1366,6 +1445,36 @@ private slots:
         BurstPlan window = planBurst(1600000, 100, 0.1, minT, maxT, 50, 6400, 8, true);
         BurstPlan windowFace = planBurst(1600000, 100, 0.1, minT, maxT, 50, 6400, 8, true, false, backlitFace);
         QVERIFY(windowFace.underexposureEv <= -1.9 && window.underexposureEv > 1.0);
+        // A dark face in a RAW burst raises the exposure gradually as it
+        // gets darker (it used to jump by 2 EV, 4 EV in night mode, at 0.25),
+        // and in night mode never past the metered exposure while a good
+        // part of the frame is clipped.
+        for (const bool nightMode : {false, true}) {
+            BurstScene street;
+            street.rawPeak = street.rawBright = 1.0;
+            street.rawClipped = 0.12;
+            const double plain = planBurst(20000000, 400, 0.12, minT, maxT, 100, 19200, 16, false, nightMode,
+                                           street).underexposureEv;
+            double previous = plain, darkest = plain;
+            for (int step = 60; step >= 0; --step) {
+                street.faceLuma = step / 100.0;
+                darkest = planBurst(20000000, 400, 0.12, minT, maxT, 100, 19200, 16, false, nightMode,
+                                    street).underexposureEv;
+                QVERIFY2(darkest <= previous + 1e-3 && previous - darkest < 0.25,
+                         qPrintable(QStringLiteral("face %1: %2 EV after %3 EV").arg(street.faceLuma)
+                                    .arg(darkest).arg(previous)));
+                if (step >= 30) QVERIFY(std::abs(darkest - plain) < 1e-6);
+                previous = darkest;
+            }
+            qInfo("dark face, 12%% clipped, night=%d: %.2f EV under without it, %.2f with", nightMode, plain, darkest);
+            QVERIFY(std::abs(plain - 2.5) < 0.05);
+            QVERIFY(std::abs(darkest - 0.5) < 0.05);
+        }
+        // With nothing clipped, a dark face in night mode gets night mode's light.
+        BurstScene dim;
+        dim.rawPeak = dim.rawBright = 0.3;
+        dim.faceLuma = 0.1;
+        QVERIFY(planBurst(20000000, 1600, 0.0, minT, maxT, 100, 19200, 16, false, true, dim).underexposureEv < -1.45);
         BurstPlan limited = planBurst(1000000000, 6400, 0.0, minT, 50000000, 50, 6400, 8);
         QVERIFY(limited.exposureNs <= 50000000 && limited.iso <= 6400);
         QVERIFY(limited.targetGain > 1.0 && limited.targetGain <= 16.0);
@@ -2292,7 +2401,7 @@ private slots:
         const double srError = rms([&](std::size_t i) { return std::isfinite(green[i]) ? green[i] : upscaled.data[i]; });
         qInfo("2x zoom green error vs truth: upscaled crop %.5f, super-resolved %.5f (%d holes of %d)",
               upscaledError, srError, holes, outWidth * outHeight);
-        QVERIFY(srError < 0.9 * upscaledError);
+        QVERIFY(srError < 0.55 * upscaledError);
         QVERIFY(holes < outWidth * outHeight / 50);
 
         // finish() renders just the zoomed crop at the output size.
@@ -3207,6 +3316,93 @@ private slots:
         QVERIFY(checker(superResolved) <= 1.02 * checker(plain));
     }
 
+    void superResolutionStillFrames_data()
+    {
+        QTest::addColumn<double>("move");
+        QTest::newRow("still") << 0.0;
+        QTest::newRow("almost still") << 0.12;
+        QTest::newRow("handheld") << 1.0;
+    }
+
+    void superResolutionStillFrames()
+    {
+        // Upright and level edges in frames that hardly moved: no green was
+        // sampled at the red and blue pixels, and the super-resolved detail
+        // may not turn the edges into dotted lines (a wall in daylight).
+        QFETCH(double, move);
+        const int factor = 4;
+        Scene scene;
+        scene.width = 2048;
+        scene.height = 1536;
+        scene.rgb.resize(std::size_t(scene.width) * scene.height * 3);
+        for (int y = 0; y < scene.height; ++y)
+            for (int x = 0; x < scene.width; ++x) {
+                const bool dark = (x / 90 + y / 110) % 2;
+                for (int c = 0; c < 3; ++c)
+                    scene.rgb[(std::size_t(y) * scene.width + x) * 3 + c] = dark ? 0.08f : 0.62f;
+            }
+        scene = blurred(scene, 2.0);
+        const double s = 6.5e-5, o = 3e-7;
+        const double shifts[][2] = {{0, 0}, {0.5, 0.25}, {1.25, -0.5}, {-0.75, 0.75}, {0.25, -1.25}, {1.5, 1.0}};
+        const int count = 6;
+        std::vector<BayerFrame> frames;
+        for (int i = 0; i < count; ++i)
+            frames.push_back(mosaicFromFine(scene, factor, move * shifts[i][0], move * shifts[i][1], 1.0, s, o, 40 + i));
+        const int width = frames[0].width, height = frames[0].height;
+        std::vector<const BayerFrame *> pointers;
+        for (const BayerFrame &f : frames) pointers.push_back(&f);
+        const std::vector<double> gains(count, 1.0);
+        const std::vector<float> reference = greenImage(frames[0], 1.0);
+        std::vector<Alignment> alignments;
+        for (int i = 1; i < count; ++i)
+            alignments.push_back(align(reference, greenImage(frames[i], 1.0), width / 2, height / 2));
+        NoiseModel noise;
+        QVERIFY(noiseFromProfile({s, o}, &noise));
+        const Planes merged = merge(pointers, gains, alignments, noise, MergeOptions(), nullptr);
+        FinishOptions options;
+        options.cfa = 0;
+        options.relativeNoise = 0.01;
+        // Pixels whose neighbours along the edge both differ the same way.
+        auto dots = [&](const RgbImage &image) {
+            double sum = 0;
+            auto g = [&](int x, int y) { return int(image.rgb[(std::size_t(y) * image.width + x) * 3 + 1]); };
+            for (int y = 16; y < image.height - 16; ++y)
+                for (int x = 16; x < image.width - 16; ++x) {
+                    const int a = 2 * g(x, y) - g(x, y - 1) - g(x, y + 1), b = 2 * g(x, y + 1) - g(x, y) - g(x, y + 2);
+                    const int c = 2 * g(x, y) - g(x - 1, y) - g(x + 1, y), d = 2 * g(x + 1, y) - g(x, y) - g(x + 2, y);
+                    if (a * b < 0) sum += std::min(std::abs(a), std::abs(b));
+                    if (c * d < 0) sum += std::min(std::abs(c), std::abs(d));
+                }
+            return sum / (double(image.width) * image.height);
+        };
+        const RgbImage plain = finish(merged, options, nullptr);
+        std::vector<float> coverage;
+        std::vector<float> detail = superResolveGreen(pointers, gains, alignments, merged, noise, nullptr, &coverage);
+        FinishOptions with = options;
+        with.detailStrength = 0.95;
+        with.detailCoverage = &coverage;
+        with.detailGreen = &detail;
+        const RgbImage superResolved = finish(merged, with, nullptr);
+        // Spreading the samples' values instead gave 7.5 against 6.2 (still).
+        qInfo("dotted edges: merged %.3f, super-resolved %.3f", dots(plain), dots(superResolved));
+        QVERIFY(dots(superResolved) <= 1.03 * dots(plain));
+    }
+
+    void lensSharpnessGrid()
+    {
+        SharpnessGrid grid;
+        QVERIFY(!grid.valid());
+        grid.rows = 2;
+        grid.cols = 3;
+        grid.extra = {0.4f, 0.0f, 0.2f, 0.6f, 0.0f, 0.2f};
+        QVERIFY(grid.valid());
+        QVERIFY(std::abs(grid.at(0, 0.5) - 0.5f) < 1e-6f);
+        QVERIFY(std::abs(grid.at(0.5, 0.3)) < 1e-6f);
+        QVERIFY(std::abs(grid.at(2, -1) - 0.2f) < 1e-6f);
+        grid.extra[1] = 3;
+        QVERIFY(!grid.valid());
+    }
+
     void sharpnessSeesShakeThroughNoise()
     {
         // A noisy, mostly flat frame (a wall) with one detailed area: the
@@ -3636,6 +3832,62 @@ private slots:
         QVERIFY(chromaBoosted > 1.2 * chromaPlain);
     }
 
+    void brightSkyKeepsItsShades()
+    {
+        // A sky over dark ground: the ground asks for a bright rendering in
+        // which the sky's blue has no room left. It used to become one flat
+        // 255; its shades have to survive, brighter sky giving more blue.
+        const int w = 512, h = 384, sky = h / 2;
+        Scene scene;
+        scene.width = w;
+        scene.height = h;
+        scene.rgb.resize(std::size_t(w) * h * 3);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                float *p = &scene.rgb[(std::size_t(y) * w + x) * 3];
+                const float level = y < sky ? 0.3f + 0.2f * x / w : 0.03f;
+                p[0] = (y < sky ? 0.45f : 1.0f) * level;
+                p[1] = (y < sky ? 0.70f : 1.0f) * level;
+                p[2] = level;
+            }
+        }
+        const Planes planes = toPlanes(mosaicFrame(scene, 0, 0, 0, 1.0, 1e-6, 1e-8, 27), 1.0);
+        FinishOptions options = finishOptions(0);
+        options.targetGain = 2.0;
+        const RgbImage image = finish(planes, options, nullptr);
+        dump(image, "bright_sky_ramp");
+        int flat = 0, total = 0;
+        double blue[4] = {0, 0, 0, 0};
+        int count[4] = {0, 0, 0, 0};
+        for (int y = 16; y < sky - 48; ++y) {
+            for (int x = 16; x < w - 16; ++x) {
+                const int value = image.rgb[(std::size_t(y) * w + x) * 3 + 2];
+                ++total;
+                flat += value == 255;
+                blue[x * 4 / w] += value;
+                ++count[x * 4 / w];
+            }
+        }
+        for (int i = 0; i < 4; ++i) blue[i] /= count[i];
+        qInfo("bright sky: %.2f%% of blue at 255, quarters %.1f %.1f %.1f %.1f", 100.0 * flat / total, blue[0],
+              blue[1], blue[2], blue[3]);
+        QVERIFY(blue[3] > 240); // the scene does reach the limit
+        QVERIFY(flat < total / 100);
+        QVERIFY(blue[1] > blue[0] && blue[2] > blue[1] && blue[3] > blue[2]);
+    }
+
+    void softHeadroomIsSmooth()
+    {
+        // Unchanged below the knee, rising without a kink, never quite 1.
+        QCOMPARE(softHeadroom(0.5f, 0.8f), 0.5f);
+        float previous = softHeadroom(0.0f, 0.8f);
+        for (int i = 1; i <= 200; ++i) {
+            const float value = softHeadroom(i / 100.0f, 0.8f);
+            QVERIFY(value > previous && value - previous <= 0.01001f && value < 1.0f);
+            previous = value;
+        }
+    }
+
     void boostFavoursWeakColours()
     {
         // Flat patches: the default boost lifts a weak colour more than a
@@ -3743,6 +3995,67 @@ private slots:
         // the 27 it was.)
         QVERIFY2(face(rebuilt, 0) - face(rebuilt, 2) > 20, "rebuilt face lost its skin colour");
         QVERIFY2(spread(rebuilt, 1) > 3, "rebuilt face has no texture");
+    }
+
+    void blownWallKeepsOneColour()
+    {
+        // A white wall in lamplight, up to 1.8 times the clip level, next to
+        // a wooden door (a real tripod shot had orange and lavender patches
+        // on it): red over blue and green as on the wall's unclipped part.
+        const int w = 1024, h = 768;
+        const double gains[3] = {1.26, 1.0, 2.43}; // R, G, B
+        const float wall[3] = {0.90f, 1.0f, 0.345f}, wood[3] = {0.62f, 0.45f, 0.12f};
+        // Yellow paint in front of it, red and green clipped (a real photo's
+        // exercise bike went white).
+        const float yellow[3] = {1.25f, 1.25f, 0.25f};
+        BayerFrame frame;
+        frame.width = w;
+        frame.height = h;
+        frame.cfa = 0;
+        frame.white = 1023;
+        frame.black = {{64, 64, 64, 64}};
+        frame.pixels.resize(std::size_t(w) * h);
+        std::mt19937 random(5);
+        std::normal_distribution<float> normal(0, 0.004f);
+        auto level = [&](int x, int) { return 0.45f + 1.35f * x / w; };
+        auto door = [&](int x, int y) { return x > 700 && x < 760 && y > 200; };
+        auto paint = [&](int x, int y) { return x >= 400 && x < 440 && y >= 80 && y < 160; };
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const int c = phaseChannel(0, (y & 1) * 2 + (x & 1));
+                const float v = (paint(x, y) ? yellow[c] : (door(x, y) ? wood[c] : wall[c]) * level(x, y))
+                        + normal(random);
+                frame.pixels[std::size_t(y) * w + x] = uint16_t(std::max(0.0f, std::min(1023.0f, 64 + v * 959)));
+            }
+        FinishOptions options;
+        options.cfa = 0;
+        options.wbGains = {{gains[0], 1.0, 1.0, gains[2]}};
+        options.targetGain = 0.45;
+        options.localToneMapping = 0;
+        options.relativeNoise = 0.01;
+        const RgbImage image = finish(toPlanes(frame, 1.0), options, nullptr);
+        dump(image, "blown_wall");
+        auto at = [&](int x, int c) {
+            double sum = 0;
+            for (int y = 300; y < 500; ++y)
+                for (int i = -4; i < 4; ++i) sum += image.rgb[(std::size_t(y) * w + x + i) * 3 + c];
+            return sum / 1600;
+        };
+        const double redBlue = std::log(at(300, 0) / at(300, 2)), greenRed = std::log(at(300, 1) / at(300, 0));
+        for (int x = 340; x <= 680; x += 20) {
+            const double rb = std::log(at(x, 0) / at(x, 2)), gr = std::log(at(x, 1) / at(x, 0));
+            qInfo("wall at %.2f of clip: R %.0f G %.0f B %.0f, R/B %+.3f, G/R %+.3f off", level(x, 0),
+                  at(x, 0), at(x, 1), at(x, 2), rb - redBlue, gr - greenRed);
+            if (at(x, 0) > 240) break; // the display's own limit
+            QVERIFY(std::abs(rb - redBlue) < 0.08);
+            QVERIFY(std::abs(gr - greenRed) < 0.05);
+        }
+        double painted[3] = {0, 0, 0};
+        for (int y = 110; y < 130; ++y)
+            for (int x = 410; x < 430; ++x)
+                for (int c = 0; c < 3; ++c) painted[c] += image.rgb[(std::size_t(y) * w + x) * 3 + c] / 400.0;
+        qInfo("yellow paint: R %.0f G %.0f B %.0f", painted[0], painted[1], painted[2]);
+        QVERIFY2(painted[1] - painted[2] > 30, "yellow faded to white");
     }
 
     void endToEndBurstVisual()

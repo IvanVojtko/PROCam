@@ -159,6 +159,70 @@ bool loadShading(const RenderSettings &settings, const QJsonObject &m, const Bay
     return false;
 }
 
+// noise_profile_<model>_camera<ID>.json for this camera's frames, from the
+// first calibration directory that has it.
+bool loadNoiseCalibration(const RenderSettings &settings, const QJsonObject &m, NoiseCalibration *calibration)
+{
+    const QString cameraId = m.value(QStringLiteral("camera_id")).toString();
+    if (settings.deviceModel.isEmpty() || cameraId.isEmpty()) return false;
+    const QString name = LensCorrection::profileFileName(settings.deviceModel, cameraId)
+            .replace(QLatin1String("lens_distortion_"), QLatin1String("noise_profile_"));
+    for (const QString &dir : settings.calibrationDirs) {
+        QFile file(QDir(dir).filePath(name));
+        if (!file.open(QIODevice::ReadOnly)) continue;
+        const QJsonObject o = QJsonDocument::fromJson(file.readAll()).object();
+        calibration->width = o.value(QStringLiteral("width")).toInt();
+        calibration->height = o.value(QStringLiteral("height")).toInt();
+        calibration->scalePerIso = o.value(QStringLiteral("scale_per_iso")).toDouble();
+        calibration->maxIso = o.value(QStringLiteral("max_effective_iso")).toDouble();
+        const QJsonArray offset = o.value(QStringLiteral("offset")).toArray();
+        for (int i = 0; i < 3; ++i) calibration->offset[i] = offset.at(i).toDouble(-1);
+        calibration->modes.clear();
+        for (const QJsonValue &value : o.value(QStringLiteral("modes")).toArray()) {
+            const QJsonObject from = value.toObject();
+            NoiseCalibration::Mode mode;
+            mode.gain = from.value(QStringLiteral("gain")).toDouble();
+            mode.minIso = from.value(QStringLiteral("min_iso")).toDouble();
+            mode.maxIso = from.value(QStringLiteral("max_iso")).toDouble();
+            mode.minMs = from.value(QStringLiteral("min_ms")).toDouble();
+            mode.maxMs = from.value(QStringLiteral("max_ms")).toDouble();
+            calibration->modes.push_back(mode);
+        }
+        if (!calibration->valid()) {
+            qWarning() << "rawpipeline noise profile: not usable:" << file.fileName();
+            return false;
+        }
+        // Another RAW size is another readout of the sensor.
+        return calibration->width == m.value(QStringLiteral("width")).toInt()
+                && calibration->height == m.value(QStringLiteral("height")).toInt();
+    }
+    return false;
+}
+
+// lens_sharpness_<model slug>_camera<ID>.json from the first calibration
+// directory that has it.
+bool loadLensSharpness(const RenderSettings &settings, const QJsonObject &m, SharpnessGrid *grid)
+{
+    const QString cameraId = m.value(QStringLiteral("camera_id")).toString();
+    if (settings.deviceModel.isEmpty() || cameraId.isEmpty()) return false;
+    const QString name = LensCorrection::profileFileName(settings.deviceModel, cameraId)
+            .replace(QLatin1String("lens_distortion_"), QLatin1String("lens_sharpness_"));
+    for (const QString &dir : settings.calibrationDirs) {
+        QFile file(QDir(dir).filePath(name));
+        if (!file.open(QIODevice::ReadOnly)) continue;
+        const QJsonObject o = QJsonDocument::fromJson(file.readAll()).object();
+        grid->rows = o.value(QStringLiteral("rows")).toInt();
+        grid->cols = o.value(QStringLiteral("cols")).toInt();
+        grid->extra.clear();
+        for (const QJsonValue &v : o.value(QStringLiteral("extra_sharpening")).toArray())
+            grid->extra.push_back(float(v.toDouble(-1)));
+        if (grid->valid()) return true;
+        qWarning() << "rawpipeline lens sharpness: not usable:" << file.fileName();
+        return false;
+    }
+    return false;
+}
+
 } // namespace
 
 QJsonObject loadRawFrame(const QString &path, BayerFrame *frame)
@@ -627,19 +691,29 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         std::vector<float>().swap(grays[0]);
         qint64 alignMs = timer.restart();
 
-        // Noise: trust the HAL profile only if it agrees with the image.
+        // Noise: the camera's calibration, then the HAL profile if it agrees
+        // with the image (the Jolla Phone's is 4 to 30 times too high: it
+        // only ever agreed where texture had fooled the measurement), then what the image itself shows.
         const QJsonObject &m = metadata[0];
         NoiseModel measured;
+        double measuredLevel = -1;
         {
             const Planes planes = toPlanes(*frames[0], 1.0);
-            measured = estimateNoise(planes);
+            measured = estimateNoise(planes, &measuredLevel);
         }
         std::vector<double> profileValues;
         for (const QJsonValue &v : m.value(QStringLiteral("noise_profile")).toArray()) profileValues.push_back(v.toDouble());
         NoiseModel profile;
         QString noiseSource = QStringLiteral("measured");
         NoiseModel noise = measured;
-        if (noiseFromProfile(profileValues, &profile)) {
+        NoiseCalibration calibration;
+        NoiseModel calibrated;
+        const bool calibrationKnown = settings.noiseCalibration && loadNoiseCalibration(settings, m, &calibration)
+                && calibration.model(number(m, "iso"), number(m, "exposure_time_ns") / 1e6, &calibrated);
+        if (calibrationKnown && noiseCalibrationFits(calibrated, measured, measuredLevel)) {
+            noise = calibrated;
+            noiseSource = QStringLiteral("calibrated");
+        } else if (noiseFromProfile(profileValues, &profile)) {
             const double ratio = profile.meanVariance(0.1) / measured.meanVariance(0.1);
             if (ratio > 1.0 / 3 && ratio < 3) {
                 noise = profile;
@@ -838,6 +912,8 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
         ShadingGrid shading;
         QString shadingSource;
         if (loadShading(settings, m, shape, &shading, &shadingSource)) options.shading = &shading;
+        SharpnessGrid sharpness;
+        if (settings.lensSharpness && loadLensSharpness(settings, m, &sharpness)) options.lensSharpness = &sharpness;
         if (zoom.active()) {
             options.zoom = zoom;
             options.upscaleFilters = upscaleFilters(settings.calibrationDirs);
@@ -935,6 +1011,9 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             if (damagedFrames) p.insert(QStringLiteral("damaged_frames"), damagedFrames);
             p.insert(QStringLiteral("reference_frame"), reference);
             p.insert(QStringLiteral("noise_model_source"), noiseSource);
+            if (calibrationKnown && measuredLevel > 0)
+                p.insert(QStringLiteral("noise_measured_to_calibrated"),
+                         measured.meanVariance(measuredLevel) / calibrated.meanVariance(measuredLevel));
             QJsonArray scale, offset;
             for (int i = 0; i < 4; ++i) {
                 scale.append(noise.scale[i]);
@@ -975,6 +1054,7 @@ bool renderFullFrame(const QStringList &metadataPaths, const RenderSettings &set
             p.insert(QStringLiteral("denoise_severity"), severity);
             if (!learnedInfo.isEmpty()) p.insert(QStringLiteral("learned_denoise"), learnedInfo);
             p.insert(QStringLiteral("super_resolution"), detail.empty() ? 0.0 : detailStrength);
+            p.insert(QStringLiteral("lens_sharpness"), options.lensSharpness != nullptr);
             if (zoom.active()) {
                 QJsonObject z;
                 z.insert(QStringLiteral("ratio"), zoomRatio);

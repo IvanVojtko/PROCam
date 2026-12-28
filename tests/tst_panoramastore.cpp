@@ -66,7 +66,7 @@ int main()
 
     // Names: the session's time, not one that is taken.
     assert(targetFor(session, QStringLiteral("_pano")) == photos + QStringLiteral("/20261222_101112_pano.jpg"));
-    assert(targetFor(session, QString()) == photos + QStringLiteral("/20261222_101112_1.jpg"));
+    assert(targetFor(session, QString()) == photos + QStringLiteral("/20261222_101112_001.jpg"));
 
     // Queued: its target and settings, and a second try, but no third.
     record.target = photos + QStringLiteral("/20261222_101130_pano.jpg");
