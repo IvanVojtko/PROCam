@@ -649,7 +649,10 @@ bool CaptureModel::compare(const Capture &left, const Capture &right)
 bool CaptureModel::isCameraFile(const QByteArray &fileName) const
 {
     static const QRegularExpression cameraFileRegEx = [] {
-        QRegularExpression regex("\\A(?:ProCam_)?\\d{8}_\\d{6}(?:_\\d+)?.(?:jpg|heic|mp4)\\z");
+        // yyyyMMdd_HHmmss, a counter when several share a second, and
+        // _pano for panoramas (_pano_1... for the photos of one that could
+        // not be stitched).
+        QRegularExpression regex("\\A(?:ProCam_)?\\d{8}_\\d{6}(?:_\\d+)?(?:_pano(?:_\\d+)?)?.(?:jpg|heic|mp4)\\z");
 
         regex.optimize();
 

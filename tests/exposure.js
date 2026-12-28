@@ -37,9 +37,10 @@ const c={qsTrId:id=>id,ExposureMath:math,Settings:{global:{advancedMode:true,est
  acknowledged:false,status:'',limitStatus:'',residualEv:0,lastTimestamp:0,lastSampleMs:0,
  lastCommandMs:0,lastCommandTimestamp:0,clockMs:now,filteredError:0,stableSamples:0,
  lastLuminance:0,lastProduct:0,responseFailures:0,responseInvalid:false,Date:{now:()=>now}};
+let staleBinding=false;
 const getters={isoLock:()=>c.Settings.global.advancedMode?c.Settings.mode.rawCaptureIso:0,
  timeLock:()=>c.Settings.global.advancedMode?Number(c.Settings.mode.rawCaptureShutterNs):0,
- fullyManual:()=>c.isoLock>0&&c.timeLock>0,partial:()=>(c.isoLock>0)!==(c.timeLock>0),
+ fullyManual:()=>!staleBinding&&c.isoLock>0&&c.timeLock>0,partial:()=>(c.isoLock>0)!==(c.timeLock>0),
  manualSupported:()=>c.capabilities.manual_supported===true&&c.capabilities.result_exposure_supported===true&&math.validLimits(c.capabilities),
  estimatedEnabled:()=>c.Settings.global.estimatedExposureMetering&&c.capabilities.result_exposure_supported===true,
  selectedEv:()=>c.Settings.global.exposureCompensation/2,
@@ -179,4 +180,13 @@ assert(read('sfos-camera2-bridge/android/preview.c').includes('AImage_getTimesta
 assert(read('sfos-camera2-bridge/android/preview.c').includes('ACAMERA_SENSOR_TIMESTAMP'));
 assert(!read('sfos-camera2-bridge/android/camera2_common.c').includes('sensitivity = 100;'));
 assert(!read('sfos-camera2-bridge/android/camera2_common.c').includes('exposure_time_ns = 16666667;'));
+// A pair locked from outside (a panorama's) reaches the camera although the
+// fullyManual binding has not followed yet when the change is handled.
+c.busy=false;c.active=true;c.capabilities=caps;c.Settings.global.advancedMode=true;c.reset();
+commands=[];staleBinding=true;
+c.Settings.mode.rawCaptureIso=800;c.Settings.mode.rawCaptureShutterNs='20000000';
+staleBinding=false;
+assert.equal(c.appliedIso,800);assert.equal(c.appliedTime,20000000);
+assert.equal(commands[commands.length-1].iso,800);
+c.reset();
 console.log('Exposure arithmetic, controller transitions, EV suspension, limits, loss of metering and protocol checks passed.');

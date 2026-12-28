@@ -42,11 +42,14 @@ SettingsOverlay {
         maximumZoom: captureView._camera2PreviewActive
                      ? settingsOverlay.camera2MaximumZoom : camera.maximumDigitalZoom
         allowed: Settings.global.advancedMode && Settings.global.captureMode === "image"
+                 && !Settings.panorama
                  && captureView.effectiveActive && !captureView.captureBusy
                  && !captureTimer.running && !settingsOverlay._exposed
                  && !settingsOverlay._pinchActive
                  && !settingsOverlay.orientationTransitionRunning
         onZoomRequested: {
+            // Panoramas are taken at 1x (pinching does not ask `allowed`).
+            if (settingsOverlay.panoramaMode) return
             if (captureView._camera2PreviewActive) {
                 captureView.camera2Zoom = value
             } else {
@@ -346,12 +349,15 @@ SettingsOverlay {
         // Watching only the latter left the red "record" dot on the button
         // for the whole recording.
         property bool canStopVideo: startRecordTimer.running || captureView.recording
+        // A panorama under way: the shutter completes it (a check mark),
+        // once two photos are taken.
+        readonly property bool panoramaDone: captureView.panorama.active && captureView.panorama.started
 
         z: settingsOverlay.inButtonLayout ? 1 : 0
         size: Theme.iconSizeMedium
         anchors.centerIn: parent
-        background.visible: icon.opacity < 1.0
-        enabled: !captureView._captureOnFocus
+        background.visible: icon.opacity < 1.0 && !panoramaDone
+        enabled: !captureView._captureOnFocus && (!panoramaDone || captureView.panorama.canFinish)
         // A short press-in, like Android shutters.
         scale: pressed && containsMouse ? 0.88 : 1.0
         Behavior on scale { NumberAnimation { duration: 90; easing.type: Easing.OutQuad } }
@@ -372,8 +378,12 @@ SettingsOverlay {
         onCanceled: camera.unlockAutoFocus()
 
         icon {
+            visible: !captureButton.panoramaDone
             opacity: {
                 if (captureTimer.running) {
+                    return Theme.opacityLow
+                } else if (captureView.panorama.active && !captureView.panorama.level) {
+                    // Panorama: not upright and level, no photo.
                     return Theme.opacityLow
                 } else if (captureButton.pressed) {
                     return Theme.opacityHigh
@@ -389,6 +399,28 @@ SettingsOverlay {
                     : (camera.captureMode == Camera.CaptureVideo
                        ? "image://theme/icon-camera-video-shutter-on"
                        : "image://theme/icon-camera-shutter")
+        }
+
+        // Panorama: complete (stitch what was taken).
+        Rectangle {
+            anchors.centerIn: parent
+            width: Theme.itemSizeLarge
+            height: width
+            radius: width / 2
+            visible: captureButton.panoramaDone
+            opacity: captureButton.enabled ? 1.0 : Theme.opacityLow
+            color: Theme.rgba("black", captureButton.pressed ? 0.6 : 0.35)
+            // As thick as the check mark's line (a 32nd of the icon).
+            border.width: Math.max(1, Math.round(Theme.iconSizeMedium / 32))
+            border.color: Theme.lightPrimaryColor
+
+            Image {
+                anchors.centerIn: parent
+                width: Theme.iconSizeMedium
+                height: width
+                sourceSize: Qt.size(width, height)
+                source: "image://theme/icon-m-accept?" + Theme.lightPrimaryColor
+            }
         }
 
         // Recording: a red ring pulses around the stop button, in step with
@@ -430,6 +462,16 @@ SettingsOverlay {
                 NumberAnimation { easing.type: Easing.InOutQuad; duration: 150 }
             }
         }
+    }
+
+    // Panorama mode's guides: the aiming ring, the dots to turn to, how to
+    // hold the phone.
+    PanoramaOverlay {
+        anchors.fill: parent
+        z: 5
+        session: captureView.panorama
+        viewfinder: captureView.camera2Viewfinder
+        visible: captureView.panorama.active && !settingsOverlay._exposed
     }
 
     BusyIndicator {

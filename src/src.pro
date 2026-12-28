@@ -50,6 +50,9 @@ SOURCES += rawbracket.cpp \
         lenscorrection.cpp \
         imageadjustments.cpp \
         declarativesettings.cpp \
+        panoramastitch.cpp \
+        panoramastitcher.cpp \
+        panoramastore.cpp \
         cameraconfigs.cpp
 
 HEADERS += rawbracket.h rawbracketmath.h \
@@ -66,6 +69,7 @@ HEADERS += rawbracket.h rawbracketmath.h \
         lenscorrection.h lensdist.h lensremap.h viewfield.h \
         imageadjustments.h \
         declarativesettings.h \
+        panoramastitch.h panoramastitcher.h panoramastore.h \
         cameraconfigs.h
 
 DEFINES += \

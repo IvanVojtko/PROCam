@@ -218,8 +218,11 @@ ApplicationWindow {
         mirror: Settings.camera2PreviewMirror(cameraId, frontFacing)
         selfieCamera: frontFacing
         captureMirror: frontFacing && Settings.global.mirrorSelfies
-        fill: Settings.global.viewfinderFill
-        photoAspect: videoMode ? "16:9" : Settings.photoAspect
+        // Panoramas use the whole 4:3 frame (the most picture above and
+        // below the horizon in portrait), shown whole.
+        fill: Settings.global.viewfinderFill && !panoramaMode
+        photoAspect: videoMode ? "16:9" : panoramaMode ? "4:3" : Settings.photoAspect
+        readonly property bool panoramaMode: Settings.panorama && Settings.global.captureMode === "image"
         // Straight lines kept straight with the camera's lens profile (Lens
         // fix in the ⋯ menu); the photos follow it (CaptureView's capture
         // metadata), and the recordings where the bridge can correct them.
@@ -230,12 +233,15 @@ ApplicationWindow {
         // stay unclipped.
         rawMetering: Settings.global.rawMetering && hdrCapture && rawCaptureFormat === "raw16"
                      && !videoMode
-        // Autofocus checked on RAW frames for far scenes, in photo mode.
+        // Autofocus checked on RAW frames for far scenes, in photo mode. Not
+        // for panoramas: the first photo holds the lens where it is, which
+        // during a check is one of the positions tried.
         focusCheck: Settings.global.focusCheck && rawCaptureFormat === "raw16"
                     && !videoMode
+                    && !panoramaMode
         // Scanning the photo viewfinder, paused while a photo is taken.
-        qrDetection: Settings.global.qrFilterEnabled && !videoMode && !window.camera2CaptureBusy
-        documentDetection: Settings.global.documentDetection && !videoMode && !frontFacing
+        qrDetection: Settings.global.qrFilterEnabled && !videoMode && !panoramaMode && !window.camera2CaptureBusy
+        documentDetection: Settings.global.documentDetection && !videoMode && !panoramaMode && !frontFacing
                            && tiltSensor.cameraDown && !window.camera2CaptureBusy
 
         Behavior on y {

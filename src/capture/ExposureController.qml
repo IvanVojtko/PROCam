@@ -283,7 +283,9 @@ Item {
             status = qsTrId("procam-exposure-manual-unavailable")
             return
         }
-        if (fullyManual) {
+        // Not fullyManual: called as a lock changes (a panorama's), that
+        // may not follow yet, and the pair would never be applied.
+        if (isoLock > 0 && timeLock > 0) {
             var l = ExposureMath.limits(capabilities)
             if (isoLock < l.isoMin || isoLock > l.isoMax || timeLock < l.timeMin || timeLock > l.timeMax) {
                 //% "Manual selection exceeds camera limits"

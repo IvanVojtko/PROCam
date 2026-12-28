@@ -224,5 +224,7 @@ Page {
         preventBlanking: (galleryLoader.item && galleryLoader.item.playing)
                          || captureView.camera.videoRecorder.recorderState == CameraRecorder.RecordingState
                          || captureView._camera2Recording
+                         // Aiming a panorama's next photo can take a while.
+                         || captureView.panorama.started
     }
 }
