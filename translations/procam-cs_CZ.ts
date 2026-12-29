@@ -669,6 +669,21 @@
             <source>%1 at 60 frames a second, no stabilization</source>
             <translation>%1 při 60 snímcích za sekundu, bez stabilizace</translation>
         </message>
+        <message id="procam-video-frame-rate-50-description">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>%1 at 50 frames a second, no stabilization</source>
+            <translation>%1 při 50 snímcích za sekundu, bez stabilizace</translation>
+        </message>
+        <message id="procam-video-frame-rate-25-description">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>25 frames a second</source>
+            <translation>25 snímků za sekundu</translation>
+        </message>
+        <message id="procam-video-stabilization-unavailable-50">
+            <location filename="../src/settings/SettingsOverlay.qml" line="1" />
+            <source>No stabilization at 50 fps</source>
+            <translation>Při 50 snímcích za sekundu bez stabilizace</translation>
+        </message>
         <message id="procam-video-stabilization-unavailable-slow">
             <location filename="../src/settings/SettingsOverlay.qml" line="1" />
             <source>No stabilization in slow motion</source>

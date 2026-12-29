@@ -608,7 +608,7 @@ console.log('Viewfinder frame rate checks passed.');
   assert(read('src/declarativecameraextensions.cpp').includes(': resolution == QLatin1String("720p") ? QList<QSize>{ QSize(1280, 720) }'));
   // 120 fps with sound: recorded at 120, played as recorded (no
   // playback rate, so the recorder keeps the audio track).
-  assert(app.includes('videoFrameRate: videoFrameRateMode === "slow" || videoFrameRateMode === "120" ? 120\n                        : videoFrameRateMode === "60" ? 60 : 30'));
+  assert(app.includes('videoFrameRate: videoFrameRateMode === "slow" || videoFrameRateMode === "120" ? 120\n                        : Number(videoFrameRateMode)'));
   const extensions=read('src/declarativecameraextensions.cpp');
   assert(extensions.includes('rates << QStringLiteral("120") << QStringLiteral("slow");'));
   assert(app.includes('videoPlaybackFrameRate: videoFrameRateMode === "slow" ? 30 : 0'));
@@ -666,6 +666,7 @@ console.log('Viewfinder frame rate checks passed.');
   // the chip shows it off and says so; the setting is kept for 30 fps.
   const overlayFps=read('src/settings/SettingsOverlay.qml');
   assert(overlayFps.includes('captureView.camera2Viewfinder.videoFrameRateMode !== "30"'));
+  assert(overlayFps.includes('captureView.camera2Viewfinder.videoFrameRateMode !== "25"'));
   assert(overlayFps.includes('readonly property bool on: Settings.global.videoStabilization && !unavailable'));
   assert(overlayFps.includes('videoNotice.show(overlay.videoStabilizationUnavailableText())'));
   console.log('High frame rate video checks passed.');

@@ -96,7 +96,7 @@ ApplicationWindow {
         filters: [ qrFilter ]
     }
 
-    // 60 fps, 120 fps and slow motion only exist at some sizes (720p and
+    // 50 fps, 60 fps, 120 fps and slow motion only exist at some sizes (720p and
     // 1080p on the Jolla Phone 2): choosing such a rate at a larger size takes the size down to
     // 1080p, and choosing a size without the rate takes the rate back to 30.
     function camera2VideoRateAt(resolution, rate) {
@@ -174,7 +174,7 @@ ApplicationWindow {
         videoSize: videoMode ? Settings.camera2VideoSize(videoResolution) : Qt.size(0, 0)
         videoStabilization: Settings.global.videoStabilization
         videoCodec: Settings.global.camera2VideoCodec
-        // "30", "60", "120" or "slow" (120 frames a second played at 30): the
+        // "25", "30", "50", "60", "120" or "slow" (120 frames a second played at 30): the
         // setting where this camera has it at this size, else 30. The rate
         // and the size follow each other, the last choice winning
         // (the Connections above).
@@ -183,7 +183,7 @@ ApplicationWindow {
                     .indexOf(Settings.global.camera2VideoFrameRate) >= 0
             ? Settings.global.camera2VideoFrameRate : "30"
         videoFrameRate: videoFrameRateMode === "slow" || videoFrameRateMode === "120" ? 120
-                        : videoFrameRateMode === "60" ? 60 : 30
+                        : Number(videoFrameRateMode)
         videoPlaybackFrameRate: videoFrameRateMode === "slow" ? 30 : 0
         videoBitrate: Settings.camera2VideoBitrate(videoResolution, videoCodec,
                                                    Settings.global.camera2VideoBitrateScale,

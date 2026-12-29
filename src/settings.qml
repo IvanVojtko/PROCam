@@ -598,7 +598,7 @@ SettingsBase {
         var full = (resolution === "2160p" ? 48000000 : resolution === "1440p" ? 32000000
                     : resolution === "720p" ? 12000000 : 20000000)
                 * (codec === "hevc" ? 0.7 : 1)
-                * (frameRate === "slow" ? 3 : frameRate === "120" ? 2.25 : frameRate === "60" ? 1.5 : 1)
+                * (frameRate === "slow" ? 3 : frameRate === "120" ? 2.25 : frameRate === "60" ? 1.5 : frameRate === "50" ? 1.35 : 1)
         return Math.round(Math.min(full, 60000000) * (scale > 0 && scale <= 1 ? scale : 1))
     }
 

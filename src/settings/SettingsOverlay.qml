@@ -33,11 +33,12 @@ PinchArea {
     readonly property real floatingTopBarBottom: floatingTopBar.visible
                                                  ? floatingTopBar.y + floatingTopBar.height : 0
 
-    // ProCam's video recorder at 60 or 120 fps or in slow motion: the camera's
+    // ProCam's video recorder at 50, 60 or 120 fps or in slow motion: the camera's
     // slow-motion pipeline, which does not stabilize.
     readonly property bool videoStabilizationUnavailable: !!captureView
             && captureView._camera2VideoActive && !!captureView.camera2Viewfinder
             && captureView.camera2Viewfinder.videoFrameRateMode !== "30"
+            && captureView.camera2Viewfinder.videoFrameRateMode !== "25"
     function videoStabilizationUnavailableText() {
         var mode = captureView && captureView.camera2Viewfinder
                 ? captureView.camera2Viewfinder.videoFrameRateMode : ""
@@ -47,6 +48,9 @@ PinchArea {
         } else if (mode === "120") {
             //% "No stabilization at 120 fps"
             return qsTrId("procam-video-stabilization-unavailable-120")
+        } else if (mode === "50") {
+            //% "No stabilization at 50 fps"
+            return qsTrId("procam-video-stabilization-unavailable-50")
         }
         //% "No stabilization at 60 fps"
         return qsTrId("procam-video-stabilization-unavailable-60")
@@ -634,8 +638,8 @@ PinchArea {
             }
 
             // Frame rate of ProCam's own video recorder, where the camera
-            // has more than 30 a second: a tap goes on to the next of 30, 60,
-            // 120 and slow motion (and to the size that has it). Hidden while
+            // has more than 30 a second: a tap goes on to the next of 25, 30, 50,
+            // 60, 120 and slow motion (and to the size that has it). Hidden while
             // recording (a change restarts the camera session).
             FloatingChip {
                 readonly property bool available: camera2BottomDeck.video
@@ -1668,6 +1672,12 @@ PinchArea {
                         } else if (mode === "60") {
                             //% "%1 at 60 frames a second, no stabilization"
                             return qsTrId("procam-video-frame-rate-60-description").arg(size)
+                        } else if (mode === "50") {
+                            //% "%1 at 50 frames a second, no stabilization"
+                            return qsTrId("procam-video-frame-rate-50-description").arg(size)
+                        } else if (mode === "25") {
+                            //% "25 frames a second"
+                            return qsTrId("procam-video-frame-rate-25-description")
                         } else {
                             //% "30 frames a second"
                             return qsTrId("procam-video-frame-rate-30-description")

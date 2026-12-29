@@ -4183,6 +4183,12 @@ SFOS_CAMERA2_EXPORT int sfos_camera2_preview_ppm(
                 fps_listed = sfos_camera2_video_fps_range(characteristics, 30, video.fps_range);
             }
         }
+        // 25 fps (PAL) is in none of the advertised ranges, yet the normal
+        // pipeline keeps it when asked (measured on the Jolla Phone 2).
+        if (!fps_listed && video.config.fps == 25) {
+            video.fps_range[0] = video.fps_range[1] = 25;
+            fps_listed = true;
+        }
         // Slow motion only for frames recorded faster than they play.
         video.config.playback_fps = sfos_camera2_video_playback_fps();
         if (video.config.playback_fps >= video.config.fps) video.config.playback_fps = 0;

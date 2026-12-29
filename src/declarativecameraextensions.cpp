@@ -1690,7 +1690,8 @@ QStringList DeclarativeCameraExtensions::camera2VideoResolutions(const QString &
 }
 
 // Frame rate choices for ProCam's recorder at one size ("720p", "1080p",
-// "1440p", "2160p"), or at any of them for an empty resolution: "30" always; "60",
+// "1440p", "2160p"), or at any of them for an empty resolution: "25" and "30"
+// always ("25" is not advertised, the bridge asks for it anyway); "50", "60",
 // "120" (with sound, played as recorded) and "slow" (120 a second, played at
 // 30) where the camera lists a vendor slow-motion mode for the size that
 // reaches the rate (the probe's
@@ -1698,7 +1699,7 @@ QStringList DeclarativeCameraExtensions::camera2VideoResolutions(const QString &
 QStringList DeclarativeCameraExtensions::camera2VideoFrameRates(const QString &cameraId,
                                                                 const QString &resolution)
 {
-    QStringList rates { QStringLiteral("30") };
+    QStringList rates { QStringLiteral("25"), QStringLiteral("30") };
     const QString id = cameraId.isEmpty() ? QStringLiteral("0") : cameraId;
     if (!loadCamera2Capabilities(id))
         return rates;
@@ -1718,8 +1719,14 @@ QStringList DeclarativeCameraExtensions::camera2VideoFrameRates(const QString &c
                                  mode.value(QStringLiteral("height")).toInt())))
             fastest = qMax(fastest, mode.value(QStringLiteral("fps")).toInt());
     }
+    // The front camera lists the modes but records them at 30 fps on the
+    // Jolla Phone 2.
+    const bool front = camera.value(QStringLiteral("lens")).toObject()
+            .value(QStringLiteral("facing")).toString() == QLatin1String("front");
+    if (front)
+        return rates;
     if (fastest >= 60)
-        rates << QStringLiteral("60");
+        rates << QStringLiteral("50") << QStringLiteral("60");
     if (fastest >= 120)
         rates << QStringLiteral("120") << QStringLiteral("slow");
     return rates;
